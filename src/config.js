@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { createPublicKey } from 'node:crypto';
 import { homedir } from 'node:os';
+import { isIP } from 'node:net';
 import { resolve } from 'node:path';
 import { validateServiceUrl } from './secure-transport.js';
 
@@ -316,6 +317,13 @@ export function loadConfig(env = process.env) {
   const publicPort = Number(env.TRACABOT_PUBLIC_PORT || 8787);
   const publicRateLimitPerHour = Number(env.TRACABOT_PUBLIC_RATE_LIMIT_PER_HOUR || 30);
   const publicJoinRateLimitPerHour = Number(env.TRACABOT_PUBLIC_JOIN_RATE_LIMIT_PER_HOUR || 5);
+  const publicTrustedProxies = String(env.TRACABOT_PUBLIC_TRUSTED_PROXIES || '')
+    .split(',')
+    .map((value) => value.trim().replace(/^\[|\]$/g, ''))
+    .filter(Boolean);
+  for (const proxy of publicTrustedProxies) {
+    if (!isIP(proxy)) throw new Error('TRACABOT_PUBLIC_TRUSTED_PROXIES must be a comma-separated list of exact IP addresses');
+  }
   for (const [name, value] of [
     ['TRACABOT_EVIDENCE_HIGH_CONFIDENCE_THRESHOLD', evidenceHighConfidenceThreshold],
     ['TRACABOT_EVIDENCE_LOCAL_CONFIDENCE_THRESHOLD', evidenceLocalConfidenceThreshold],
@@ -534,6 +542,7 @@ export function loadConfig(env = process.env) {
     publicReadDkg: parseBoolean(env.TRACABOT_PUBLIC_READ_DKG, true),
     publicRateLimitPerHour,
     publicJoinRateLimitPerHour,
+    publicTrustedProxies,
     publicMaxBodyBytes,
     communityTokens
   };

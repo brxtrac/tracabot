@@ -51,6 +51,8 @@ tracabot-curator --revoke --subject 123456789 --reason 'new exculpatory evidence
 tracabot-curator --status --subject 123456789
 ```
 
+Earlier attestations and revocations for a subject are kept in the creator store for audit. Re-attesting a revoked subject is refused unless you pass `--supersede-revocation` (CLI) or `"supersede_revocation": true` (API). The CLI and API take a lockfile on the store, so concurrent writers cannot overwrite each other's changes.
+
 The API uses `POST /api/creator/attestations` and `POST /api/creator/attestations/telegram/<id>/revoke` with `Authorization: Bearer <TRACABOT_CREATOR_CURATOR_TOKEN>`. `GET /api/creator/attestations/telegram/<id>` requires the read token and returns a signed status envelope with a short validity window.
 
 Consumer side, only when you explicitly want creator-curated removals:
