@@ -531,6 +531,17 @@ test('admin group captures a live native ban with bounded pre-ban context', asyn
   const { bot, calls } = makeBot({ groups: { '-100': groupState({ status: 'administrator', canRestrict: true, canDelete: true }) } });
   const member = { id: 500, username: 'banned_user', first_name: 'Banned', is_bot: false };
   bot.rememberUserMessage({ chat: GROUP_A, from: member, message_id: 1, date: 1900, text: 'claim your wallet now' });
+  bot.rememberUserMessage({ chat: { id: -300, type: 'supergroup' }, from: member, message_id: 2, date: 1950, text: 'same t.me/scamlink in another group' });
+  bot.rememberUserMessage({ chat: GROUP_A, from: { id: 501, username: 'innocent' }, message_id: 9, date: 1900, text: 'unrelated person' });
+  bot.store.append({
+    id: 'prior-ban-1',
+    event_type: 'ban_executed',
+    timestamp: '1970-01-01T00:30:00.000Z',
+    platform: 'telegram',
+    chat: { id: -300 },
+    user: { id: 500 },
+    payload: { target: { id: 500 } }
+  });
   bot.currentUpdateId = 777;
   await bot.handleChatMemberUpdate({
     chat: GROUP_A,
@@ -543,7 +554,13 @@ test('admin group captures a live native ban with bounded pre-ban context', asyn
   assert.ok(ban);
   assert.equal(ban.payload.bot_mode, GROUP_MODE_ADMIN);
   assert.equal(ban.payload.ban_capture_coverage, 'live_chat_member');
-  assert.equal(ban.payload.ban_context.observed_message_count, 1);
+  assert.equal(ban.payload.ban_context.observed_message_count, 2);
+  assert.equal(ban.payload.ban_context.chats_observed, 2);
+  assert.deepEqual(ban.payload.ban_context.messages_by_chat.map((entry) => entry.chat_id).sort(), ['-100', '-300']);
+  assert.equal(ban.payload.ban_context.history.prior_bans, 1);
+  assert.equal(ban.payload.ban_context.history.chats, 1);
+  assert.deepEqual(ban.payload.ban_context.source_chat_ids.sort(), ['-100', '-300']);
+  assert.ok(ban.payload.evidence.some((line) => /2 message\(s\) from 2 chat\(s\)/.test(line)));
   assert.ok(calls.some((call) => call.method === 'getChatMember' && String(call.payload.user_id) === '999'));
 });
 

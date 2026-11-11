@@ -429,7 +429,9 @@ function eventTriples(event, pseudonymKey = '') {
       { subject, predicate: `${NS}banContextPartial`, object: literal(event.payload?.ban_context?.partial ? 'true' : 'false') },
       { subject, predicate: `${NS}banContextCausalLink`, object: literal(event.payload?.ban_context?.causal_link || 'unverified') },
       { subject, predicate: `${NS}banContextProvenance`, object: literal(event.payload?.ban_context?.provenance || '') },
-      { subject, predicate: `${NS}banContextLabel`, object: literal(event.payload?.ban_context?.label || '') }
+      { subject, predicate: `${NS}banContextLabel`, object: literal(event.payload?.ban_context?.label || '') },
+      { subject, predicate: `${NS}banContextChatsObserved`, object: literal(Math.max(0, Math.min(50, Number(event.payload?.ban_context?.chats_observed) || 0))) },
+      { subject, predicate: `${NS}banContextPriorBans`, object: literal(Math.max(0, Math.min(1000, Number(event.payload?.ban_context?.history?.prior_bans) || 0))) }
     );
   }
   if (['fraud_finding', 'ban_executed', 'report_submitted', 'dm_scam_report', 'unsafe_chat_event', 'fraud_campaign', 'channel_observation', 'conversation_artifact', 'appeal_submitted'].includes(event.event_type)) {

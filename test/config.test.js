@@ -25,6 +25,16 @@ test('loadConfig defaults to public tracabot graph and disables VM publish', () 
   assert.equal(config.legacyStorePath, './data/tracabot-events.jsonl');
 });
 
+test('loadConfig bounds native ban context capture defaults', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.banContextMaxMessages, 20);
+  assert.equal(defaults.banContextMaxAgeMinutes, 1440);
+  assert.equal(loadConfig({ TRACABOT_BAN_CONTEXT_MAX_MESSAGES: '50' }).banContextMaxMessages, 50);
+  assert.equal(loadConfig({ TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES: '10080' }).banContextMaxAgeMinutes, 10080);
+  assert.throws(() => loadConfig({ TRACABOT_BAN_CONTEXT_MAX_MESSAGES: '51' }), /TRACABOT_BAN_CONTEXT_MAX_MESSAGES/);
+  assert.throws(() => loadConfig({ TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES: '10081' }), /TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES/);
+});
+
 test('loadConfig supports explicit SQLite and legacy migration paths', () => {
   const config = loadConfig({ TRACABOT_DB_PATH: '/tmp/tracabot.sqlite', TRACABOT_LEGACY_STORE_PATH: '/tmp/tracabot.jsonl' });
   assert.equal(config.databasePath, '/tmp/tracabot.sqlite');

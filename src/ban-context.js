@@ -4,8 +4,8 @@ import { extractDomains, extractPatterns, extractWallets } from './dkg-client.js
 
 export const BAN_CONTEXT_VERSION = 'tracabot-ban-context-v1';
 export const BAN_CONTEXT_LIMITS = Object.freeze({
-  maxMessages: 8,
-  maxAgeMs: 60 * 60 * 1000,
+  maxMessages: 20,
+  maxAgeMs: 24 * 60 * 60 * 1000,
   maxTextChars: 1000
 });
 
@@ -97,11 +97,17 @@ export function emptyBanContext({ reason = 'no_observed_messages', limits = BAN_
       max_age_seconds: Math.round(limits.maxAgeMs / 1000)
     },
     indicators: { domains: [], wallets: [], patterns: [] },
+    chats_observed: 0,
+    messages_by_chat: [],
+    source_chat_ids: [],
+    first_observed_at: '',
+    last_observed_at: '',
+    history: null,
     messages: []
   };
 }
 
-export function analyzeBanContext(messages = [], { limits = BAN_CONTEXT_LIMITS, reason = '' } = {}) {
+export function analyzeBanContext(messages = [], { limits = BAN_CONTEXT_LIMITS, reason = '', history = null } = {}) {
   const boundedMessages = messages
     .filter((message) => message && message.message_id)
     .slice(0, limits.maxMessages)
@@ -110,6 +116,7 @@ export function analyzeBanContext(messages = [], { limits = BAN_CONTEXT_LIMITS, 
       const caption = bounded(message.caption, limits.maxTextChars);
       const classification = classifyText(messageTextOf({ text, caption }));
       return {
+        chat_id: message.chat_id ? String(message.chat_id) : '',
         message_id: Number(message.message_id),
         date: message.message_date ? new Date(Number(message.message_date) * 1000).toISOString() : '',
         text,
@@ -122,6 +129,18 @@ export function analyzeBanContext(messages = [], { limits = BAN_CONTEXT_LIMITS, 
       };
     });
   const result = emptyBanContext({ limits });
+  result.history = history || null;
+  result.chats_observed = new Set(boundedMessages.map((message) => message.chat_id).filter(Boolean)).size;
+  const chatCounts = new Map();
+  for (const message of boundedMessages) {
+    if (!message.chat_id) continue;
+    chatCounts.set(message.chat_id, (chatCounts.get(message.chat_id) || 0) + 1);
+  }
+  result.messages_by_chat = [...chatCounts].map(([chatId, count]) => ({ chat_id: chatId, count }));
+  result.source_chat_ids = [...chatCounts.keys()];
+  const dates = boundedMessages.map((message) => message.date).filter(Boolean).sort();
+  result.first_observed_at = dates[0] || '';
+  result.last_observed_at = dates.at(-1) || '';
   result.observed_message_count = boundedMessages.length;
   result.text_message_count = boundedMessages.filter((message) => messageTextOf(message)).length;
   result.media_only_count = boundedMessages.filter((message) => !messageTextOf(message) && message.has_media).length;

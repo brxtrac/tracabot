@@ -186,8 +186,8 @@ export function loadConfig(env = process.env) {
   const wmArtifactMinConfidence = Number(env.TRACABOT_WM_ARTIFACT_MIN_CONFIDENCE || 40);
   const wmArtifactMaxTextChars = Number(env.TRACABOT_WM_ARTIFACT_MAX_TEXT_CHARS || 700);
   const artifactOptOutChats = parseChatIdList(env.TRACABOT_ARTIFACT_OPT_OUT_CHATS || '', 'TRACABOT_ARTIFACT_OPT_OUT_CHATS');
-  const banContextMaxMessages = Number(env.TRACABOT_BAN_CONTEXT_MAX_MESSAGES || 8);
-  const banContextMaxAgeMinutes = Number(env.TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES || 60);
+  const banContextMaxMessages = Number(env.TRACABOT_BAN_CONTEXT_MAX_MESSAGES || 20);
+  const banContextMaxAgeMinutes = Number(env.TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES || 1440);
   const banContextMaxTextChars = Number(env.TRACABOT_BAN_CONTEXT_MAX_TEXT_CHARS || 1000);
   const pendingReviewNotificationIntervalHours = Number(env.TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS || 12);
   const instanceId = String(env.TRACABOT_INSTANCE_ID || '').trim();
@@ -393,11 +393,11 @@ export function loadConfig(env = process.env) {
   if (!Number.isFinite(wmArtifactMaxTextChars) || wmArtifactMaxTextChars < 160 || wmArtifactMaxTextChars > 2000) {
     throw new Error('TRACABOT_WM_ARTIFACT_MAX_TEXT_CHARS must be a number from 160 to 2000');
   }
-  if (!Number.isFinite(banContextMaxMessages) || banContextMaxMessages < 1 || banContextMaxMessages > 20) {
-    throw new Error('TRACABOT_BAN_CONTEXT_MAX_MESSAGES must be a number from 1 to 20');
+  if (!Number.isFinite(banContextMaxMessages) || banContextMaxMessages < 1 || banContextMaxMessages > 50) {
+    throw new Error('TRACABOT_BAN_CONTEXT_MAX_MESSAGES must be a number from 1 to 50');
   }
-  if (!Number.isFinite(banContextMaxAgeMinutes) || banContextMaxAgeMinutes < 5 || banContextMaxAgeMinutes > 1440) {
-    throw new Error('TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES must be a number from 5 to 1440');
+  if (!Number.isFinite(banContextMaxAgeMinutes) || banContextMaxAgeMinutes < 5 || banContextMaxAgeMinutes > 10080) {
+    throw new Error('TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES must be a number from 5 to 10080');
   }
   if (!Number.isFinite(banContextMaxTextChars) || banContextMaxTextChars < 160 || banContextMaxTextChars > 2000) {
     throw new Error('TRACABOT_BAN_CONTEXT_MAX_TEXT_CHARS must be a number from 160 to 2000');

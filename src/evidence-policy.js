@@ -617,6 +617,8 @@ function publicBanContext(p = {}) {
     label: 'recent pre-ban context; causal link unverified',
     messageCount: Math.max(0, Number(context.observed_message_count || 0)),
     textMessageCount: Math.max(0, Number(context.text_message_count || 0)),
+    chatsObserved: Math.max(0, Math.min(50, Number(context.chats_observed || 0))),
+    priorBans: Math.max(0, Math.min(1000, Number(context.history?.prior_bans || 0))),
     mediaOnly: context.media_only === true,
     partial: context.partial === true,
     behaviorFlags: publicBehaviorFlags(context.behavior_flags || [], 5),

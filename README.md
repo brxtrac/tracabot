@@ -184,9 +184,9 @@ What the Bot API can and cannot provide:
 - **Not available:** Telegram Recent Actions, the admin log, bans that happened before TRACaBot was installed, or a reason the admin did not supply. TRACaBot does not fabricate a reason, infer one from the last message, or silently add a userbot/MTProto credential.
 - If no reason is available, the record says `reason not provided`. An explicit `/ban <reason>` reason is recorded when an admin chooses to supply one.
 
-When message context is available, TRACaBot attaches up to 8 recently observed messages from the same stable user ID in the same chat, from the 60 minutes before the live ban. The bot must have seen those messages; it does not fetch chat history, follow later messages, or read media. Each entry keeps bounded text/caption locally, while the record labels the whole set **“recent pre-ban context; causal link unverified”**. It is never presented as the message that caused the ban.
+When message context is available, TRACaBot attaches up to 20 recently observed messages from the same stable numeric Telegram user ID across the chats where the bot observed them, from the 24 hours before the live ban. Both limits are configurable up to 50 messages and seven days. Chats listed in `TRACABOT_ARTIFACT_OPT_OUT_CHATS` are excluded from cross-chat selection. The bot must have seen those messages; it does not fetch chat history, follow later messages, or read media. Each entry keeps bounded text/caption locally, while the record labels the whole set **“recent pre-ban context; causal link unverified”**. It is never presented as the message that caused the ban.
 
-The context is classified with deterministic local signals into `unknown`, `behavior`, `spam`, `suspected_scam`, or `suspected_campaign`, with a triage severity. These are evidence-based suspicions, not a confirmed scam, not a statement of admin intent, and not grounds for new automatic enforcement. Missing messages, media-only messages, or text with no known signal produce partial or `unknown` context instead of invented content. Raw context text stays local; copies inside older ban events are redacted on store startup and on later store activity (throttled to at most once per hour) after the 7-day observed-message retention window. Message-cache text is removed by the same activity-based expiry. Public sharing carries only the category, severity, confidence, message counts, and bounded domains/wallets/patterns. Set `TRACABOT_BAN_CONTEXT=false` to disable content capture.
+The context is classified with deterministic local signals into `unknown`, `behavior`, `spam`, `suspected_scam`, or `suspected_campaign`, with a triage severity. Context is gathered only from permitted chats where the bot observed the same numeric Telegram user ID, not only the banning chat, and the record also counts that ID's prior local bans and findings before the current action. Overturned or corrected bans, promoted copies of a local record, and a colliding numeric ID from a non-Telegram platform are not counted. These are evidence-based suspicions, not a confirmed scam, not a statement of admin intent, and not grounds for new automatic enforcement. Missing messages, media-only messages, or text with no known signal produce partial or `unknown` context instead of invented content. Raw context text and per-chat provenance stay local; copies inside older ban events are redacted on store startup and on later store activity (throttled to at most once per hour) after the 7-day observed-message retention window. Message-cache text is removed by the same activity-based expiry. Public sharing carries only the category, severity, confidence, message counts, aggregate chat and prior-ban counts, and bounded domains/wallets/patterns. Set `TRACABOT_BAN_CONTEXT=false` to disable content capture.
 
 A live admin ban is `admin_enforcement`, not `confirmed_scam`. With operator graph writes and automatic promotion enabled, eligible provenance-backed enforcement records are shared automatically as enforcement-only claims. Auto-sharing fails closed unless explicit consent, verified action provenance, and a valid target are present; high confidence or corroborating roots cannot bypass that gate. They do not carry scam verdicts and cannot by themselves trigger a cross-community ban. An observed unban records a `review_overturned` correction; the original enforcement record remains as history instead of being silently erased.
 
@@ -432,10 +432,12 @@ TRACABOT_CHANNEL_MEMORY=true
 TRACABOT_CHANNEL_MEMORY_MIN_CONFIDENCE=80
 TRACABOT_CHANNEL_MEMORY_MAX_TEXT_CHARS=1000
 # Bounded local context for live native admin bans. Captures messages the bot
-# already observed from the same user/chat before the ban; never a claimed cause.
+# already observed from the same numeric user across permitted chats before the
+# ban; never a claimed cause. Chats in TRACABOT_ARTIFACT_OPT_OUT_CHATS are
+# excluded from cross-chat selection.
 TRACABOT_BAN_CONTEXT=true
-TRACABOT_BAN_CONTEXT_MAX_MESSAGES=8
-TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES=60
+TRACABOT_BAN_CONTEXT_MAX_MESSAGES=20
+TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES=1440
 TRACABOT_BAN_CONTEXT_MAX_TEXT_CHARS=1000
 TRACABOT_AUTO_BAN=false
 # Silent exact-identity join protection. Default is observe/log only.

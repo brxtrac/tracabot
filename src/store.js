@@ -432,10 +432,10 @@ export class EventStore {
     const sinceSeconds = Number(since);
     if (!Number.isFinite(beforeSeconds)) return [];
     return this.db.prepare(`
-      SELECT message_id, text, caption, has_media, message_date, observed_at
+      SELECT chat_id, message_id, text, caption, has_media, message_date, observed_at
       FROM observed_messages
       WHERE chat_id = ? AND user_id = ? AND message_date IS NOT NULL
-        AND message_date <= ? AND message_date >= ?
+        AND message_date <= ? AND message_date >= ? AND observed_at >= ?
       ORDER BY message_date DESC, message_id DESC
       LIMIT ?
     `).all(
@@ -443,8 +443,46 @@ export class EventStore {
       String(userId),
       beforeSeconds,
       Number.isFinite(sinceSeconds) ? sinceSeconds : beforeSeconds,
+      new Date(Date.now() - OBSERVED_MESSAGE_TTL_MS).toISOString(),
       Math.min(OBSERVED_MESSAGE_MAX_PER_USER, Math.max(1, Number(limit) || 8))
     ).map((row) => ({
+      chat_id: String(row.chat_id),
+      message_id: Number(row.message_id),
+      text: String(row.text || ''),
+      caption: String(row.caption || ''),
+      has_media: Number(row.has_media) === 1,
+      message_date: Number(row.message_date),
+      observed_at: row.observed_at
+    }));
+  }
+
+  // Same retention and bounds as recentMessages, but across every chat this bot
+  // observed. A banned user's posts in other watched groups are the main clue
+  // for cross-group campaigns. Opted-out source chats are excluded before the
+  // limit is applied so they cannot crowd out permitted context.
+  recentMessagesAcrossChats(userId, { before, since, limit = 8, excludeChatIds = [] } = {}) {
+    const beforeSeconds = Number(before);
+    const sinceSeconds = Number(since);
+    if (!Number.isFinite(beforeSeconds)) return [];
+    const excluded = [...new Set((Array.isArray(excludeChatIds) ? excludeChatIds : []).map((value) => String(value)))];
+    const exclusion = excluded.length ? `AND chat_id NOT IN (${excluded.map(() => '?').join(', ')})` : '';
+    return this.db.prepare(`
+      SELECT chat_id, message_id, text, caption, has_media, message_date, observed_at
+      FROM observed_messages
+      WHERE user_id = ? AND message_date IS NOT NULL
+        AND message_date <= ? AND message_date >= ? AND observed_at >= ?
+        ${exclusion}
+      ORDER BY message_date DESC, message_id DESC
+      LIMIT ?
+    `).all(
+      String(userId),
+      beforeSeconds,
+      Number.isFinite(sinceSeconds) ? sinceSeconds : beforeSeconds,
+      new Date(Date.now() - OBSERVED_MESSAGE_TTL_MS).toISOString(),
+      ...excluded,
+      Math.min(OBSERVED_MESSAGE_MAX_PER_USER, Math.max(1, Number(limit) || 8))
+    ).map((row) => ({
+      chat_id: String(row.chat_id),
       message_id: Number(row.message_id),
       text: String(row.text || ''),
       caption: String(row.caption || ''),

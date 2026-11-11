@@ -166,7 +166,7 @@ test('bounds persisted observed messages by age and per-user count', () => {
   assert.deepEqual(store.knownMessageIds('-100', '77'), Array.from({ length: 100 }, (_, index) => index + 2));
 });
 
-test('stores bounded message text for same-chat same-user pre-ban context only', () => {
+test('stores bounded message text for same-user pre-ban context across chats', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'tracabot-')), 'events.sqlite');
   const store = new EventStore(path);
   store.rememberMessage('-100', '77', 11, { text: 'first', caption: '', hasMedia: false, date: 1000 });
@@ -176,13 +176,29 @@ test('stores bounded message text for same-chat same-user pre-ban context only',
 
   const rows = store.recentMessages('-100', '77', { before: 1001, since: 900, limit: 8 });
   assert.deepEqual(rows.map((row) => row.message_id), [12, 11]);
+  assert.equal(rows[0].chat_id, '-100');
   assert.equal(rows[0].caption, 'photo caption');
   assert.equal(rows[0].has_media, true);
   assert.deepEqual(store.recentMessages('-100', '77', { before: 1000, since: 900, limit: 8 }).map((row) => row.message_id), [11]);
   assert.deepEqual(store.recentMessages('-100', '77', { before: 1001, since: 1001, limit: 8 }).map((row) => row.message_id), [12]);
 
+  const crossChat = store.recentMessagesAcrossChats('77', { before: 1001, since: 900, limit: 8 });
+  assert.deepEqual(crossChat.map((row) => row.message_id), [14, 12, 11]);
+  assert.deepEqual(crossChat.map((row) => row.chat_id), ['-200', '-100', '-100']);
+  assert.deepEqual(store.recentMessagesAcrossChats('77', { before: 1001, since: 900, limit: 8, excludeChatIds: ['-200'] }).map((row) => row.message_id), [12, 11]);
+
   const reopened = new EventStore(path);
   assert.equal(reopened.recentMessages('-100', '77', { before: 1001, since: 900, limit: 8 })[0].caption, 'photo caption');
+});
+
+test('observed-message context excludes expired rows before pruning runs', () => {
+  const store = new EventStore(join(mkdtempSync(join(tmpdir(), 'tracabot-')), 'events.sqlite'));
+  store.rememberMessage('-100', '77', 21, { text: 'expired text', date: 1000 });
+  store.rememberMessage('-100', '77', 22, { text: 'retained text', date: 1001 });
+  store.db.prepare('UPDATE observed_messages SET observed_at = ? WHERE message_id = ?')
+    .run(new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(), 21);
+  assert.deepEqual(store.recentMessages('-100', '77', { before: 1002, since: 900, limit: 8 }).map((row) => row.message_id), [22]);
+  assert.deepEqual(store.recentMessagesAcrossChats('77', { before: 1002, since: 900, limit: 8 }).map((row) => row.message_id), [22]);
 });
 
 test('activity cleanup expires cached text and old raw ban-context text without restart', () => {

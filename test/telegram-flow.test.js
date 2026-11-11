@@ -1251,7 +1251,7 @@ test('native admin unban records a correction and retracts the shared claim', as
   assert.equal(evaluateEvidence(ban, { history: bot.store.all() }).claimLevel, 'retracted');
 });
 
-test('native admin ban attaches bounded same-user same-chat pre-ban context with text and caption', async () => {
+test('native admin ban attaches bounded same-user cross-chat pre-ban context with text and caption', async () => {
   const { bot } = makeBot({ canBan: true, configOverrides: { banContextMaxAgeMinutes: 5 } });
   const chat = { id: -100, title: 'demo', type: 'supergroup' };
   const otherChat = { id: -200, title: 'other', type: 'supergroup' };
@@ -1279,17 +1279,123 @@ test('native admin ban attaches bounded same-user same-chat pre-ban context with
     && event.payload?.source === 'native_chat_member_admin_ban'
     && event.payload?.provenance !== 'automatic_evidence_policy');
   assert.equal(ban.payload.ban_context.causal_link, 'unverified');
-  assert.equal(ban.payload.ban_context.category, 'suspected_scam');
+  // The same scam text in a second watched chat is the campaign clue, so this
+  // now classifies as a suspected campaign rather than a single-chat incident.
+  assert.equal(ban.payload.ban_context.category, 'suspected_campaign');
   assert.equal(ban.payload.ban_context.confirmed_scam, false);
-  assert.equal(ban.payload.ban_context.observed_message_count, 3);
-  assert.equal(ban.payload.ban_context.text_message_count, 3);
+  assert.equal(ban.payload.ban_context.observed_message_count, 4);
+  assert.equal(ban.payload.ban_context.text_message_count, 4);
   assert.equal(ban.payload.ban_context.media_only_count, 0);
   assert.equal(ban.payload.ban_context.partial, false);
-  assert.deepEqual(ban.payload.ban_context.messages.map((message) => message.message_id), [3, 2, 1]);
-  assert.equal(ban.payload.ban_context.messages[1].text, scamText);
-  assert.equal(ban.payload.ban_context.messages[0].caption, 'wallet screenshot');
+  assert.equal(ban.payload.ban_context.chats_observed, 2);
+  assert.deepEqual(ban.payload.ban_context.messages.map((message) => message.message_id), [5, 3, 2, 1]);
+  assert.equal(ban.payload.ban_context.messages[0].chat_id, '-200');
+  assert.equal(ban.payload.ban_context.messages[2].text, scamText);
+  assert.equal(ban.payload.ban_context.messages[1].caption, 'wallet screenshot');
   assert.match(ban.payload.evidence.join(' '), /causal link unverified/i);
-  assert.doesNotMatch(JSON.stringify(ban.payload.ban_context), /other_user|after the ban|other chat|too old to include/);
+  assert.match(ban.payload.evidence.join(' '), /4 message\(s\) from 2 chat\(s\)/);
+  assert.doesNotMatch(JSON.stringify(ban.payload.ban_context), /other_user|after the ban|too old to include/);
+});
+
+test('native admin ban context excludes opted-out source chats from selection and derived counts', async () => {
+  const { bot } = makeBot({ canBan: true, configOverrides: { artifactOptOutChats: ['-200'] } });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  const otherChat = { id: -200, title: 'opted-out', type: 'supergroup' };
+  const member = { id: 510, username: 'context_optout', first_name: 'Context', is_bot: false };
+  bot.rememberUserMessage({ chat, from: member, message_id: 1, date: 1900, text: 'permitted https://good.example/claim' });
+  bot.rememberUserMessage({ chat: otherChat, from: member, message_id: 2, date: 1901, text: 'do not share https://optedout.example/claim' });
+
+  await bot.handleChatMemberUpdate({
+    chat, from: { id: 1, username: 'admin' }, date: 2000,
+    old_chat_member: { status: 'member', user: member },
+    new_chat_member: { status: 'kicked', user: member }
+  });
+  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed'
+    && event.payload?.source === 'native_chat_member_admin_ban');
+  assert.equal(ban.payload.ban_context.observed_message_count, 1);
+  assert.equal(ban.payload.ban_context.chats_observed, 1);
+  assert.deepEqual(ban.payload.ban_context.source_chat_ids, ['-100']);
+  assert.deepEqual(ban.payload.ban_context.indicators.domains, ['good.example']);
+  assert.doesNotMatch(JSON.stringify(ban.payload.ban_context), /optedout\.example/);
+  assert.equal(ban.payload.consent_to_share, true);
+
+  const denied = makeBot({ canBan: true, configOverrides: { artifactOptOutChats: ['-100'] } });
+  denied.bot.rememberUserMessage({ chat, from: member, message_id: 3, date: 1900, text: 'local context' });
+  await denied.bot.handleChatMemberUpdate({
+    chat, from: { id: 1, username: 'admin' }, date: 2000,
+    old_chat_member: { status: 'member', user: member },
+    new_chat_member: { status: 'kicked', user: member }
+  });
+  const deniedBan = denied.bot.store.all().find((event) => event.event_type === 'ban_executed'
+    && event.payload?.source === 'native_chat_member_admin_ban');
+  assert.equal(deniedBan.payload.ban_context.observed_message_count, 1);
+  assert.equal(deniedBan.payload.consent_to_share, false);
+});
+
+test('prior history is strict numeric Telegram ID, cutoff, correction-aware, and deduplicated', async () => {
+  const { bot } = makeBot({ canBan: true, configOverrides: { artifactOptOutChats: ['-600'] } });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  const member = { id: 700, username: 'prior_user', first_name: 'Prior', is_bot: false };
+  const before = '1970-01-01T00:20:00.000Z';
+  bot.store.append({
+    id: 'prior-local', event_type: 'ban_executed', timestamp: before,
+    chat: { id: -300 }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'prior-copy', event_type: 'ban_executed', timestamp: '1970-01-01T00:21:00.000Z',
+    chat: { id: -300 }, user: { id: 700 },
+    payload: { target: { id: 700 }, provenance: 'automatic_evidence_policy', source_event_id: 'prior-local' }
+  });
+  bot.store.append({
+    id: 'discord-ban', event_type: 'ban_executed', timestamp: before, platform: 'discord',
+    chat: { id: 'discord-channel' }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'other-user', event_type: 'ban_executed', timestamp: before,
+    chat: { id: -300 }, user: { id: 701, username: 'prior_user' }, payload: { target: { id: 701, username: 'prior_user' } }
+  });
+  bot.store.append({
+    id: 'prior-overturned', event_type: 'ban_executed', timestamp: '1970-01-01T00:23:00.000Z',
+    chat: { id: -400 }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'overturn-correction', event_type: 'review_overturned', timestamp: '1970-01-01T00:24:00.000Z',
+    chat: { id: -400 }, user: { id: 1 }, payload: { target_event_id: 'prior-overturned', decision: 'reject' }
+  });
+  bot.store.append({
+    id: 'prior-after', event_type: 'ban_executed', timestamp: '1970-01-01T01:00:00.000Z',
+    chat: { id: -500 }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'prior-opted', event_type: 'ban_executed', timestamp: before,
+    chat: { id: -600 }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'prior-finding', event_type: 'fraud_finding', timestamp: before,
+    chat: { id: -300 }, user: { id: 700 }, payload: { target: { id: 700 }, confidence: 90 }
+  });
+  bot.store.append({
+    id: 'prior-finding-copy', event_type: 'fraud_finding', timestamp: '1970-01-01T00:21:00.000Z',
+    chat: { id: -300 }, user: { id: 700 },
+    payload: { target: { id: 700 }, provenance: 'automatic_evidence_policy', source_event_id: 'prior-finding' }
+  });
+  bot.store.append({
+    id: 'prior-finding-opted', event_type: 'fraud_finding', timestamp: before,
+    chat: { id: -600 }, user: { id: 700 }, payload: { target: { id: 700 }, confidence: 90 }
+  });
+
+  await bot.handleChatMemberUpdate({
+    chat, from: { id: 1, username: 'admin' }, date: 3000,
+    old_chat_member: { status: 'member', user: member },
+    new_chat_member: { status: 'kicked', user: member }
+  });
+  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed'
+    && event.payload?.source === 'native_chat_member_admin_ban');
+  assert.equal(ban.payload.ban_context.history.prior_bans, 1);
+  assert.equal(ban.payload.ban_context.history.chats, 1);
+  assert.equal(ban.payload.ban_context.history.overturned_bans, 1);
+  assert.equal(ban.payload.ban_context.history.prior_findings, 1);
+  assert.equal(ban.payload.ban_context.history.last_prior_ban_at, before);
 });
 
 test('native admin ban records missing or media-only context without inventing content', async () => {

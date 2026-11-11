@@ -593,6 +593,26 @@ function sharingDenied(payload = {}) {
   return payload.consent_to_share === false || payload.privacy_opt_out === true;
 }
 
+// Local Telegram records have no platform field. An explicit non-Telegram
+// platform must never join the same numeric user ID across product boundaries.
+function eventPlatform(event = {}) {
+  const raw = event.platform ?? event.user?.platform ?? event.payload?.platform ?? event.payload?.source_platform ?? '';
+  const value = String(raw || '').trim().toLowerCase();
+  if (!value) return 'telegram';
+  if (value === 'telegram' || value === 'tg' || value.startsWith('telegram_')) return 'telegram';
+  return value;
+}
+
+function eventTargetId(event = {}) {
+  const value = event.payload?.target?.id ?? event.payload?.reviewed_target?.id ?? event.user?.id;
+  return value === undefined || value === null ? '' : String(value);
+}
+
+function eventOccurredMs(event = {}) {
+  const parsed = Date.parse(event.payload?.occurred_at || event.timestamp || '');
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
 function hasEvidenceForDkg(eventType = '', payload = {}) {
   if (sharingDenied(payload)) return false;
   if (['risk_check', 'risk_query', 'scam_detection'].includes(eventType)) return false;
@@ -703,19 +723,87 @@ export class TelegramShieldBot {
     });
   }
 
+  banContextSharingAllowed(chatId) {
+    const optOut = new Set([...(this.config.artifactOptOutChats || [])].map((value) => String(value)));
+    return this.config.autoPromoteEvidence !== false
+      && this.config.dkgWrites !== false
+      && !optOut.has(String(chatId || ''));
+  }
+
   buildBanContext(chatId, userId, actionAtMs) {
     if (this.config.banContext === false) return emptyBanContext({ reason: 'context_disabled' });
     const maxMessages = this.config.banContextMaxMessages || BAN_CONTEXT_LIMITS.maxMessages;
     const maxAgeMs = (this.config.banContextMaxAgeMinutes || BAN_CONTEXT_LIMITS.maxAgeMs / 60000) * 60 * 1000;
     const actionAtSeconds = Math.floor(actionAtMs / 1000);
-    const messages = this.store.recentMessages?.(chatId, userId, {
+    const window = {
       before: actionAtSeconds,
       since: actionAtSeconds - Math.floor(maxAgeMs / 1000),
       limit: maxMessages
-    }) || [];
-    return analyzeBanContext(messages, {
-      limits: { ...BAN_CONTEXT_LIMITS, maxMessages, maxAgeMs, maxTextChars: this.config.banContextMaxTextChars || BAN_CONTEXT_LIMITS.maxTextChars }
+    };
+    // Cross-chat first: a banned user's posts in other watched groups are the
+    // strongest available campaign clue. The banning chat stays eligible; other
+    // chats that opted out of shared artifacts are removed inside the query.
+    const optOut = [...(this.config.artifactOptOutChats || [])].map((value) => String(value));
+    const excluded = optOut.filter((id) => id !== String(chatId || ''));
+    const messages = this.store.recentMessagesAcrossChats?.(userId, { ...window, excludeChatIds: excluded }) || [];
+    const scoped = messages.length ? messages : (this.store.recentMessages?.(chatId, userId, window) || []);
+    const occurredAt = new Date(actionAtMs).toISOString();
+    return analyzeBanContext(scoped, {
+      limits: { ...BAN_CONTEXT_LIMITS, maxMessages, maxAgeMs, maxTextChars: this.config.banContextMaxTextChars || BAN_CONTEXT_LIMITS.maxTextChars },
+      history: this.priorHistoryFor(userId, { before: occurredAt, excludeChatIds: optOut })
     });
+  }
+
+  // Prior local enforcement for the same numeric ID. Usernames are reassignable
+  // and must never join two people. Promoted copies repeat their local original,
+  // corrections remove an action from the historical count, and a non-Telegram
+  // platform is excluded even when the numeric ID collides.
+  priorHistoryFor(userId, { before = '', excludeChatIds = [] } = {}) {
+    const empty = { prior_bans: 0, prior_findings: 0, chats: 0, overturned_bans: 0, last_prior_ban_at: '' };
+    const id = String(userId || '');
+    if (!/^\d+$/.test(id)) return empty;
+    const beforeMs = Date.parse(before || '');
+    const excluded = new Set((excludeChatIds || []).map((value) => String(value)));
+    const events = this.store.all();
+    const corrected = new Set();
+    for (const event of events) {
+      if (event.event_type === 'review_overturned' && event.payload?.target_event_id) {
+        corrected.add(String(event.payload.target_event_id));
+      }
+      if (event.event_type === 'appeal_resolved' && event.payload?.ban_event_id && event.payload?.decision === 'overturn') {
+        corrected.add(String(event.payload.ban_event_id));
+      }
+    }
+    const chats = new Set();
+    let priorBans = 0;
+    let priorFindings = 0;
+    let overturnedBans = 0;
+    let lastPriorBanAt = '';
+    for (const event of events) {
+      if (!['ban_executed', 'fraud_finding', 'scam_detection', 'risk_review_needed'].includes(event.event_type)) continue;
+      if (event.payload?.provenance === 'automatic_evidence_policy' || event.payload?.source_event_id) continue;
+      if (eventPlatform(event) !== 'telegram') continue;
+      if (eventTargetId(event) !== id) continue;
+      const occurredMs = eventOccurredMs(event);
+      if (Number.isFinite(beforeMs) && (!Number.isFinite(occurredMs) || occurredMs >= beforeMs)) continue;
+      if (event.payload?.retracted === true || corrected.has(String(event.id))) {
+        if (event.event_type === 'ban_executed') overturnedBans += 1;
+        continue;
+      }
+      if (event.event_type === 'ban_executed') {
+        const chatId = event.payload?.target_chat_id ?? event.chat?.id;
+        if (chatId !== undefined && chatId !== null && excluded.has(String(chatId))) continue;
+        priorBans += 1;
+        if (chatId !== undefined && chatId !== null) chats.add(String(chatId));
+        const stamp = event.payload?.occurred_at || event.timestamp || '';
+        if (stamp && (!lastPriorBanAt || stamp > lastPriorBanAt)) lastPriorBanAt = stamp;
+      } else {
+        const chatId = event.payload?.target_chat_id ?? event.chat?.id;
+        if (chatId !== undefined && chatId !== null && excluded.has(String(chatId))) continue;
+        priorFindings += 1;
+      }
+    }
+    return { prior_bans: priorBans, prior_findings: priorFindings, chats: chats.size, overturned_bans: overturnedBans, last_prior_ban_at: lastPriorBanAt };
   }
 
   async deleteKnownUserMessages(chatId, userId, extraMessageIds = [], effectPrefix = '') {
@@ -1654,7 +1742,7 @@ export class TelegramShieldBot {
       'Add TRACaBot to the group as an admin and keep it running. When any admin bans a member with normal Telegram controls, TRACaBot records the live ban, the admin actor when Telegram provides it, the target, and the time. No /ban command is required.',
       'Effective mode is detected per group from live Telegram membership rights, never from configuration. Admin protection can observe live chat_member bans and use permitted enforcement. Observer mode is partial: it can review actual join service messages and visible messages, but it cannot ban, restrict, delete, unban, challenge, or guarantee a comprehensive ban/join feed.',
       'Telegram does not give bots access to Recent Actions, admin logs, or bans that happened before installation. Unstated ban reasons are labeled “reason not provided”. A recorded ban is enforcement evidence, not proof of a scam.',
-      'When available, TRACaBot also attaches up to 8 recently observed messages from the same user in the same chat (default 60 minutes). They are labeled “recent pre-ban context; causal link unverified” and are never treated as the ban reason or proof of guilt.',
+      'When available, TRACaBot also attaches up to 20 recently observed messages from the same numeric Telegram user across permitted watched chats (default 24 hours; configurable up to 50 messages and seven days). Opted-out chats are excluded. They are labeled “recent pre-ban context; causal link unverified” and are never treated as the ban reason or proof of guilt.',
       '',
       'Silent join protection',
       '',
@@ -2503,9 +2591,16 @@ export class TelegramShieldBot {
         ? 'reason not provided'
         : (ev.payload?.reason || ev.payload?.evidence?.[0] || 'admin action').slice(0, 120);
       const contextCategory = ev.payload?.ban_context?.category || ev.payload?.context_category || '';
-      const contextNote = nativeAdmin && contextCategory && contextCategory !== 'unknown'
-        ? `context ${contextCategory} (unverified)`
-        : '';
+      const context = ev.payload?.ban_context || {};
+      const indicatorCount = (context.indicators?.domains?.length || 0)
+        + (context.indicators?.wallets?.length || 0)
+        + (context.indicators?.patterns?.length || 0);
+      const contextNote = [
+        nativeAdmin && contextCategory && contextCategory !== 'unknown' ? `context ${contextCategory} (unverified)` : '',
+        Number(context.chats_observed || 0) > 1 ? `${context.chats_observed} chats` : '',
+        indicatorCount ? `${indicatorCount} indicators` : '',
+        Number(context.history?.prior_bans || 0) ? `${context.history.prior_bans} prior bans` : ''
+      ].filter(Boolean).join(' · ');
 
       const summary = [nativeAdmin ? 'native admin' : '', actor, reason, contextNote].filter(Boolean).join(' · ');
 
@@ -7555,9 +7650,15 @@ export class TelegramShieldBot {
     const actionAtMs = flag > 0 ? flag * 1000 : Date.now();
     const occurredAt = new Date(actionAtMs).toISOString();
     const banContext = this.buildBanContext(chatMemberUpdate.chat?.id, member.id, actionAtMs);
+    const indicatorCount = (banContext.indicators?.domains?.length || 0)
+      + (banContext.indicators?.wallets?.length || 0)
+      + (banContext.indicators?.patterns?.length || 0);
+    const historyLine = banContext.history?.prior_bans
+      ? `; ${banContext.history.prior_bans} prior recorded ban(s) across ${banContext.history.chats} chat(s)`
+      : '';
     const contextLine = banContext.observed_message_count > 0
-      ? `Recent observed pre-ban context: ${banContext.observed_message_count} message(s), category ${banContext.category}; causal link unverified`
-      : 'No messages from this target were observed by the bot before the ban; ban context unavailable';
+      ? `Recent observed pre-ban context: ${banContext.observed_message_count} message(s) from ${banContext.chats_observed || 1} chat(s), ${indicatorCount} indicator(s), category ${banContext.category}; causal link unverified${historyLine}`
+      : `No messages from this target were observed by the bot before the ban; ban context unavailable${historyLine}`;
     const event = await this.record('ban_executed', {
       chat: chatMemberUpdate.chat,
       from: member,
@@ -7569,7 +7670,7 @@ export class TelegramShieldBot {
       reason_provided: false,
       admin_verified: true,
       enforcement_verified: true,
-      consent_to_share: this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false,
+      consent_to_share: this.banContextSharingAllowed(chatMemberUpdate.chat?.id),
       enforcement_action: 'ban',
       enforcement_observed_from: 'telegram_chat_member',
       enforcement_source: 'telegram_chat_member',

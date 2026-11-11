@@ -32,6 +32,15 @@ function payload(event = {}) {
   return event.payload && typeof event.payload === 'object' ? event.payload : {};
 }
 
+// A chat may opt out after the local ban was recorded. Re-check the source
+// chats at promotion time so new sharing cannot bypass the current opt-out list.
+function contextSharingDenied(event = {}, config = {}) {
+  const optOut = new Set((Array.isArray(config.artifactOptOutChats) ? config.artifactOptOutChats : []).map((value) => String(value)));
+  if (!optOut.size) return false;
+  const chats = payload(event).ban_context?.source_chat_ids;
+  return Array.isArray(chats) && chats.some((chatId) => optOut.has(String(chatId)));
+}
+
 function safeBanContext(event = {}) {
   const context = payload(event).ban_context;
   if (!context || typeof context !== 'object') return null;
@@ -48,6 +57,8 @@ function safeBanContext(event = {}) {
     text_message_count: Number(context.text_message_count || 0),
     media_only: context.media_only === true,
     partial: context.partial === true,
+    chats_observed: Number(context.chats_observed || 0),
+    history: { prior_bans: Number(context.history?.prior_bans || 0), chats: Number(context.history?.chats || 0) },
     behavior_flags: (context.behavior_flags || []).slice(0, 5).map(String),
     indicators: {
       domains: (context.indicators?.domains || []).slice(0, 10),
@@ -157,6 +168,7 @@ export async function promoteEligibleEvidence({
   const candidates = history
     .filter((event) => event?.id && event.event_type)
     .filter((event) => event.payload?.provenance !== 'automatic_evidence_policy')
+    .filter((event) => !contextSharingDenied(event, config))
     .filter((event) => {
       const p = event.payload || {};
       return event.event_type === 'evidence_submission'

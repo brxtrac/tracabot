@@ -872,6 +872,10 @@ test('shared enforcement triples never expose raw admin, target, or community id
         text_message_count: 1,
         media_only: false,
         partial: false,
+        chats_observed: 2,
+        messages_by_chat: [{ chat_id: '-1009876543210', count: 1 }],
+        source_chat_ids: ['-1009876543210', '-1001111111111'],
+        history: { prior_bans: 3, prior_findings: 1, chats: 2, last_prior_ban_at: '2026-01-01T00:00:00.000Z' },
         indicators: { domains: ['https://api_token:secret@evil.example/claim?token=abc123'], wallets: ['https://api_token:secret@evil.example/claim?token=abc123'], patterns: ['wallet-drain'] },
         messages: [{ message_id: 33, text: 'raw private context text https://api_token:secret@evil.example/claim?token=abc123', caption: '' }]
       },
@@ -886,6 +890,7 @@ test('shared enforcement triples never expose raw admin, target, or community id
   const serialized = JSON.stringify(result.triples);
   assert.doesNotMatch(serialized, /424242|secret_admin|8388593201|banned_user|-1009876543210|Private Community|private-community-42/);
   assert.doesNotMatch(serialized, /raw private context text/);
+  assert.doesNotMatch(serialized, /messages_by_chat|last_prior_ban_at|prior_findings|source_chat_ids|-1001111111111/);
   assert.doesNotMatch(JSON.stringify(adapterClient.calls), /raw private context text|api_token|secret|abc123|token=/);
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#targetIdentity') && triple.object.startsWith('"hmac:v1:')));
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#communityToken') && triple.object.startsWith('"hmac:v1:')));
@@ -893,6 +898,8 @@ test('shared enforcement triples never expose raw admin, target, or community id
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextCausalLink') && triple.object === '"unverified"'));
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextDomain') && triple.object === '"evil.example"'));
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextBehaviorFlag') && triple.object === '"threat"'));
+  assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextChatsObserved') && triple.object === '"2"'));
+  assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextPriorBans') && triple.object === '"3"'));
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#reasonProvided') && triple.object === '"false"'));
   assert.equal(result.triples.some((triple) => /#(?:banContextMessage|banContextText|messageText|performed_by|performedBy|moderatorUsername|moderatorTelegramUserId|targetUsername|targetTelegramUserId|communityId|telegramChatId)$/.test(triple.predicate)), false);
 });

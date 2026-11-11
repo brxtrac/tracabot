@@ -304,7 +304,7 @@ function onboarding(config = {}) {
         ? 'Automatic graph sharing is disabled in this deployment; enforcement records still carry explicit reason status locally.'
         : 'Eligible live bans are shared automatically as admin_enforcement claims. They are not confirmed scams and do not by themselves trigger cross-community bans.',
       reasonFallback: 'reason not provided',
-      context: 'When the bot already observed messages from the same user and chat, up to 8 messages from the preceding 60 minutes may be attached as recent pre-ban context. The label is "recent pre-ban context; causal link unverified". Media-only or unobserved context stays unknown; raw text stays local.',
+      context: 'When the bot already observed messages from the same numeric Telegram user ID, up to 20 messages from the preceding 24 hours may be attached as recent pre-ban context across permitted watched chats (configurable up to 50 messages and seven days). Opted-out chats are excluded. The label is "recent pre-ban context; causal link unverified". Media-only or unobserved context stays unknown; raw text and per-chat provenance stay local.',
       unavailable: [
         'Telegram Recent Actions or the admin log',
         'Bans that happened before TRACaBot was installed',
