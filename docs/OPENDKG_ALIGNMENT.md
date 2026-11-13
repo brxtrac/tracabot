@@ -56,7 +56,7 @@ decision.
   contributor approval for that repository's license; this record and
   `CONTRIBUTING.md` provide that disclosure, and incoming contributions are
   accepted under MIT.
-- **Contributions:** see [`CONTRIBUTING.md`](./CONTRIBUTING.md). OpenDKG's
+- **Contributions:** see [`CONTRIBUTING.md`](../CONTRIBUTING.md). OpenDKG's
   existing Contributor Agreement and DCO requirements still apply where the
   organization requires them; this repository's MIT terms do not replace them.
 
