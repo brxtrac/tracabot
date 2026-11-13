@@ -6,11 +6,11 @@ TRACaBot is an OpenClaw + Telegram + OriginTrail DKG v10 intelligent anti-scam b
 
 ## OpenDKG Collaboration Status
 
-TRACaBot is an independent, MIT-licensed project published in the new repository [OpenDKG/tracabot](https://github.com/OpenDKG/tracabot), with its original maintainer repository and history retained at [brxtrac/tracabot](https://github.com/brxtrac/tracabot). This is a new repository, not a transfer. Publication does not create a shared graph or funding commitment, change the license, or grant umbrella roles any TRACaBot curator, admin, token, or enforcement authority.
+TRACaBot is an independent project licensed under GPL-3.0-or-later, published in the new repository [OpenDKG/tracabot](https://github.com/OpenDKG/tracabot), with its original maintainer repository and history retained at [brxtrac/tracabot](https://github.com/brxtrac/tracabot). This is a new repository, not a transfer. Publication does not create a shared graph or funding commitment, and it does not grant umbrella roles any TRACaBot curator, admin, token, or enforcement authority. The repository remains private; the license change does not itself authorize public source release.
 
 The current product direction, implemented-versus-planned scope, worker sequence, acceptance tests, and release gates for the next milestone are in [docs/DEVELOPMENT_PLAN.md](./docs/DEVELOPMENT_PLAN.md).
 
-TRACaBot remains MIT-licensed. The repository-specific exception record is in [docs/OPENDKG_ALIGNMENT.md](./docs/OPENDKG_ALIGNMENT.md#repository-specific-license-exception-2026-11-07); it does not change OpenDKG's Apache-2.0 default or claim founder unanimity.
+TRACaBot is licensed under GPL-3.0-or-later; [`NOTICE`](./NOTICE) records the copyright, the GPL grant, and the MIT permission notice for prior releases and contributions. Prior MIT releases and contributions are not retroactively revoked, and third-party material remains under its own license. The repository-specific license record is in [docs/OPENDKG_ALIGNMENT.md](./docs/OPENDKG_ALIGNMENT.md#repository-specific-license-exception-2026-11-07); it does not change OpenDKG's Apache-2.0 default or claim founder unanimity.
 
 The recorded ownership boundaries, privacy separation, proposed contribution and funding mapping, readiness checklist, and remaining decisions are in [docs/OPENDKG_ALIGNMENT.md](./docs/OPENDKG_ALIGNMENT.md). Private contact details are never published.
 

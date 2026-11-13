@@ -1,6 +1,6 @@
 # Contributing
 
-TRACaBot is an independent, MIT-licensed project maintained for the OriginTrail
+TRACaBot is an independent project licensed under GPL-3.0-or-later, maintained for the OriginTrail
 DKG v10 integration bounty with a minimum six-month support window after
 registry acceptance. It is published in the new repository
 [OpenDKG/tracabot](https://github.com/OpenDKG/tracabot), with its original
@@ -67,23 +67,27 @@ credentials, raw identifiers, and other non-public material before publishing.
 
 ## License
 
-TRACaBot is released under the MIT License in [`LICENSE`](./LICENSE). The
-license text and copyright notice are unchanged. This repository retains MIT as
-a repository-specific written exception to OpenDKG's Apache-2.0 default; it does
-not change that default or relicense existing contributions. See
+TRACaBot is released under GPL-3.0-or-later in [`LICENSE`](./LICENSE). [`NOTICE`](./NOTICE)
+records the copyright, the GPL grant, and the MIT permission notice for prior
+releases and contributions. This repository retains GPL-3.0-or-later as a
+repository-specific written exception to OpenDKG's Apache-2.0 default; it does
+not change that default or relicense third-party material. The change is not
+retroactive: releases, packages, and contributions accepted before it remain
+under the MIT terms recorded in [`NOTICE`](./NOTICE). See
 [`docs/OPENDKG_ALIGNMENT.md`](./docs/OPENDKG_ALIGNMENT.md#repository-specific-license-exception-2026-11-07).
 
 By intentionally submitting a contribution, you agree that it is licensed under
-the repository's MIT terms to the extent you hold the rights, and you confirm
-that you have the authority to grant that license. You retain copyright; this is
-not a copyright assignment.
+the repository's GPL-3.0-or-later terms to the extent you hold the rights, and
+you confirm that you have the authority to grant that license. You retain
+copyright; this is not a copyright assignment.
 
 OpenDKG's existing contribution process still applies. Contributors must follow
 the [OpenDKG Contributor Agreement v1.0](https://github.com/OpenDKG/.github/blob/d56279b4f3c25dd8f9e68699d61be23a0c7a6b07/CONTRIBUTOR_AGREEMENT.md)
 at the revision pinned by OpenDKG's public adoption record, and use the
 Developer Certificate of Origin `Signed-off-by` trailer where required. Those
 organization requirements are separate from, and do not replace, the
-repository's MIT license. Do not submit code you cannot license under MIT.
+repository's GPL-3.0-or-later license. Do not submit code you cannot license
+under GPL-3.0-or-later.
 
 ## Security and privacy
 

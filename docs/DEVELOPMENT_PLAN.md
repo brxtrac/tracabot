@@ -164,6 +164,7 @@ Also required:
 - Focused and combined tests pass; independent privacy and security review clears the integrated diff.
 - Runtime and release isolation, one-poller safeguards, and backup/restore are verified before production deployment.
 - Existing configuration is unchanged unless separately approved; advisory exchange defaults off.
+- Current source licensing is settled as GPL-3.0-or-later, with prior MIT releases and contributions recorded in `NOTICE`. The repository remains private; public source release, package publication, and any visibility change still require separate authorization plus third-party and provenance checks.
 - Pilot audience, data use, retention, and shutdown/correction procedures are explicit.
 
 Stop or narrow the work when actual DKG visibility cannot enforce the intended audience, issuer status cannot be independently validated, an unrelated community cannot operate the bot without original-community configuration or developer intervention, review effort exceeds value, participants do not understand the data flow, or the integration only duplicates a simpler local workflow. Narrow only the affected scope, never authentication or consent.
@@ -200,4 +201,4 @@ Current integration seams are listed in the internal plan; the important ones ar
 
 Do not assume the wiki license, deployment, or repository details are current. Do not merge rejected branches, run the importer, start a second poller, publish evidence, change consent settings, deploy, or change repository visibility without the applicable authorization.
 
-Open decisions: license and distribution terms (an unreviewed local license-metadata change is excluded from this baseline; this document does not settle it and no package publication should rely on it); DKG visibility and authentication mechanism; issuer rotation; claim status and tombstone retention; Axiom UI seam; RepNet canonical mapping; named staffing, dates, budget, and support ownership.
+Open decisions: public source and package release authorization (the current source license is GPL-3.0-or-later and the repository remains private; this document does not authorize publication); DKG visibility and authentication mechanism; issuer rotation; claim status and tombstone retention; Axiom UI seam; RepNet canonical mapping; named staffing, dates, budget, and support ownership.

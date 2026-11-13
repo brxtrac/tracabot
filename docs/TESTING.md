@@ -23,7 +23,7 @@ Expected result:
 
 - All tests pass, including join-protection decisions (allow/flag/remove, graph outage, stale/retracted, admin/bot protection, missing rights, duplicate replay), per-group admin/observer mode isolation and refresh, observer quiet/advisory behavior, optional LLM-free operation, creator submission opt-in/retry/dedupe, public API privacy, and exact-identity DKG lookup.
 - Production audit reports `0` vulnerabilities.
-- Package preview includes `bin`, `src`, `skills`, `docs`, `README.md`, `SECURITY.md`, and `LICENSE`.
+- Package preview includes `bin`, `src`, `skills`, `docs`, `README.md`, `SECURITY.md`, `LICENSE`, and `NOTICE`.
 - No live public graph write, deployment, or real user removal is performed by the suite.
 
 ## Demo Mode
