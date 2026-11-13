@@ -382,7 +382,7 @@ npm start
 Watch the logs. You should see:
 
 - Successful connection to Telegram
-- Connection to the DKG node
+- Connection to the DKG node, only when DKG reads or writes are enabled
 - Long polling continuing without a `getUpdates` conflict
 
 Test with a simple command in the group (as an admin):
@@ -402,7 +402,7 @@ curl -fsS "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/deleteWebhook?drop_
 
 Do not put the expanded command, token, or response into logs or shell history on a shared host. Prefer running it from a protected interactive session.
 
-Run the non-Telegram demo to verify DKG writes work:
+If DKG writes are enabled, run the non-Telegram demo to verify them. Skip it in local-only mode:
 
 ```bash
 npm run demo
@@ -536,7 +536,7 @@ Start diagnostics with `sudo systemctl status tracabot.service` and `sudo journa
 
 ## Final Checklist for the Agent
 
-- [ ] DKG + OpenClaw daemon running and reachable
+- [ ] DKG + OpenClaw daemon running and reachable, or deliberately skipped with DKG reads/writes disabled
 - [ ] Telegram bot created with correct commands set
 - [ ] Bot invited to group with proper admin rights; native admin bans are auto-logged from `chat_member` updates
 - [ ] Operator understands admin versus observer mode, `/status` capability/coverage reporting, and that observer groups are quiet and cannot enforce
@@ -556,7 +556,7 @@ Start diagnostics with `sudo systemctl status tracabot.service` and `sudo journa
 - [ ] (Optional) Membership requests reviewed manually; no automatic write access
 - [ ] (Production) `docs/tracabot.service.example` installed with correct paths/user and service is active
 
-Once these are green, the installation is complete and the bot is contributing to (or benefiting from) shared DKG intelligence.
+Once these are green, the installation is complete. With DKG enabled the bot contributes to and benefits from shared DKG intelligence; in local-only mode it provides local Telegram protection with explicitly reduced shared coverage.
 
 ---
 

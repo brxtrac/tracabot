@@ -12,7 +12,7 @@ TRACaBot is a standalone community-safety application for unrelated communities.
 
 A newly onboarded community gets local detection, explanations, moderator review, appeals, and configurable protection without first accumulating its own threat history. With optional collective-knowledge access enabled, it can benefit from permitted, current evidence contributed elsewhere. Receiving knowledge and contributing evidence are separate choices.
 
-TRACaBot is independently deployable on supported platforms, initially Telegram only. Local operation requires no Axiom, RepNet, LLM, token holdings, or operator-run DKG node. Without shared lookup, local protection and review continue with explicit reduced coverage.
+TRACaBot is independently deployable on supported platforms, initially Telegram only. Local operation requires no Axiom, RepNet, LLM, token holdings, or operator-run DKG node. Without shared lookup, local protection and review continue with explicit reduced coverage. Axiom remains the product-family flagship and a complementary read-only consumer; neither Axiom nor RepNet readiness gates this release.
 
 ## 2. Current state at this baseline
 
@@ -55,7 +55,7 @@ Resolve these before the affected build starts; do not infer them from names or 
 
 - **DKG:** installed versions, supported operations, graph identities, writer controls, reader visibility, authenticated issuer/provenance binding, result completeness, correction retrieval, outage behavior, and cost exposure. Graph presence and a literal issuer field are not authentication. Do not infer access isolation from a graph name, namespace, subgraph, or predicate.
 - **Axiom:** actual repository access, supported display/read path, and whether it can attribute an exact hostname without guessing from an IP. Axiom cannot block the standalone release.
-- **RepNet:** actual repository location, implementation state, canonical schema, signing and verifier behavior. Its Phase 0 audit and independent verifier remain prerequisites.
+- **RepNet:** actual repository location, implementation state, canonical schema, signing and verifier behavior. Its Phase 0 audit and independent verifier remain prerequisites. RepNet's own transaction manifest and verifier stay authoritative for transaction state; shared evidence cannot rewrite it.
 
 If the installed DKG cannot enforce the intended audience, restricted payloads stay local or use a separately authenticated private service. Do not label a partition as access control.
 
@@ -151,7 +151,7 @@ Acceptance: third-party verification unchanged; transaction dimensions preserved
 - Do not fetch a status URL supplied by untrusted graph text, log full queried URLs or browsing streams, or let a query result trigger site fetching, shell execution, or policy changes.
 - Share the minimum semantics: subject type and exact identifier, issuer and authority scope, claim class, times and revision, safe evidence references, verification result, audience. No universal confidence score, global person identifier, or sanction instruction.
 - Receiving and contributing are separate. Export defaults off. Consume-only participation must remain possible.
-- No username merging, no universal reputation, no remote ban as proof, no automatic enforcement from shared claims, no LLM requirement, no raw-message pool, no forced contribution.
+- No username merging: any future cross-platform identity claim requires a verified platform binding and declared authority, and a username or display name never establishes identity. No universal reputation, no remote ban as proof, no automatic enforcement from shared claims, no LLM requirement, no raw-message pool, no forced contribution.
 
 ## 7. Release gates and stop conditions
 
@@ -200,4 +200,4 @@ Current integration seams are listed in the internal plan; the important ones ar
 
 Do not assume the wiki license, deployment, or repository details are current. Do not merge rejected branches, run the importer, start a second poller, publish evidence, change consent settings, deploy, or change repository visibility without the applicable authorization.
 
-Open decisions: license and distribution terms (the working tree has an unreviewed license-metadata change; this document does not settle it and no package publication should rely on it); DKG visibility and authentication mechanism; issuer rotation; claim status and tombstone retention; Axiom UI seam; RepNet canonical mapping; named staffing, dates, budget, and support ownership.
+Open decisions: license and distribution terms (an unreviewed local license-metadata change is excluded from this baseline; this document does not settle it and no package publication should rely on it); DKG visibility and authentication mechanism; issuer rotation; claim status and tombstone retention; Axiom UI seam; RepNet canonical mapping; named staffing, dates, budget, and support ownership.
