@@ -2,13 +2,13 @@
   "name": "tracabot",
   "version": "1.0.0",
   "description": "Telegram anti-scam agent that uses OriginTrail DKG v10 Working Memory, Shared Working Memory, and optional Verified Memory.",
-  "homepage": "https://github.com/brxtrac/tracabot#readme",
+  "homepage": "https://github.com/OpenDKG/tracabot#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/brxtrac/tracabot.git"
+    "url": "git+https://github.com/OpenDKG/tracabot.git"
   },
   "bugs": {
-    "url": "https://github.com/brxtrac/tracabot/issues"
+    "url": "https://github.com/OpenDKG/tracabot/issues"
   },
   "type": "module",
   "bin": {
