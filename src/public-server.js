@@ -86,12 +86,23 @@ function curatorWriteAuthorized(req, config = {}) {
   return matchesConfiguredToken(curatorToken(req), config.creatorCuratorToken);
 }
 
-function rateLimiter(limit, windowMs = 60 * 60 * 1000) {
+const RATE_LIMIT_MAX_KEYS = 10000;
+
+function rateLimiter(limit, windowMs = 60 * 60 * 1000, { maxKeys = RATE_LIMIT_MAX_KEYS } = {}) {
   const buckets = new Map();
+  function sweep(cutoff) {
+    for (const [key, stamps] of buckets) {
+      if (!stamps.length || stamps[stamps.length - 1] <= cutoff) buckets.delete(key);
+    }
+    // Still over the cap (many active keys): drop the least recently touched.
+    while (buckets.size >= maxKeys) buckets.delete(buckets.keys().next().value);
+  }
   return {
     allow(key, now = Date.now()) {
       const cutoff = now - windowMs;
       const recent = (buckets.get(key) || []).filter((stamp) => stamp > cutoff);
+      buckets.delete(key);
+      if (!recent.length && buckets.size >= maxKeys) sweep(cutoff);
       if (recent.length >= limit) {
         buckets.set(key, recent);
         return false;
@@ -99,8 +110,35 @@ function rateLimiter(limit, windowMs = 60 * 60 * 1000) {
       recent.push(now);
       buckets.set(key, recent);
       return true;
+    },
+    size() {
+      return buckets.size;
     }
   };
+}
+
+function normalizeAddress(value = '') {
+  const address = String(value || '').trim().replace(/^\[|\]$/g, '');
+  return address.toLowerCase().startsWith('::ffff:') && address.includes('.') ? address.slice(7) : address;
+}
+
+/**
+ * Client address for rate limiting. X-Forwarded-For is honoured only when the
+ * direct peer is a configured trusted proxy (TRACABOT_PUBLIC_TRUSTED_PROXIES);
+ * the client is the right-most forwarded address that is not itself trusted.
+ */
+function clientAddress(req, config = {}) {
+  const peer = normalizeAddress(req.socket?.remoteAddress) || 'unknown';
+  const trusted = new Set((config.publicTrustedProxies || []).map(normalizeAddress));
+  if (!trusted.size || !trusted.has(peer)) return peer;
+  const forwarded = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map(normalizeAddress)
+    .filter(Boolean);
+  for (let index = forwarded.length - 1; index >= 0; index -= 1) {
+    if (!trusted.has(forwarded[index])) return forwarded[index];
+  }
+  return peer;
 }
 
 function readBody(req, maxBytes = 32768) {
@@ -502,7 +540,7 @@ export function createPublicServer({
         if (creatorStatusMatch) {
           if (!config.creatorCuratorPrivateKey) return json(res, 503, { error: 'creator curator signing key not configured' });
           if (!curatorReadAuthorized(req, config)) return json(res, 401, { error: 'valid creator curator read token required' });
-          const remote = req.socket.remoteAddress || 'unknown';
+          const remote = clientAddress(req, config);
           if (!creatorReadLimiter.allow(`read:${remote}`, now())) return json(res, 429, { error: 'creator read rate limit reached' });
           const envelope = creatorStatus({
             storePath: config.creatorCuratorStorePath,
@@ -519,7 +557,7 @@ export function createPublicServer({
       if (req.method === 'POST' && pathname === '/api/creator/attestations') {
         if (!config.creatorCuratorPrivateKey || !config.creatorCuratorToken) return json(res, 503, { error: 'creator curator API not configured' });
         if (!curatorWriteAuthorized(req, config)) return json(res, 401, { error: 'valid creator curator token required' });
-        const remote = req.socket.remoteAddress || 'unknown';
+        const remote = clientAddress(req, config);
         if (!creatorWriteLimiter.allow(`write:${remote}`, now())) return json(res, 429, { error: 'creator write rate limit reached' });
         const parsed = await parseJson(req, config.publicMaxBodyBytes || 32768);
         if (parsed.error) return json(res, parsed.status, { error: parsed.error });
@@ -539,7 +577,8 @@ export function createPublicServer({
             roots: body.roots,
             ttlDays: body.ttl_days ?? body.ttlDays,
             issuer: config.creatorCuratorIssuer,
-            minConfidence: config.creatorCuratorMinConfidence || 90
+            minConfidence: config.creatorCuratorMinConfidence || 90,
+            supersedeRevocation: body.supersede_revocation === true || body.supersedeRevocation === true
           });
           return json(res, 201, { ok: true, status: 'active', attestation });
         } catch (error) {
@@ -551,7 +590,7 @@ export function createPublicServer({
       if (req.method === 'POST' && creatorRevokeMatch) {
         if (!config.creatorCuratorPrivateKey || !config.creatorCuratorToken) return json(res, 503, { error: 'creator curator API not configured' });
         if (!curatorWriteAuthorized(req, config)) return json(res, 401, { error: 'valid creator curator token required' });
-        const remote = req.socket.remoteAddress || 'unknown';
+        const remote = clientAddress(req, config);
         if (!creatorWriteLimiter.allow(`write:${remote}`, now())) return json(res, 429, { error: 'creator write rate limit reached' });
         const parsed = await parseJson(req, config.publicMaxBodyBytes || 32768);
         if (parsed.error) return json(res, parsed.status, { error: parsed.error });
@@ -569,7 +608,7 @@ export function createPublicServer({
       }
 
       if (req.method === 'POST' && pathname === '/api/public/join-requests') {
-        const remote = req.socket.remoteAddress || 'unknown';
+        const remote = clientAddress(req, config);
         if (!joinLimiter.allow(remote, now())) return json(res, 429, { error: 'too many membership requests; try later' });
         const parsed = await parseJson(req, config.publicMaxBodyBytes || 32768);
         if (parsed.error) return json(res, parsed.status, { error: parsed.error });
@@ -670,4 +709,4 @@ export function startPublicServer(options = {}) {
   });
 }
 
-export { validateSubmission, validateJoinRequest, authenticate };
+export { validateSubmission, validateJoinRequest, authenticate, clientAddress, rateLimiter };

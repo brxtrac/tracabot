@@ -355,6 +355,7 @@ An OriginTrail edge-node installer exists outside this repository. This project 
 - The public reader is intended for a single operator instance. Multi-region hosting, CDN, and OAuth are not included.
 - The API is HTTP/JSON, not MCP. Agents can call it with normal HTTP tools.
 - Rate limits are in-memory per process. Use a reverse proxy for multi-process deployments.
+- Behind a reverse proxy, set `TRACABOT_PUBLIC_TRUSTED_PROXIES` to the proxy's exact IP(s) so rate limits key on the real client address from `X-Forwarded-For`; without it every request counts against the proxy's single address. The header is ignored from any peer not on that list.
 - Membership approval is local. There is no on-chain membership registry.
 - The evidence policy is deliberately conservative. Expect false negatives; treat that as the safe failure mode.
 - Native admin ban logging depends on Telegram Bot API `chat_member` updates. It cannot read Recent Actions or the admin log, backfill bans from before installation, or recover a reason the admin did not supply. If the bot is not an administrator or the process was offline, that transition is not recoverable through polling.
