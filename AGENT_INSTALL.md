@@ -26,9 +26,11 @@ If any of these are missing, stop and have the human fix them.
 
 ---
 
-## Phase 1: Install the DKG v10 + OpenClaw Stack (Most Complex Step)
+## Phase 1: Install the DKG v10 + OpenClaw Stack (Required Only for Shared Memory)
 
-TRACaBot depends on a local DKG v10 daemon + the OpenClaw DKG adapter. This is the official recommended path.
+TRACaBot can use a local DKG v10 daemon + the OpenClaw DKG adapter for shared-memory reads/writes and Verified Memory publishing. This is the official recommended path for those features.
+
+Local Telegram protection, review, appeals, and corrections work without DKG: set `TRACABOT_DKG_READS=false` and `TRACABOT_DKG_WRITES=false` and skip this phase. Do not expect shared lookups or graph publication in that mode.
 
 ### 1.1 Install the DKG CLI globally
 
@@ -112,7 +114,7 @@ Store the token securely. It will go into `TELEGRAM_BOT_TOKEN`. Record the BotFa
 ## Phase 3: Clone and Install TRACaBot
 
 ```bash
-git clone https://github.com/brxtrac/tracabot.git
+git clone https://github.com/OpenDKG/tracabot.git
 cd tracabot
 npm install
 ```

@@ -2,15 +2,23 @@
 
 The optional OpenCode scheduled curator is host-specific: it pins `9router/cx/gpt-6-sol#medium` independently of `TRACABOT_LLM` and requires the configured OpenCode agent/provider. It is not the join-protection engine; generic LLM configuration does not make that curator portable.
 
-TRACaBot is an OpenClaw + Telegram + OriginTrail DKG v10 intelligent anti-scam bot. It monitors Telegram communities, detects scam patterns, records local working memory, and writes evidence-backed fraud intelligence to DKG v10 Shared Memory so every TRACaBot instance can query reusable scam context and apply it in its own community. Think of it as a Telegram anti-scam agent that updates with knowledge from all participating communities instead of forcing every group to defend itself alone.
+TRACaBot is an OpenClaw + Telegram + OriginTrail DKG v10 intelligent anti-scam bot. It monitors Telegram communities, detects scam patterns, records local evidence, and can optionally write sanitized, evidence-backed fraud intelligence to DKG v10 Shared Memory so participating TRACaBot instances can query reusable scam context and apply it in their own community. Local protection does not require DKG. Think of it as a Telegram anti-scam agent that can update with knowledge from participating communities instead of forcing every group to defend itself alone.
 
 ## OpenDKG Collaboration Status
 
 TRACaBot is an independent, MIT-licensed project published in the new repository [OpenDKG/tracabot](https://github.com/OpenDKG/tracabot), with its original maintainer repository and history retained at [brxtrac/tracabot](https://github.com/brxtrac/tracabot). This is a new repository, not a transfer. Publication does not create a shared graph or funding commitment, change the license, or grant umbrella roles any TRACaBot curator, admin, token, or enforcement authority.
 
+The current product direction, implemented-versus-planned scope, worker sequence, acceptance tests, and release gates for the next milestone are in [docs/DEVELOPMENT_PLAN.md](./docs/DEVELOPMENT_PLAN.md).
+
 TRACaBot remains MIT-licensed. The repository-specific exception record is in [docs/OPENDKG_ALIGNMENT.md](./docs/OPENDKG_ALIGNMENT.md#repository-specific-license-exception-2026-11-07); it does not change OpenDKG's Apache-2.0 default or claim founder unanimity.
 
 The recorded ownership boundaries, privacy separation, proposed contribution and funding mapping, readiness checklist, and remaining decisions are in [docs/OPENDKG_ALIGNMENT.md](./docs/OPENDKG_ALIGNMENT.md). Private contact details are never published.
+
+## Product Direction
+
+TRACaBot is a standalone community-safety application, useful to unrelated communities without an Axiom, RepNet, LLM, token, or operator-run DKG node. Its protection improves through shared reviewed evidence of threats: a community can benefit from an incident another community investigated without receiving private conversations or inheriting another community's ban decisions.
+
+Today this repository provides local Telegram protection, review, appeals, corrections, and optional DKG-backed sharing. A reviewed exact-hostname advisory that travels from one TRACaBot community to another, with provenance, freshness, and withdrawal, is the next milestone and is **not implemented yet**. Receiving shared knowledge and contributing evidence are separate choices, and existing installs do not silently enroll in either. See [docs/DEVELOPMENT_PLAN.md](./docs/DEVELOPMENT_PLAN.md) before starting implementation work.
 
 ## Silent Background Protection
 
@@ -101,7 +109,7 @@ The default Context Graph is `tracabot`. Every community running TRACaBot agains
 ## Quick Start For Testers
 
 ```bash
-git clone https://github.com/brxtrac/tracabot.git
+git clone https://github.com/OpenDKG/tracabot.git
 cd tracabot
 npm install
 cp .env.example .env
@@ -114,7 +122,7 @@ For full human and agent testing paths, see `docs/TESTING.md`. The canonical des
 
 ## Why It Exists
 
-Telegram scam moderation usually stays trapped inside one chat. TRACaBot turns each meaningful scan, report, and moderation action into structured fraud knowledge that can be queried across communities. If a fraudster is banned or reported in one channel, another TRACaBot instance can flag the same Telegram user ID, reused username/display-name alias, wallet, or scam pattern when that actor appears elsewhere.
+Telegram scam moderation usually stays trapped inside one chat. TRACaBot turns each meaningful scan, report, and moderation action into structured fraud knowledge that can be queried across communities. If a fraudster is banned or reported in one channel, another TRACaBot instance can surface the same exact numeric Telegram ID, wallet, domain, or bounded indicator for review. Reused usernames, display names, and similar wording are investigative signals only; they are not proof that two accounts are controlled by one person.
 
 Existing Telegram moderation tools such as Shieldy, Miss Rose, and similar bots are useful for basic spam filters, captchas, and admin commands, but they were not built for the agent era. They do not keep persistent cross-community memory, do not build reusable evidence, do not reason over scam campaigns across channels, and do not expose agentic workflows for review, correction, or shared intelligence.
 
@@ -362,8 +370,8 @@ Transient DKG Shared Memory write failures such as temporary network errors, tim
 ## Requirements
 
 - Node.js `>=22.20.0`
-- Running DKG v10 node with OpenClaw DKG adapter setup
 - Telegram bot token from BotFather
+- Optional: a running DKG v10 node with OpenClaw DKG adapter setup, needed only for shared-memory reads/writes and Verified Memory publishing. Local protection, review, and appeals work without it.
 
 ## Install
 
@@ -373,7 +381,7 @@ Transient DKG Shared Memory write failures such as temporary network errors, tim
 
 ### Human / Traditional Install
 
-1. Install and set up DKG/OpenClaw on the host:
+1. For shared DKG memory, install and set up DKG/OpenClaw on the host. Skip this step for local-only protection:
 
 ```bash
 npm install -g @origintrail-official/dkg
@@ -411,7 +419,7 @@ Invite the bot to your group and grant administrator rights for **Delete Message
 3. Install TRACaBot:
 
 ```bash
-git clone https://github.com/brxtrac/tracabot.git
+git clone https://github.com/OpenDKG/tracabot.git
 cd tracabot
 npm install
 cp .env.example .env
