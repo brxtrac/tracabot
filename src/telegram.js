@@ -4641,7 +4641,9 @@ export class TelegramShieldBot {
       // Row status is authoritative; do not claim DKG/public authority.
     }
     try { this.store.completeEffect?.(effectKey, { status: result.status }); } catch {}
-    await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: result.status }, { config: this.config }));
+    if (['substantiated', 'false'].includes(action)) {
+      await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: result.status }, { config: this.config }));
+    }
     const labels = {
       substantiated: '✅ Marked substantiated for local review history. This is not a global blacklist or automatic sanction.',
       unsubstantiated: '◻️ Marked unsubstantiated. This is neutral and is not treated as dishonest reporting.',
@@ -4710,7 +4712,9 @@ export class TelegramShieldBot {
       const bans = history.filter((event) => event.event_type === 'ban_executed');
       let graphEvidence = [];
       let graphError = '';
+      let graphChecked = false;
       if (subject.type === 'telegram_user' && typeof this.dkg?.queryProtectionEvidence === 'function') {
+        graphChecked = true;
         try {
           const result = await this.dkg.queryProtectionEvidence({ userId: subject.exact });
           if (result?.ok) graphEvidence = result.evidence || [];
@@ -4719,7 +4723,7 @@ export class TelegramShieldBot {
           graphError = 'unavailable';
         }
       }
-      view = reconcileCommunityEvidence({ subject, reports, bans, history, graphEvidence, graphError, now });
+      view = reconcileCommunityEvidence({ subject, reports, bans, history, graphEvidence, graphError, graphChecked, now });
       this.communityCheckCache.set(key, { at: now, view });
       while (this.communityCheckCache.size > 200) this.communityCheckCache.delete(this.communityCheckCache.keys().next().value);
       while (this.communityCheckLastAt.size > 200) this.communityCheckLastAt.delete(this.communityCheckLastAt.keys().next().value);

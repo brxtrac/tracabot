@@ -133,6 +133,21 @@ test('unban appends a withdrawal revision instead of deleting history', () => {
   assert.equal(validateGraphProjection(withdrawal).ok, true);
 });
 
+test('human report review and reversal use later revisions rather than rewriting history', () => {
+  const reviewed = reportEvidenceRecord(report({ status: 'substantiated' }), { config: CONFIG });
+  assert.equal(reviewed.revision, 2);
+  assert.equal(reviewed.state, 'active');
+  assert.equal(reviewed.authority.human_verified, true);
+  assert.equal(reviewed.authority.verification, 'local_human_review');
+  assert.equal(reviewed.correction.supersedes_revision, 1);
+  assert.equal(validateGraphProjection(reviewed).ok, true);
+  const reversed = reportEvidenceRecord(report({ status: 'reversed' }), { config: CONFIG });
+  assert.equal(reversed.revision, 3);
+  assert.equal(reversed.state, 'withdrawn');
+  assert.equal(reversed.correction.supersedes_revision, 2);
+  assert.equal(validateGraphProjection(reversed).ok, true);
+});
+
 test('explicit consent is required; opt-out and local revocation win', () => {
   const store = makeStore();
   assert.equal(sharingConsentFor('-1001', { config: { ...CONFIG, shareConsentChats: [] }, store }), false);

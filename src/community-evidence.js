@@ -125,6 +125,11 @@ function reportState(report = {}) {
   return ['reversed', 'false_report'].includes(String(report.status || '')) ? 'withdrawn' : 'active';
 }
 
+function reportRevision(report = {}) {
+  if (reportState(report) === 'withdrawn') return 3;
+  return report.status === 'substantiated' ? 2 : 1;
+}
+
 function contentIndicators(content = '') {
   const text = String(content || '').replace(EMAIL_RE, ' ').replace(MENTION_RE, ' ');
   return {
@@ -140,6 +145,7 @@ function reportReasons(report = {}, assessment = {}, curation = {}) {
   if (assessment.indicators?.length) reasons.push(`content indicators: ${assessment.indicators.slice(0, 6).join(', ')}`);
   if (assessment.attribution?.attributable === false) reasons.push('content-only report; no Telegram-verifiable individual user ID');
   if (curation.category) reasons.push(`automated category: ${curation.category}; not human verified`);
+  if (report.status === 'substantiated') reasons.push('a local human review substantiated this provisional report; the claim remains scoped to this community');
   if (report.content_truncated) reasons.push('reported content was truncated at the intake bound');
   if (report.status === 'reversed' || report.status === 'false_report') reasons.push('a later local correction withdrew the provisional report');
   return boundedList(reasons, 8, 240);
@@ -161,12 +167,13 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
     || new Date(Date.parse(recordedAt) + COMMUNITY_EVIDENCE_LIMITS.defaultTtlMs).toISOString();
   const verification = reportVerification(report);
   const state = reportState(report);
+  const revision = reportRevision(report);
   const claimId = evidenceClaimId('telegram_report', report.report_id || report.fingerprint || report.content_fingerprint || '');
   const indicators = contentIndicators(report.content_text);
   return {
     schema_version: COMMUNITY_EVIDENCE_SCHEMA,
     claim_id: claimId,
-    revision: state === 'active' ? 1 : 2,
+    revision,
     state,
     origin: {
       platform: 'telegram',
@@ -230,8 +237,12 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
     },
     correction: {
       corrects_claim_id: '',
-      supersedes_revision: state === 'active' ? 0 : 1,
-      reason: state === 'active' ? '' : 'local report correction or reversal'
+      supersedes_revision: revision > 1 ? revision - 1 : 0,
+      reason: state === 'withdrawn'
+        ? 'local report correction or reversal'
+        : revision > 1
+          ? 'local human review substantiated the provisional report'
+          : ''
     }
   };
 }
@@ -612,6 +623,7 @@ export function reconcileCommunityEvidence({
   history = [],
   graphEvidence = [],
   graphError = '',
+  graphChecked = true,
   now = Date.now()
 } = {}) {
   const normalized = normalizeEvidenceSubject(subject);
@@ -675,13 +687,15 @@ export function reconcileCommunityEvidence({
     : supportedSuspicion
       ? 'private_admin_review'
       : 'collect';
-  const graphStatus = graphError
-    ? 'unavailable'
-    : authenticatedGraph.length
-      ? 'authenticated'
-      : graphItems.length
-        ? 'context_only_unauthenticated'
-        : 'no_match';
+  const graphStatus = graphChecked === false
+    ? 'not_checked'
+    : graphError
+      ? 'unavailable'
+      : authenticatedGraph.length
+        ? 'authenticated'
+        : graphItems.length
+          ? 'context_only_unauthenticated'
+          : 'no_match';
   const reasons = [];
   if (reviewed) reasons.push('an exact local human review substantiated this subject; the claim stays scoped to this community');
   if (supportedSuspicion) reasons.push('multiple independent local signals support suspicion; this is not a confirmed scam and not a cross-community sanction');
@@ -689,6 +703,7 @@ export function reconcileCommunityEvidence({
   if (activeBans.length) reasons.push(`${activeBans.length} observed native admin ban(s); the reason may be unknown and context is not cause`);
   if (graphItems.length && !authenticatedGraph.length) reasons.push('shared graph records are context only: publisher approval is not authenticated');
   if (graphError) reasons.push('graph lookup was unavailable; absence of a match was not assumed');
+  if (graphChecked === false) reasons.push('shared graph was not queried for this subject type');
   if (!reasons.length) reasons.push('no exact active local or authenticated shared evidence was found; unknown is not safe');
   const expiryCandidates = [
     ...activeReports.map((report) => report.metadata_expires_at),
@@ -741,6 +756,7 @@ export function formatCommunityCheck(view = {}) {
     `Local: ${view.localReports || 0} active report(s), ${view.localBans || 0} observed ban(s), ${view.independentRoots || 0} independent root(s)`,
     `Shared graph: ${graphLabels[view.graphStatus] || view.graphStatus || 'unknown'}`,
     `Action: ${view.action === 'review_and_consider_local_action' ? 'local admin review; no automatic sanction' : view.action === 'private_admin_review' ? 'private admin review suggested; no automatic sanction' : 'collect only; no automatic sanction'}`,
+    ...(view.reasons?.length ? [`Reasons: ${view.reasons.join('; ')}`] : []),
     ...(view.expiresAt ? [`Freshness: active evidence expires by ${view.expiresAt}`] : []),
     `Limits: ${(view.limitations || []).join('; ')}`
   ].join('\n');

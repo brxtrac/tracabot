@@ -100,6 +100,8 @@ test('/check rejects usernames and non-admin group callers', async () => {
   const { bot, calls } = makeBot();
   await bot.handleCheckCommand(adminMessage({ text: '/check @suspect' }));
   assert.match(sentTexts(calls).join('\n'), /username is not a stable identity/);
+  await bot.handleCheckCommand(adminMessage({ text: '/check evil.example' }));
+  assert.match(sentTexts(calls).join('\n'), /not queried for this subject type/);
   const nonAdmin = makeBot();
   nonAdmin.bot.call = async (method, payload) => {
     nonAdmin.calls.push({ method, payload });
