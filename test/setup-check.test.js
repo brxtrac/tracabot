@@ -25,8 +25,8 @@ test('setup check rejects a numeric bot ID and missing admin', () => {
   assert.equal(numeric.ok, false);
   assert.match(numeric.errors.join(' '), /numeric only/);
   const noAdmin = checkSetup({ ...GOOD, TRACABOT_ADMINS: '' }, { nodeVersion: '22.20.0' });
-  assert.equal(noAdmin.ok, false);
-  assert.match(noAdmin.errors.join(' '), /TRACABOT_ADMINS/);
+  assert.equal(noAdmin.ok, true);
+  assert.match(noAdmin.warnings.join(' '), /TRACABOT_ADMINS/);
 });
 
 test('setup check requires a pseudonym key for DKG writes and blocks empty projection consent', () => {

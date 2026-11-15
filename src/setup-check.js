@@ -46,7 +46,7 @@ export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versi
   if (!token) errors.push('TELEGRAM_BOT_TOKEN is required from BotFather.');
   else if (/^\d+$/.test(token)) errors.push('TELEGRAM_BOT_TOKEN is numeric only; use the BotFather HTTP API token, not the bot numeric ID.');
   else if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) warnings.push('TELEGRAM_BOT_TOKEN format is unusual; verify it is the BotFather API token.');
-  if (!String(env.TRACABOT_ADMINS || '').trim()) errors.push('TRACABOT_ADMINS is required; add at least one numeric Telegram admin ID.');
+  if (!String(env.TRACABOT_ADMINS || '').trim()) warnings.push('TRACABOT_ADMINS is not set; live Telegram group admins still work, but add at least one numeric admin ID for predictable private operations.');
   if (String(env.TRACABOT_DKG_WRITES || 'true').toLowerCase() !== 'false') {
     const key = String(env.TRACABOT_DKG_PSEUDONYM_KEY || '');
     if (Buffer.byteLength(key, 'utf8') < 32) errors.push('TRACABOT_DKG_PSEUDONYM_KEY must be at least 32 bytes when DKG writes are enabled, or set TRACABOT_DKG_WRITES=false for local-only mode.');
