@@ -1,9 +1,9 @@
 # Forwarded DM reports
 
-Status: implemented and test-verified in the isolated branch
-`feat/forwarded-dm-reporting-20261114` at commit `305a60d`, based on
-`8c476b21521cd718f5b2c8af6220f962c6edcde3`. It is **not deployed** to the active
-runtime and is not a public or collective-knowledge release.
+Status: deployed on `main` on 2026-11-15. The reviewed feature was implemented
+in `feat/forwarded-dm-reporting-20261114` at `73780c4` on base
+`8c476b21521cd718f5b2c8af6220f962c6edcde3` and integrated for deployment as
+`d21591f`. It is not a public or collective-knowledge release.
 
 ## What it does
 
@@ -152,10 +152,11 @@ report IDs with submitter, target, and admission time. It is pruned with normal
 intake and bounds all quota scans.
 
 Events (`forwarded_report_submitted`, `forwarded_report_reviewed`,
-`forwarded_report_review_reversed`) are local-only and contain no raw content,
-URLs, query strings, reporter display name, or private chat title. Audit
-events are useful for local review but are not the source of truth for the
-current decision status; the row is.
+`forwarded_report_review_reversed`) are local-only and contain no raw forwarded
+content, URLs, or query strings. Reporter and chat identifiers remain local
+audit metadata and are never returned by the public server, skill, DKG, or
+federation paths. Audit events are useful for local review but are not the
+source of truth for the current decision status; the row is.
 
 Retention is actual SQL behavior, run at startup and before each admission:
 
@@ -240,24 +241,36 @@ reliability and reversal, reviewer authority/exact-once/expiry, fail-closed
 promotion/public/DKG behavior, retention, and existing private-report
 restriction.
 
-The full suite and command smoke test are run in the isolated worktree. Test
-counts are evidence snapshots, not deployment evidence.
+The full suite and command smoke test are run on the exact integrated commit
+before deployment. Test counts are evidence snapshots; they do not prove a real
+Telegram forward or a live reviewer decision.
 
-Recorded on 2026-11-14 in the isolated worktree:
+Verified on the deployment tree on 2026-11-15:
 
 ```text
 node --test test/forwarded-report.test.js   # 15 pass, 0 fail
 npm test                                    # 644 pass, 0 fail
 npm run test:commands                       # exit 0, synthetic forwarded flow
 npm run audit:production                    # 0 vulnerabilities
-npm pack --dry-run                          # 77 files, includes this document
+npm pack --dry-run                          # includes this document, no private files
 node --check <changed JS>                   # pass
 git diff --check                            # pass
 ```
 
 ## Deployment
 
-The active `/root/tracabot` checkout was not modified and the running service
-was not restarted. This branch must pass separate integration review and
-explicit deployment authorization before use. No push, deploy, graph write,
-live message/ban, or publication occurred as part of this implementation.
+The feature is loaded by the existing `tracabot.service` from the canonical
+checkout. The schema change is additive (`CREATE TABLE IF NOT EXISTS`), so a
+rollback to the prior source revision leaves the new optional tables unused.
+A consistent SQLite backup was taken before the source update.
+
+Intake and private receipts need no new environment variable. The `/forwarded`
+review command additionally needs at least one Telegram operator ID in
+`TRACABOT_BOT_OWNER_IDS`; without it the command fails closed with a
+“restricted to the configured bot operator” reply and intake keeps working.
+Confirm that value before advertising operator review.
+
+Deployment verification did not submit a synthetic or real report to the live
+inbox, did not message or accuse any user, and did not enable any ban worker or
+widen moderation. Real Telegram forwarding is reported separately from unit,
+command, and runtime-readiness checks.

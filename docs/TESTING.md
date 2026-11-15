@@ -45,7 +45,8 @@ embedded-command safety, duplicate/quota/queue bounds, storage failure,
 deterministic assessment, bounded reporter reliability, operator review and
 reversal, retention, and fail-closed public/promotion/DKG behavior. Fixtures
 are synthetic; no real victim, scammer, ban, live message, or graph write is
-used. The feature is test-verified in an isolated branch, not deployed.
+used. The feature is deployed on `main`; these tests remain synthetic and do not
+exercise a real Telegram forward or a live reviewer decision.
 
 ## Command Loop Smoke Test
 

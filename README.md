@@ -174,7 +174,7 @@ Anti-abuse defaults: 3 accepted forwards per submitter per rolling 10 minutes, 1
 
 Privacy and retention: raw forwarded text/caption is stored only in the private local SQLite row for up to 30 days, then blanked; pending entries become `expired`. Minimal review/dedupe metadata is deleted after 180 days. Events, receipts, logs, public/skill outputs, DKG, and federation never include raw forwarded content, full URLs/query strings, reporter identity, or private chat identities.
 
-Status: implemented and test-verified in the isolated `feat/forwarded-dm-reporting-20261114` branch as of 2026-11-14. It is **not deployed** to the active runtime. See [`docs/FORWARDED_REPORTS.md`](./docs/FORWARDED_REPORTS.md) for exact limits, review commands, data lifecycle, and limitations.
+Status: deployed on `main` on 2026-11-15 after full tests and command smoke checks (intake commit `d21591f`). Intake and private receipts work without configuration; the `/forwarded` review command additionally requires at least one operator ID in `TRACABOT_BOT_OWNER_IDS`. No live user report was submitted during deployment verification. See [`docs/FORWARDED_REPORTS.md`](./docs/FORWARDED_REPORTS.md) for exact limits, review commands, data lifecycle, and limitations.
 
 ## Admin Workflow
 
