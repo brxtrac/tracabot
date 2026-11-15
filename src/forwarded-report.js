@@ -222,6 +222,52 @@ export function parseForwardedOrigin(message = {}, submitterId = '') {
   };
 }
 
+function groupMessageRef(message = {}) {
+  const chatId = message.chat?.id !== undefined ? String(message.chat.id) : '';
+  const messageId = message.message_id !== undefined ? String(message.message_id) : '';
+  if (!chatId || !messageId) return '';
+  return hashRef('msg', `${chatId}:${messageId}`);
+}
+
+/**
+ * Build the report origin for a group reply. A replied forward keeps its
+ * Telegram-attributed origin; a plain reply is attributed only to the platform
+ * user who sent that message. Anonymous admins, channels, bots and the bot
+ * itself never become a user target.
+ */
+export function reportOriginFromReply(message = {}, { submitterId = '', botId = 0 } = {}) {
+  const reply = message.reply_to_message;
+  if (!reply) return null;
+  if (reply.forward_origin || reply.forward_from || reply.forward_from_chat || reply.forward_sender_name) {
+    const origin = parseForwardedOrigin(reply, submitterId);
+    return {
+      ...origin,
+      originType: origin.originType === 'missing' ? 'group_reply' : origin.originType,
+      originRef: origin.originRef || groupMessageRef(reply),
+      limitation: origin.attributable
+        ? origin.limitation
+        : 'The replied forward has no Telegram-verifiable individual user sender; this is a message report only.'
+    };
+  }
+  const from = reply.from || {};
+  const ownBot = Boolean(botId && String(from.id || '') === String(botId));
+  const anonymous = Boolean(reply.sender_chat) || from.is_bot === true || ownBot;
+  const targetId = !anonymous ? numericId(from.id) : '';
+  return {
+    attributable: Boolean(targetId),
+    target: targetId ? { id: targetId, username: boundedString(from.username || '', 32), kind: 'user' } : null,
+    originType: targetId ? 'group_reply_user' : anonymous ? 'group_reply_anonymous' : 'group_reply',
+    originRef: groupMessageRef(reply) || (targetId ? `user:${targetId}` : ''),
+    originDate: numericOriginDate(reply.date),
+    conflict: false,
+    selfForward: Boolean(submitterId && targetId === String(submitterId)),
+    botOrigin: from.is_bot === true || ownBot,
+    limitation: targetId
+      ? 'Telegram attributed the replied message to this user ID; intent and the full conversation are not proven.'
+      : 'The replied message has no Telegram-verifiable individual user sender; this is a message report only.'
+  };
+}
+
 export function forwardedFingerprint({ origin = {}, content = '', submitterId = '' } = {}) {
   const contentDigest = sha256(normalizedContent(content).toLowerCase());
   const originPart = origin.originRef || `submitter:${submitterId}`;
@@ -446,50 +492,26 @@ export function assessForwardedReport({
   };
 }
 
-function receiptAssessmentLine(assessment = {}) {
-  if (assessment.tradingSolicitation?.matched) {
-    return assessment.label === 'suspicious'
-      ? 'The content shows strong scam-pattern signals, but this is not a confirmed scam.'
-      : 'This looks like a trading solicitation worth checking, though it is not confirmed fraud.';
-  }
-  if (assessment.label === 'suspicious') return 'The content shows strong scam-pattern signals, but this is not a confirmed scam.';
-  if (assessment.label === 'needs-review') return 'Some signals are worth a closer look, but this is not confirmed fraud.';
-  return 'There is not enough information to call it a scam, so it is saved as an informational report.';
-}
-
-function receiptIdentityLine(origin = {}) {
-  if (origin.attributable && origin.target?.id) {
-    return `Telegram linked this forward to user ID ${origin.target.id}; intent is not proven.`;
-  }
-  if (origin.originType === 'hidden_user') {
-    return "Telegram hid the sender's identity, so this report is linked to the message, not an account.";
-  }
-  if (origin.originType === 'conflict') {
-    return 'The forward identity metadata conflicted, so this report is linked to the message, not an account.';
-  }
-  return 'The forward has no Telegram-verifiable individual sender, so this report is linked to the message, not an account.';
-}
-
 export function formatForwardedReceipt({
   reportId = '',
   duplicate = false,
-  assessment = {},
   origin = {},
-  reviewerConfigured = true
+  mode = 'private'
 } = {}) {
-  const reviewLine = reviewerConfigured
-    ? 'A local operator can review it.'
-    : 'No reviewer is configured yet, so it may not be reviewed.';
-  const thanks = duplicate
-    ? `Thanks — this forward is already saved as ${reportId}, so it was not counted again.`
-    : `Thanks for flagging this. Your report is saved as ${reportId}.`;
-  return [
-    thanks,
-    duplicate ? '' : receiptAssessmentLine(assessment),
-    receiptIdentityLine(origin),
-    reviewLine,
-    'Privacy and limits are in the bot Help menu.'
-  ].filter(Boolean).join(' ');
+  if (mode === 'group') {
+    return duplicate
+      ? 'Thanks—this report is already saved for automated assessment.'
+      : 'Thanks for flagging this—report saved for automated assessment.';
+  }
+  const saved = duplicate
+    ? `Thanks—this report is already saved as ${reportId}, so it wasn’t counted again.`
+    : `Thanks for flagging this. Report saved as ${reportId}; this is a suspected report, not a confirmed scam.`;
+  const identity = origin.attributable && origin.target?.id
+    ? ''
+    : origin.originType === 'hidden_user'
+      ? 'Telegram hid the sender, so this is a message report—not an identified account.'
+      : 'This has no Telegram-verifiable individual sender, so this is a message report—not an identified account.';
+  return [saved, identity, 'I’ll assess it automatically as more evidence becomes available.'].filter(Boolean).join(' ');
 }
 
 export function formatForwardedDenial(reason = '', retryAfterMs = 0) {
@@ -499,10 +521,10 @@ export function formatForwardedDenial(reason = '', retryAfterMs = 0) {
     submitter_daily: 'Daily accepted-forward limit reached for this account. Try again later.',
     target_daily: 'This original sender already has the daily maximum of provisional reports. No new entry was created.',
     global_daily: 'The bot reached its daily intake limit. No entry was created.',
-    queue_full: 'The private review queue is full. No entry was created; try again after the operator reviews it.',
+    queue_full: 'The local report queue is full. No entry was created; try again later.',
     storage_error: 'The private store is temporarily unavailable, so this report was not queued. Local group moderation is unaffected.',
-    unsupported: 'Forward text or a caption from a suspicious DM. Media-only forwards cannot be assessed without downloading the file, which this bot does not do.',
-    self_forward: 'You forwarded your own message. No user was added and no reporter credit was recorded.',
+    unsupported: 'Send a report with text or a caption. Media-only reports cannot be assessed without downloading the file, which this bot does not do.',
+    self_forward: 'You reported your own message. No user was added and no reporter credit was recorded.',
     bot_origin: 'The original sender is a bot account. It cannot be added as a user claim.',
     missing_origin: 'Telegram did not provide a verifiable original sender for this message. No user was invented.',
     conflict: 'Forward metadata conflicted, so no user identity was claimed. The content can be forwarded again as a fresh message if needed.'
@@ -512,22 +534,28 @@ export function formatForwardedDenial(reason = '', retryAfterMs = 0) {
 
 export function formatForwardedReviewDetail(report = {}) {
   const assessment = report.assessment || {};
+  const curation = report.curation || {};
   const target = report.target_user_id ? `user ID ${report.target_user_id}` : 'no verifiable user ID';
+  const automated = curation.category
+    ? `Automated: ${curation.category} (${curation.status || 'unknown'}, ruleset ${curation.ruleset_version || 'unknown'}, ${curation.assessed_at || 'not assessed'}). Human verified: no.`
+    : 'Automated: not yet assessed. Human verified: no.';
   return [
     `Forwarded report ${report.report_id}`,
     `Status: ${report.status} · created ${report.created_at} · target ${target}`,
     `Origin: ${report.origin_type} · assessment ${assessment.label || 'unknown'} (${assessment.score ?? 0}/100)`,
     `Attribution: ${assessment.attribution?.limitation || 'not recorded'}`,
+    automated,
+    `Automated reasons: ${(curation.reasons || []).slice(0, 4).join('; ') || 'none recorded'}`,
     `Factors: ${(assessment.reasons || []).slice(0, 5).join('; ') || 'none recorded'}`,
     `Prior evidence: ${assessment.priorEvidence?.count || 0} (lookup ${assessment.priorEvidence?.lookup || 'unknown'}) · corroboration ${assessment.corroboration?.count || 0}`,
     `Reporter bucket: ${assessment.reporter?.bucket || 'new'}`,
     `Content excerpt: ${boundedString(String(report.content_text || '').replace(/\s+/g, ' '), 500) || '(expired or empty)'}`,
     '',
-    'Decide from this private chat:',
+    'Optional local operator override from this private chat:',
     `/forwarded ${report.report_id} substantiated [reason]`,
     `/forwarded ${report.report_id} unsubstantiated [reason]`,
     `/forwarded ${report.report_id} false [reason]`,
     `/forwarded ${report.report_id} reverse [reason]`,
-    'Substantiated is a local review outcome. It never creates a global blacklist, sanction, DKG/public/skill/federation record, or notification to the accused.'
+    'Automated assessment is local suspected data, not human verification. An operator decision is separate and never creates a global blacklist, sanction, DKG/public/skill/federation record, or notification to the accused.'
   ].join('\n');
 }

@@ -88,12 +88,12 @@ ban - Admin: optional ban command; normal admin bans are logged automatically
 mute - Admin: mute a replied or mentioned user for a duration
 appeal - Private: appeal your own ban and review your local cases
 appeals - Admin: review pending ban appeals for chats you moderate
-forwarded - Private operator: review forwarded DM reports
+forwarded - Private optional: review or correct provisional reports
 controls - Private: current-admin protection controls and auto-ban overrides
 status - Private: capability, coverage, and mode summary for groups you administer
 ```
 
-8. Decide whether the private forwarded-DM queue is enabled for this deployment. It needs no new environment variable, but review requires at least one configured `TRACABOT_BOT_OWNER_IDS` entry. Users forward a suspicious DM to the bot in private chat; they do not need a command. The bot saves a short grateful receipt with a private reference and one plain-language assessment, then stores a provisional queue entry, not a confirmed scammer or global blacklist. Hidden users, channels, chat origins, and media-only forwards cannot become user-ID claims or be downloaded. Raw content is local for up to 30 days; review metadata for up to 180 days. Operators review with `/forwarded`. The baseline is part of the current `main` revision; the receipt refinement branch is not deployed. If no owner ID is configured, the receipt says review may not happen. Confirm the running revision and owner configuration before telling users that operator review is available.
+8. Report intake is enabled with no new environment variable and no operator or owner ID. Users can forward a suspicious DM to the bot in private chat, or reply to a suspicious message in a group and mention the bot; neither needs a command. The bot saves a short grateful receipt with a private reference, stores a provisional report, and runs a bounded local automated assessment. It is not a confirmed scammer or global blacklist. Hidden users, channels, anonymous admins, chat origins, and media-only reports cannot become user-ID claims or be downloaded. Raw content is local for up to 30 days; minimal assessment metadata and curation summaries for up to 180 days. Automated categories are suspected local data, never human verification. `/forwarded` is an optional owner-only review/correction override and is not required for intake or curation. Do not advertise a human review SLA; report intake does not promise one.
 
 9. Invite the bot to the target Telegram group and grant it **admin rights** (at minimum: Delete Messages, Restrict Users, Ban Users). This admin setup is also what enables automatic native ban logging; no per-ban command is required.
 

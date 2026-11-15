@@ -19,6 +19,7 @@ TRACaBot is independently deployable on supported platforms, initially Telegram 
 Implemented in this repository:
 
 - Telegram observation, capability-aware admin/observer modes, and live `chat_member` join and native admin-ban capture.
+- Private forwarded-DM and group reply-and-mention report intake with bounded local automated curation. No operator, bot-owner ID, LLM, or extra service is required for intake or automated assessment; `/forwarded` remains an optional owner-only correction override.
 - Deterministic local risk analysis and evidence handling; core protection does not require an LLM.
 - Local SQLite events, review, appeals, corrections, explanation, and protected/admin override paths.
 - Bounded pre-ban context for the same numeric Telegram identity, with raw text and per-chat provenance kept local.

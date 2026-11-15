@@ -43,12 +43,20 @@ Set `TRACABOT_TEST_MODE=true` in `.env` if you want to prevent accidental produc
 intake, current and legacy Telegram origin parsing, unattributable origins,
 embedded-command safety, duplicate/quota/queue bounds, storage failure,
 deterministic assessment, concise receipts, trading-solicitation and
-investor-password offer/request cases, Help privacy/retention, bounded reporter
-reliability, operator review and reversal, retention, and fail-closed
-public/promotion/DKG behavior. Fixtures are synthetic; no real victim, scammer,
-ban, live message, or graph write is used. The baseline is deployed on `main`;
-the receipt refinement branch is not deployed until separately reviewed. These
-tests do not exercise a real Telegram forward or a live reviewer decision.
+investor-password offer/request cases, Help privacy/retention, bounded human
+reporter reliability, optional operator review and reversal, retention, and
+fail-closed public/promotion/DKG behavior.
+
+`node --test test/forwarded-collection.test.js` covers group reply-and-mention
+intake, caption-only reports, the bare-mention prompt, spoof/substring/command/
+bot-loop rejection, cross-reporter dedupe, anonymous and channel no-target
+handling, owner-free automated curation, impersonation specificity, batch
+bounds, error backoff, attempt caps, reversal/expiry invalidation, and the
+absence of human-verification or global writes from automation.
+
+Fixtures are synthetic; no real victim, scammer, ban, live message, or graph
+write is used. The feature is deployed on `main`; these tests do not exercise a
+real Telegram forward, group mention, or live reviewer decision.
 
 ## Command Loop Smoke Test
 

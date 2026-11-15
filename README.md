@@ -136,7 +136,7 @@ Telegram is one of the most active social surfaces for many Web3 and AI communit
 - `/scan` checks a user, Telegram ID, wallet, replied user, or replied SangMata rename alert against local heuristics and DKG Shared Memory, then returns a friendly risk verdict.
 - `/appeal` is private-chat only. It lists the caller’s own locally stored ban cases and accepts `/appeal <case code> <reason>`. The bot cannot send the first DM.
 - `/appeals` works in private chat for admins of affected groups. Group use only returns private-chat guidance because appeal details are not posted to the group. The `/start` Appeals button opens the same live admin-scoped view.
-- `/forwarded` is private-chat only and restricted to configured bot owners. It lists and reviews private forwarded-DM reports, including a local substantiated/unsubstantiated/false decision and reversal. Decisions never create a global finding, sanction, DKG/public/skill record, or notification to the accused.
+- `/forwarded` is an optional private-chat operator override, restricted to configured bot owners. It lists provisional reports and can record a local substantiated/unsubstantiated/false decision or reversal. Intake and automated assessment do not require it. Decisions never create a global finding, sanction, DKG/public/skill record, or notification to the accused.
 - `/controls` is the private admin keyboard for groups where you are a current Telegram admin. It pauses/resumes future automatic join removals, shows recent automatic join bans, and supports selection → confirmation → **Override / allow return**. A failed unban exposes **Retry unban**. Pausing future removals is separate from reversing a specific ban; resume cannot enable a policy configured off or bypass missing bot rights or trusted-layer bounds. Only current group admins see a group's controls, bans, or appeals; configured bot owners do not bypass group administration.
 - `/status` is private-chat only. For groups where the caller is a current Telegram admin, it reports the live effective mode, exact restrict/delete rights, ordinary-message visibility, and explicit coverage limits (including observer partial coverage and degraded lookup). It never exposes another group's admin scope to a non-admin or owner.
 
@@ -154,27 +154,42 @@ Community members can use TRACaBot without needing admin permissions:
 - Open `/start` and use Explain Event when TRACaBot returns an event ID and you want to understand the evidence behind a decision.
 - Reply naturally to a bot review alert if you think a report, restriction, or ban was wrong; non-admin corrections are logged as appeals.
 
-### Forward a suspicious DM
+### Report a suspicious message
 
-Any non-bot user can forward a suspicious DM to TRACaBot in a **private chat**. No command is required. The bot saves a private provisional suspected-report entry and replies with a short, grateful receipt containing the reference and one plain-language assessment. “Saved” is not a confirmed scam verdict and does not promise review.
+Any non-bot user can submit a report in two ways:
+
+- forward a suspicious DM to TRACaBot in a **private chat**; no command is required;
+- in a group, **reply to the suspicious message and mention @tracethembot**.
+
+A bare mention asks the user to reply instead of collecting group history. A supplied text report without a reply is stored as content-only and never infers an accused account from a named `@username`. The bot saves a private provisional report and replies with a short receipt:
+
+```text
+Thanks for flagging this. Report saved as fwd_c2fda40808c31a75; this is a suspected report, not a confirmed scam. I’ll assess it automatically as more evidence becomes available.
+```
+
+A hidden-sender forward adds one sentence: “Telegram hid the sender, so this is a message report—not an identified account.” The group receipt is even shorter: “Thanks for flagging this—report saved for automated assessment.” It never repeats the reported content, reporter history, or an accused verdict.
 
 This is the safe meaning of “add to the list”:
 
 - It is **not** a confirmed scammer, global blacklist, automatic ban/restriction, or public/graph record.
-- A forwarded message is evidence to assess. Telegram’s origin metadata proves the attributed forward origin, not intent, the whole conversation, or that the message was unsolicited.
-- Only a current Telegram `MessageOriginUser` with a stable numeric ID can target a user ID. Hidden users, channels, chat origins, display names, usernames, captions, copied text, and embedded commands never become user-ID claims.
-- The original author is kept distinct from the person forwarding it. Self-forwards and bot origins do not create a target or reporter credit.
-- Media-only forwards are not downloaded, OCR’d, or fetched. Forward text or add a caption instead.
-- No LLM is used for forwarded content, and the bot never fetches attacker links or domains.
-- Only a configured bot owner can review the private queue with `/forwarded`; a random DM sender cannot choose its reviewer. A local “substantiated” decision is still not global publication authority.
+- A forward or reply is evidence to assess. Telegram metadata proves the attributed origin, not intent, the whole conversation, or that the message was unsolicited.
+- Only a current Telegram `MessageOriginUser` or a non-anonymous replied group user message with a stable numeric ID can target a user ID. Hidden users, channels, anonymous admins, chat origins, display names, usernames, captions, copied text, and embedded commands never become user-ID claims.
+- The original sender is kept distinct from the person forwarding or mentioning the bot. Self-reports and bot origins do not create a target or reporter credit.
+- Media-only reports are not downloaded, OCR’d, or fetched. Send text or a caption instead.
+- No LLM is used for report assessment, and the bot never fetches attacker links or domains.
+- Duplicate reports of the same underlying source dedupe to one local root; multiple reporters or many copies do not amplify the assessment.
 
-The short receipt states one plain-language assessment and any identity limitation. Detailed factors remain available to an authorized operator in `/forwarded`; Help and the operations document explain privacy, retention, why a forward is evidence rather than proof, and whether review is currently available. Assessment uses deterministic content indicators (including a bounded forex/EA solicitation check), whether a trusted Telegram user origin exists, prior reviewed exact-identity evidence (with lookup-outage shown separately from no match), reviewed corroboration without claiming independence, and a bounded reporter history derived only from prior authorized final review outcomes. New reporters are neutral. Pending, unsubstantiated, expired, reversed, duplicate, and self reports do not inflate trust.
+Automated curation is a bounded local job, not human review. It runs without any owner ID and classifies a report as `possible_impersonation`, `possible_scam_attempt`, `insufficient_evidence`, or `contradicted_or_withdrawn`. These are suspected local categories, never a confirmed finding, legal conclusion, sanction, or public label. Automation stores its ruleset version, time, reasons, and safe evidence references; it never sets `admin_verified` or a human-verified outcome. A reversal or content expiry invalidates the automated category. Cases with insufficient evidence or a hidden sender are retained under the same limits rather than discarded for lack of a reviewer.
 
-Anti-abuse defaults: 3 accepted forwards per submitter per rolling 10 minutes, 10 per submitter per rolling 24 hours, 5 per target per rolling 24 hours, 100 globally per rolling 24 hours, and 200 pending entries. Duplicate source/content submissions are idempotent. Rejections are bounded and do not create one durable event per attempt. Storage failure fails intake closed and never promises a queue entry; local group moderation is unaffected.
+Optional operator overrides remain available in private chat for accountability: `/forwarded` lists provisional reports, and a configured owner may record a local substantiated/unsubstantiated/false decision or reverse one. Review is not required to queue or assess a report, and a random DM sender cannot choose its reviewer. A local “substantiated” decision is still not global publication authority.
 
-Privacy and retention: raw forwarded text/caption is stored only in the private local SQLite row for up to 30 days, then blanked; pending entries become `expired`. Minimal review/dedupe metadata is deleted after 180 days. Reports are remembered locally within those scoped limits, not as an indefinite actor profile or global blacklist. Events, receipts, logs, public/skill outputs, DKG, and federation never include raw forwarded content, full URLs/query strings, reporter identity, or private chat identities.
+Assessment uses deterministic content indicators (including a bounded forex/EA solicitation check), whether a trusted Telegram user origin exists, prior reviewed exact-identity evidence (with lookup-outage shown separately from no match), reviewed corroboration without claiming independence, and a bounded reporter history derived only from prior authorized final human outcomes. New reporters are neutral. Pending, unsubstantiated, expired, reversed, duplicate, and self reports do not inflate trust. Automation never trains reporter reliability from its own guesses.
 
-Status: the baseline is deployed on `main` (intake commit `d21591f`, 2026-11-15). A receipt/trading-solicitation refinement on branch `feat/forwarded-report-receipts-20261115` is committed locally and **not deployed**. Intake and private receipts work without configuration; the `/forwarded` review command additionally requires at least one operator ID in `TRACABOT_BOT_OWNER_IDS`. The running deployment currently has none configured, so review remains unavailable and the receipt says so; this source change does not invent an ID. No live user report was submitted during deployment verification. See [`docs/FORWARDED_REPORTS.md`](./docs/FORWARDED_REPORTS.md) for exact limits, review commands, data lifecycle, and limitations.
+Anti-abuse defaults: 3 accepted reports per submitter per rolling 10 minutes, 10 per submitter per rolling 24 hours, 5 per target per rolling 24 hours, 100 globally per rolling 24 hours, and 200 pending entries. Group and private routes share the same budgets. Duplicate source/content submissions are idempotent. Rejections are bounded and do not create one durable event per attempt. Storage failure fails intake closed and never promises a saved report; local group moderation is unaffected.
+
+Privacy and retention: raw reported text/caption is stored only in the private local SQLite row for up to 30 days, then blanked; pending reports become `expired` and their automated category is invalidated. Minimal assessment/dedupe metadata and curation summaries are deleted after 180 days. Reports are remembered locally within those scoped limits, not as an indefinite actor profile or global blacklist. Events, receipts, logs, public/skill outputs, DKG, and federation never include raw reported content, full URLs/query strings, reporter identity, or private chat identities.
+
+Status: deployed on `main` on 2026-11-15 (intake `d21591f`; unified group-mention intake and automated curation added on 2026-11-15). Intake, receipts, and automated curation need no environment variable and no operator or owner ID. `/forwarded` remains an optional owner-only override. No live user report was submitted during deployment verification. See [`docs/FORWARDED_REPORTS.md`](./docs/FORWARDED_REPORTS.md) for exact limits, review commands, data lifecycle, curation rules, and limitations.
 
 ## Admin Workflow
 
@@ -387,7 +402,7 @@ Transient DKG Shared Memory write failures such as temporary network errors, tim
 - DKG reads/writes go through the OpenClaw DKG adapter HTTP client, not shell interpolation.
 - Accepted DKG evidence is structured and bounded; duplicate, rate-limited, targetless, and no-pattern reports are local-only.
 - Reporter reputation is tracked locally from accepted/high-confidence reports so consistently helpful reporters receive more trust without letting them bypass duplicate or rate-limit controls.
-- Forwarded-DM reporter history is a separate, bounded local signal derived only from authorized final review outcomes. New reporters are neutral; unsubstantiated reports are not punished; reversals remove prior credit; and no reporter history can create a confirmed scam, sanction, or global record.
+- Report reporter history is a separate, bounded local signal derived only from authorized final human review outcomes. New reporters are neutral; unsubstantiated reports are not punished; reversals remove prior credit; and no reporter history can create a confirmed scam, sanction, or global record.
 - High-confidence or admin-verified eligible fraud memory is published with a targeted OpenClaw adapter `publishSharedMemory` call.
 - Review decisions are evidence-backed DKG writes so operators can explain or correct shared findings without silently mutating history. Private appeals and appeal resolutions stay local-only; only a resulting correction becomes a sanitized shared retraction. Plain watchlist state remains local-only.
 
@@ -432,7 +447,7 @@ ban - Admin: optional ban command; normal admin bans are logged automatically
 mute - Admin: mute a replied or mentioned user for a duration
 appeal - Private: appeal your own ban and review your local cases
 appeals - Admin: review pending ban appeals for chats you moderate
-forwarded - Private operator: review forwarded DM reports
+forwarded - Private optional: review or correct provisional reports
 controls - Private: current-admin protection controls and auto-ban overrides
 status - Private: capability, coverage, and mode summary for groups you administer
 ```

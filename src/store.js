@@ -137,6 +137,23 @@ export class EventStore {
       CREATE INDEX IF NOT EXISTS forwarded_report_admissions_submitter ON forwarded_report_admissions(submitter_id, admitted_at);
       CREATE INDEX IF NOT EXISTS forwarded_report_admissions_target ON forwarded_report_admissions(target_user_id, admitted_at);
       CREATE INDEX IF NOT EXISTS forwarded_report_admissions_time ON forwarded_report_admissions(admitted_at);
+      CREATE TABLE IF NOT EXISTS forwarded_report_curations (
+        report_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        category TEXT NOT NULL,
+        ruleset_version TEXT NOT NULL,
+        provenance TEXT NOT NULL,
+        human_verified INTEGER NOT NULL DEFAULT 0,
+        reasons_json TEXT NOT NULL CHECK (json_valid(reasons_json)),
+        evidence_refs_json TEXT NOT NULL CHECK (json_valid(evidence_refs_json)),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_at TEXT,
+        assessed_at TEXT NOT NULL,
+        invalidated_at TEXT,
+        invalidated_reason TEXT NOT NULL DEFAULT ''
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS forwarded_report_curations_due
+        ON forwarded_report_curations(status, next_at);
     `);
     this.migrateSchema();
     this.insertEvent = this.db.prepare('INSERT OR IGNORE INTO events (id, event_type, timestamp, dedupe_key, source_update_id, body) VALUES (?, ?, ?, ?, ?, ?)');
@@ -419,8 +436,135 @@ export class EventStore {
       content_expires_at: row.content_expires_at,
       metadata_expires_at: row.metadata_expires_at,
       reviewed_at: row.reviewed_at || '',
-      reversed_at: row.reversed_at || ''
+      reversed_at: row.reversed_at || '',
+      curation_status: row.curation_status || '',
+      curation_attempts: Number(row.curation_attempts || 0),
+      curation: null
     };
+  }
+
+  forwardCurationRow(row = null) {
+    if (!row) return null;
+    return {
+      report_id: row.report_id,
+      status: row.status,
+      category: row.category,
+      ruleset_version: row.ruleset_version,
+      provenance: row.provenance,
+      human_verified: row.human_verified === 1,
+      reasons: row.reasons_json ? JSON.parse(row.reasons_json) : [],
+      evidence_refs: row.evidence_refs_json ? JSON.parse(row.evidence_refs_json) : {},
+      attempts: Number(row.attempts || 0),
+      next_at: row.next_at || '',
+      assessed_at: row.assessed_at,
+      invalidated_at: row.invalidated_at || '',
+      invalidated_reason: row.invalidated_reason || ''
+    };
+  }
+
+  getForwardedCuration(reportId = '') {
+    return this.forwardCurationRow(this.db.prepare('SELECT * FROM forwarded_report_curations WHERE report_id = ?')
+      .get(String(reportId)));
+  }
+
+  saveForwardedCuration({
+    reportId = '',
+    status = 'assessed',
+    category = 'insufficient_evidence',
+    rulesetVersion = '',
+    reasons = [],
+    evidenceRefs = {},
+    attempts = 1,
+    nextAt = '',
+    assessedAt = new Date().toISOString(),
+    invalidatedReason = ''
+  } = {}) {
+    if (!reportId) return { saved: false, error: 'missing_report_id' };
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`
+        INSERT INTO forwarded_report_curations (
+          report_id, status, category, ruleset_version, provenance, human_verified,
+          reasons_json, evidence_refs_json, attempts, next_at, assessed_at, invalidated_at, invalidated_reason
+        ) VALUES (?, ?, ?, ?, 'automated_local', 0, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(report_id) DO UPDATE SET
+          status=excluded.status, category=excluded.category, ruleset_version=excluded.ruleset_version,
+          provenance='automated_local', human_verified=0, reasons_json=excluded.reasons_json,
+          evidence_refs_json=excluded.evidence_refs_json, attempts=excluded.attempts,
+          next_at=excluded.next_at, assessed_at=excluded.assessed_at,
+          invalidated_at=excluded.invalidated_at, invalidated_reason=excluded.invalidated_reason
+      `).run(
+        String(reportId),
+        String(status),
+        String(category),
+        String(rulesetVersion || ''),
+        JSON.stringify(Array.isArray(reasons) ? reasons.slice(0, 6) : []),
+        JSON.stringify(evidenceRefs && typeof evidenceRefs === 'object' ? evidenceRefs : {}),
+        Number(attempts || 0),
+        nextAt ? String(nextAt) : null,
+        String(assessedAt),
+        status === 'invalidated' ? String(assessedAt) : null,
+        String(invalidatedReason || '')
+      );
+      this.db.exec('COMMIT');
+      return { saved: true };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      return { saved: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  listForwardedReportsDueForCuration({ now = Date.now(), limit = 10 } = {}) {
+    const nowIso = new Date(now).toISOString();
+    const rows = this.db.prepare(`
+      SELECT r.*, c.status AS curation_status, c.attempts AS curation_attempts
+      FROM forwarded_reports r
+      LEFT JOIN forwarded_report_curations c ON c.report_id = r.report_id
+      WHERE r.status = 'pending' AND r.content_expires_at > ?
+        AND (c.report_id IS NULL OR (c.status IN ('assessed', 'insufficient_evidence', 'error')
+          AND c.next_at IS NOT NULL AND c.next_at <= ?))
+      ORDER BY COALESCE(c.next_at, r.created_at) ASC
+      LIMIT ?
+    `).all(nowIso, nowIso, Math.max(1, Math.min(50, Number(limit) || 10)));
+    return rows.map((row) => this.forwardReportRow(row));
+  }
+
+  markForwardedReportsForReassessment({ targetUserId = '', exceptReportId = '', now = Date.now(), limit = 10 } = {}) {
+    if (!targetUserId) return 0;
+    const nowIso = new Date(now).toISOString();
+    return Number(this.db.prepare(`
+      UPDATE forwarded_report_curations SET next_at = ?
+      WHERE report_id IN (
+        SELECT report_id FROM forwarded_reports
+        WHERE target_user_id = ? AND report_id <> ? AND status = 'pending'
+        LIMIT ?
+      ) AND status IN ('assessed', 'insufficient_evidence', 'error') AND attempts < 3
+    `).run(nowIso, String(targetUserId), String(exceptReportId || ''), Math.max(1, Math.min(25, Number(limit) || 10))).changes || 0);
+  }
+
+  forwardedCurationStats() {
+    const rows = this.db.prepare('SELECT status, category, count(*) AS n FROM forwarded_report_curations GROUP BY status, category').all();
+    return rows.map((row) => ({ status: row.status, category: row.category, count: Number(row.n || 0) }));
+  }
+
+  invalidateForwardedCuration(reportId = '', { reason = '', category = 'contradicted_or_withdrawn', now = new Date().toISOString() } = {}) {
+    if (!reportId) return 0;
+    return Number(this.db.prepare(`
+      INSERT INTO forwarded_report_curations (
+        report_id, status, category, ruleset_version, provenance, human_verified,
+        reasons_json, evidence_refs_json, attempts, next_at, assessed_at, invalidated_at, invalidated_reason
+      ) VALUES (?, 'invalidated', ?, '', 'automated_local', 0, ?, ?, 0, NULL, ?, ?, ?)
+      ON CONFLICT(report_id) DO UPDATE SET status='invalidated', category=excluded.category,
+        next_at=NULL, invalidated_at=excluded.invalidated_at, invalidated_reason=excluded.invalidated_reason
+    `).run(
+      String(reportId),
+      String(category),
+      JSON.stringify([String(reason || 'Automated category invalidated.')]),
+      JSON.stringify({ report_id: String(reportId) }),
+      String(now),
+      String(now),
+      String(reason || '')
+    ).changes || 0);
   }
 
   pruneForwardedReports({ now = Date.now(), inTransaction = false } = {}) {
@@ -428,12 +572,19 @@ export class EventStore {
       const nowIso = new Date(now).toISOString();
       const expired = this.db.prepare("UPDATE forwarded_reports SET status='expired' WHERE status='pending' AND content_expires_at <= ?").run(nowIso);
       const redacted = this.db.prepare("UPDATE forwarded_reports SET content_text='', content_truncated=0 WHERE content_text <> '' AND content_expires_at <= ?").run(nowIso);
+      const invalidated = this.db.prepare(`
+        UPDATE forwarded_report_curations SET status='invalidated', next_at=NULL, invalidated_at=?, invalidated_reason='content retention expired'
+        WHERE report_id IN (SELECT report_id FROM forwarded_reports WHERE content_expires_at <= ?)
+          AND status <> 'invalidated'
+      `).run(nowIso, nowIso);
       const removed = this.db.prepare('DELETE FROM forwarded_reports WHERE metadata_expires_at <= ?').run(nowIso);
+      this.db.prepare('DELETE FROM forwarded_report_curations WHERE report_id NOT IN (SELECT report_id FROM forwarded_reports)').run();
       const admissions = this.db.prepare('DELETE FROM forwarded_report_admissions WHERE admitted_at < ?')
         .run(new Date(now - 24 * 60 * 60 * 1000).toISOString());
       return {
         expired: Number(expired.changes || 0),
         redacted: Number(redacted.changes || 0),
+        invalidatedCurations: Number(invalidated.changes || 0),
         removed: Number(removed.changes || 0),
         admissionsRemoved: Number(admissions.changes || 0)
       };
@@ -656,19 +807,24 @@ export class EventStore {
     const value = String(reference || '').trim();
     if (!value) return { found: false, ambiguous: false, report: null };
     const exact = this.db.prepare('SELECT * FROM forwarded_reports WHERE report_id = ?').get(value);
-    if (exact) return { found: true, ambiguous: false, report: this.forwardReportRow(exact) };
+    if (exact) return { found: true, ambiguous: false, report: this.withForwardedCuration(this.forwardReportRow(exact)) };
     if (!/^fwd_[a-f0-9]{4,}$/i.test(value)) return { found: false, ambiguous: false, report: null };
     const rows = this.db.prepare('SELECT * FROM forwarded_reports WHERE report_id LIKE ? LIMIT 2').all(`${value}%`);
     if (rows.length > 1) return { found: false, ambiguous: true, report: null };
     return rows.length === 1
-      ? { found: true, ambiguous: false, report: this.forwardReportRow(rows[0]) }
+      ? { found: true, ambiguous: false, report: this.withForwardedCuration(this.forwardReportRow(rows[0])) }
       : { found: false, ambiguous: false, report: null };
+  }
+
+  withForwardedCuration(report = null) {
+    if (!report) return report;
+    return { ...report, curation: this.getForwardedCuration(report.report_id) };
   }
 
   listForwardedReports({ status = 'pending', limit = 10 } = {}) {
     const rows = this.db.prepare('SELECT * FROM forwarded_reports WHERE status = ? ORDER BY created_at DESC LIMIT ?')
       .all(String(status), Math.max(1, Math.min(50, Number(limit) || 10)));
-    return rows.map((row) => this.forwardReportRow(row));
+    return rows.map((row) => this.withForwardedCuration(this.forwardReportRow(row)));
   }
 
   reviewedOutcomesForSubmitter(submitterId = '') {
@@ -718,6 +874,13 @@ export class EventStore {
         WHERE report_id = ? AND status = 'pending'
       `).run(nextStatus, String(reviewerId), String(reason || '').slice(0, 500), nowIso, String(reportId));
       if (Number(update.changes || 0) !== 1) throw new Error('forwarded report decision lost a race');
+      if (nextStatus === 'false_report') {
+        this.invalidateForwardedCuration(reportId, {
+          reason: 'Human review marked the report false; automated category invalidated.',
+          category: 'contradicted_or_withdrawn',
+          now: nowIso
+        });
+      }
       this.db.exec('COMMIT');
       return { ok: true, priorStatus: 'pending', status: nextStatus, reportId: String(reportId) };
     } catch (error) {
@@ -744,6 +907,11 @@ export class EventStore {
         WHERE report_id = ? AND status = ?
       `).run(String(reviewerId), String(reason || '').slice(0, 500), nowIso, String(reportId), row.status);
       if (Number(update.changes || 0) !== 1) throw new Error('forwarded report reversal lost a race');
+      this.invalidateForwardedCuration(reportId, {
+        reason: 'Human review reversed the prior decision; automated category invalidated.',
+        category: 'contradicted_or_withdrawn',
+        now: nowIso
+      });
       this.db.exec('COMMIT');
       return { ok: true, priorStatus: row.status, status: 'reversed', reportId: String(reportId) };
     } catch (error) {

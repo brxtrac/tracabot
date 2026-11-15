@@ -125,13 +125,11 @@ test('user-origin private forward is accepted once and targets original author, 
   assert.equal(reports[0].assessment.label, 'suspicious');
   assert.equal(reports[0].assessment.confirmed, false);
   const receipt = sentTexts(calls).at(-1);
-  assert.match(receipt, /^Thanks for flagging this\. Your report is saved as fwd_/);
+  assert.match(receipt, /^Thanks for flagging this\. Report saved as fwd_/);
   assert.match(receipt, /not a confirmed scam/);
-  assert.match(receipt, /Telegram linked this forward to user ID 777/);
-  assert.match(receipt, /A local operator can review it/);
-  assert.match(receipt, /Privacy and limits are in the bot Help menu/);
-  assert.doesNotMatch(receipt, /\/100|global blacklist|Corroboration|reporter|Retention:/);
-  assert.ok(receipt.length <= 550, `receipt was ${receipt.length} chars`);
+  assert.match(receipt, /assess it automatically as more evidence becomes available/);
+  assert.doesNotMatch(receipt, /user ID 777|\/100|global blacklist|Corroboration|reporter|Retention:|operator reviewer/);
+  assert.ok(receipt.length <= 350, `receipt was ${receipt.length} chars`);
   assert.equal(calls.filter((call) => call.method === 'sendMessage' && call.payload.chat_id !== 9001).length, 0);
 });
 
@@ -173,12 +171,11 @@ test('hidden-user trading pitch is saved durably, content-only and not called fr
   assert.equal(saved.assessment.sanction, false);
   assert.equal(saved.assessment.publication, 'none');
   const receipt = sentTexts(calls).at(-1) || '';
-  assert.match(receipt, /trading solicitation worth checking/);
-  assert.match(receipt, /not confirmed fraud/);
-  assert.match(receipt, /Telegram hid the sender's identity, so this report is linked to the message, not an account/);
-  assert.match(receipt, /No reviewer is configured yet/);
-  assert.doesNotMatch(receipt, /FX Mentor|credential theft|confirmed scam|suspicious|insufficient evidence|\/100/);
-  assert.ok(receipt.length <= 550, `receipt was ${receipt.length} chars`);
+  assert.match(receipt, /Telegram hid the sender, so this is a message report—not an identified account/);
+  assert.match(receipt, /assess it automatically as more evidence becomes available/);
+  assert.match(receipt, /not a confirmed scam/);
+  assert.doesNotMatch(receipt, /FX Mentor|credential theft|confirmed fraud|trading solicitation|No reviewer|suspicious|insufficient evidence|\/100/);
+  assert.ok(receipt.length <= 350, `receipt was ${receipt.length} chars`);
   assert.equal(calls.filter((call) => call.method === 'sendMessage' && call.payload.chat_id !== 9001).length, 0);
 });
 
@@ -194,9 +191,9 @@ test('repeated hidden forward returns the original saved reference without a new
   await bot.handleMessage({ ...message, message_id: 18 });
   const receipt = sentTexts(calls).at(-1) || '';
   assert.match(receipt, new RegExp(`already saved as ${reportId}`));
-  assert.match(receipt, /not counted again/);
+  assert.match(receipt, /wasn’t counted again/);
   assert.equal(store.listForwardedReports({ status: 'pending', limit: 10 }).length, 1);
-  assert.ok(receipt.length <= 550, `receipt was ${receipt.length} chars`);
+  assert.ok(receipt.length <= 350, `receipt was ${receipt.length} chars`);
 });
 
 test('legacy user forward is only a conservative fallback; embedded commands never execute', async () => {
@@ -228,9 +225,9 @@ test('missing reviewer configuration is disclosed and never falls back to the su
   const { bot, calls, store } = makeBot({ botOwnerIds: [] });
   await bot.handleMessage(forwardMessage({ message_id: 41 }));
   const receipt = sentTexts(calls).at(-1) || '';
-  assert.match(receipt, /No reviewer is configured yet, so it may not be reviewed/);
-  assert.doesNotMatch(receipt, /operator can review/);
-  assert.ok(receipt.length <= 550, `receipt was ${receipt.length} chars`);
+  assert.doesNotMatch(receipt, /No reviewer|may not be reviewed|operator can review/);
+  assert.match(receipt, /assess it automatically/);
+  assert.ok(receipt.length <= 350, `receipt was ${receipt.length} chars`);
   await bot.handleForwardedCommand({ ...forwardMessage({ message_id: 42 }), from: { id: 5001, is_bot: false }, text: '/forwarded' });
   assert.ok(sentTexts(calls).some((text) => /restricted to the configured bot operator/.test(text)));
   assert.equal(store.getForwardedReport(store.listForwardedReports({ status: 'pending', limit: 1 })[0].report_id).report.status, 'pending');
@@ -555,7 +552,8 @@ test('review authority, exact-once decisions, reversal, stale state and expired 
   const ownerDetail = sentTexts(calls).at(-1) || '';
   assert.match(ownerDetail, /Content excerpt:/);
   assert.match(ownerDetail, /Factors:/);
-  assert.match(ownerDetail, /Decide from this private chat/);
+  assert.match(ownerDetail, /Human verified: no/);
+  assert.match(ownerDetail, /Optional local operator override/);
   assert.match(ownerDetail, /never creates a global blacklist/);
 
   await bot.handleForwardedCommand({ ...forwardMessage({ message_id: 103 }), from: { id: 1, is_bot: false }, text: `/forwarded ${report.report_id} substantiated evidence reviewed` });
@@ -637,14 +635,14 @@ test('private help states retention and the current reviewer status without leak
     text: `${FOREX_PITCH} UNIQUE_HELP_MARKER`
   }));
   const help = bot.formatMenuHelp();
-  assert.match(help, /saved locally with a reference/);
-  assert.match(help, /not confirmed, not a global blacklist/);
-  assert.match(help, /Raw content is kept up to 30 days and minimal review metadata up to 180 days/);
+  assert.match(help, /saved locally and assessed automatically/);
+  assert.match(help, /not a confirmed scam, global blacklist/);
+  assert.match(help, /Raw content is kept up to 30 days and minimal report metadata up to 180 days/);
   assert.match(help, /no external sharing by default/);
-  assert.match(help, /No operator reviewer is configured right now/);
-  assert.doesNotMatch(help, /UNIQUE_HELP_MARKER|investor password|fwd_|5001|FX Mentor/);
+  assert.match(help, /intake and automated assessment do not require an operator or owner ID/);
+  assert.doesNotMatch(help, /No operator reviewer|may not be reviewed|UNIQUE_HELP_MARKER|investor password|fwd_|5001|FX Mentor/);
   const configuredHelp = makeBot({ botOwnerIds: [1] }).bot.formatMenuHelp();
-  assert.match(configuredHelp, /Configured operators can review the private queue/);
+  assert.match(configuredHelp, /optionally review or correct the private queue/);
   assert.equal(store.listForwardedReports({ status: 'pending', limit: 1 }).length, 1);
 });
 

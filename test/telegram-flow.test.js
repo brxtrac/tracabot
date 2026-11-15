@@ -3165,7 +3165,7 @@ test('telegram command descriptions match the public bot command list', () => {
     { command: 'mute', description: 'Admin: mute a replied or mentioned user for a duration' },
     { command: 'appeal', description: 'Private: appeal your own ban and review your local cases' },
     { command: 'appeals', description: 'Admin: review pending ban appeals for chats you moderate' },
-    { command: 'forwarded', description: 'Private operator: review forwarded DM reports' },
+    { command: 'forwarded', description: 'Private optional: review or correct provisional reports' },
     { command: 'controls', description: 'Private: current-admin protection controls and auto-ban overrides' },
     { command: 'status', description: 'Private: capability, coverage, and mode summary for groups you administer' }
   ]);
