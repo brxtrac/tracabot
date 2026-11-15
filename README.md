@@ -108,7 +108,7 @@ Platform-neutral evidence types are deliberately small and only exist where the 
 
 > **AI agents / self-hosters**: See [AGENT_INSTALL.md](./AGENT_INSTALL.md) for the best experience.
 
-The default Context Graph is `tracabot`. Every community running TRACaBot against that Context Graph contributes to the same DKG v10 Shared Working Memory layer. TRACaBot writes events with provenance, local/DKG confidence, HMAC-pseudonymized Telegram identities and communities, scam type, normalized domain/wallet/pattern indicators, and moderation outcomes. Raw Telegram IDs, aliases, private DM request text, and full URLs stay out of shared DKG triples. Verified Memory publishing is optional and operator-enabled because it spends TRAC/gas; fresh installs keep fraud memory in WM/SWM until the operator funds and registers a publish path.
+The default Context Graph is `tracabot`. A community running TRACaBot contributes to the same DKG v10 Shared Working Memory layer only when that deployment enables DKG writes and has explicit consent for the source chat; fresh installs are local-only. TRACaBot writes events with provenance, local/DKG confidence, HMAC-pseudonymized Telegram identities and communities, scam type, normalized domain/wallet/pattern indicators, and moderation outcomes. Raw Telegram IDs, aliases, private DM request text, and full URLs stay out of shared DKG triples. Verified Memory publishing is optional and operator-enabled because it spends TRAC/gas; fresh installs keep fraud memory local until the operator funds and registers a publish path.
 
 ## Quick Start For Testers
 
