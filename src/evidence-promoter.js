@@ -160,6 +160,7 @@ export async function promoteEligibleEvidence({
   dkg,
   config = {},
   events = null,
+  consentFor = null,
   now = Date.now(),
   limit = 50
 } = {}) {
@@ -171,6 +172,7 @@ export async function promoteEligibleEvidence({
     .filter((event) => !isLocalOnlyEventType(event.event_type))
     .filter((event) => event.payload?.provenance !== 'automatic_evidence_policy')
     .filter((event) => !contextSharingDenied(event, config))
+    .filter((event) => typeof consentFor !== 'function' || consentFor(event.chat?.id || event.payload?.community_id || ''))
     .filter((event) => {
       const p = event.payload || {};
       return event.event_type === 'evidence_submission'

@@ -41,6 +41,16 @@ import {
   reportOriginFromReply
 } from './forwarded-report.js';
 import { curateForwardedReports, FORWARDED_CURATION_LIMITS } from './forwarded-curator.js';
+import {
+  banEvidenceRecord,
+  banWithdrawalRecord,
+  enqueueCommunityEvidence,
+  formatCommunityCheck,
+  projectCommunityEvidence,
+  reconcileCommunityEvidence,
+  reportEvidenceRecord,
+  sharingConsentFor
+} from './community-evidence.js';
 import { resolveReviewTarget } from './review-target.js';
 import {
   GROUP_MODE_ADMIN,
@@ -68,6 +78,9 @@ export const TELEGRAM_COMMANDS = [
   { command: 'appeal', description: 'Private: appeal your own ban and review your local cases' },
   { command: 'appeals', description: 'Admin: review pending ban appeals for chats you moderate' },
   { command: 'forwarded', description: 'Private optional: review or correct provisional reports' },
+  { command: 'supplement', description: 'Private: add bounded context to your own provisional report' },
+  { command: 'check', description: 'Admin: exact-subject local and shared evidence check' },
+  { command: 'setup', description: 'Group admin: protection mode and source-sharing consent status' },
   { command: 'controls', description: 'Private: current-admin protection controls and auto-ban overrides' },
   { command: 'status', description: 'Private: capability, coverage, and mode summary for groups you administer' }
 ];
@@ -696,6 +709,9 @@ export class TelegramShieldBot {
     this.forwardedNoticeAt = new Map(); // bounded submitter notice throttle
     this.forwardedCurationPromise = null;
     this.nextForwardedCurationAt = Date.now() + FORWARDED_CURATION_LIMITS.kickFloorMs;
+    this.communityCheckCache = new Map(); // bounded chat+subject cache
+    this.communityCheckLastAt = new Map(); // bounded per-subject cooldown
+    this.communityEvidencePromise = null;
     this.skillService = null;
     this.seenChats = new Map();
     this.observedUserMessages = new Map();
@@ -743,10 +759,9 @@ export class TelegramShieldBot {
   }
 
   banContextSharingAllowed(chatId) {
-    const optOut = new Set([...(this.config.artifactOptOutChats || [])].map((value) => String(value)));
     return this.config.autoPromoteEvidence !== false
       && this.config.dkgWrites !== false
-      && !optOut.has(String(chatId || ''));
+      && sharingConsentFor(chatId, { config: this.config, store: this.store });
   }
 
   buildBanContext(chatId, userId, actionAtMs) {
@@ -1822,7 +1837,7 @@ export class TelegramShieldBot {
       `• Delete messages: ${canDelete ? '✅ yes' : '❌ no'}`,
       `• Restrict / ban: ${canBan ? '✅ yes' : '❌ no'}`,
       `• Native admin ban log: ${coverage.banCapture === 'live_chat_member' ? '✅ live chat_member' : '⚠️ not guaranteed in observer/degraded mode'}`,
-      `• Automatic evidence sharing: ${this.config.autoPromoteEvidence === false || this.config.dkgWrites === false ? '⚪ local only' : '✅ on'}`,
+      `• Automatic evidence sharing: ${this.banContextSharingAllowed(chatId) ? '✅ consented for this chat' : '⚪ local only (no explicit source consent or sharing disabled)'}`,
       '',
       'Protection',
       `• Warn at ${this.config.warnThreshold}%`,
@@ -3160,7 +3175,7 @@ export class TelegramShieldBot {
       ...risk,
       reason,
       reason_provided: extra.reasonProvided === true,
-      consent_to_share: this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false,
+      consent_to_share: this.banContextSharingAllowed(message.chat?.id),
       enforcement_action: 'ban',
       enforcement_observed_from: extra.observedFrom || (extra.source === 'manual /ban command' ? 'telegram_bot_command' : 'automated_enforcement'),
       performed_by: extra.performedBy || null,
@@ -3181,7 +3196,7 @@ export class TelegramShieldBot {
     });
     Promise.resolve()
       .then(async () => {
-        if (this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false && !this.config.testMode && hasEvidenceForDkg('ban_executed', payload)) {
+        if (this.banContextSharingAllowed(message.chat?.id) && !this.config.testMode && hasEvidenceForDkg('ban_executed', payload)) {
           const dkgStarted = Date.now();
           try {
             await this.dkg.writeEvent(event);
@@ -4314,6 +4329,7 @@ export class TelegramShieldBot {
           contentFingerprint: fingerprint.contentFingerprint,
           contentText: content.text,
           contentTruncated: content.truncated,
+          sourceChatId: message.chat?.type === 'private' || Number(message.chat?.id) > 0 ? '' : String(message.chat?.id || ''),
           assessment
         },
         limits: FORWARDED_REPORT_LIMITS,
@@ -4402,9 +4418,13 @@ export class TelegramShieldBot {
     this.forwardedCurationPromise = curateForwardedReports({
       store: this.store,
       dkg: this.dkg,
+      config: this.config,
       now: Date.now(),
       batchSize: FORWARDED_CURATION_LIMITS.batchSize,
       logger: console
+    }).then(async (result) => {
+      await this.kickCommunityEvidenceProjection();
+      return result;
     }).catch((error) => {
       console.error(`forwarded curation cycle failed: ${error instanceof Error ? error.message : String(error)}`);
       return { processed: 0, results: [] };
@@ -4412,6 +4432,23 @@ export class TelegramShieldBot {
       this.forwardedCurationPromise = null;
     });
     return this.forwardedCurationPromise;
+  }
+
+  kickCommunityEvidenceProjection() {
+    if (this.communityEvidencePromise) return this.communityEvidencePromise;
+    this.communityEvidencePromise = projectCommunityEvidence({
+      store: this.store,
+      dkg: this.dkg,
+      config: this.config,
+      now: Date.now(),
+      logger: console
+    }).catch((error) => {
+      console.error(`community evidence projection failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { processed: 0, results: [] };
+    }).finally(() => {
+      this.communityEvidencePromise = null;
+    });
+    return this.communityEvidencePromise;
   }
 
   maybeCurateForwardedReports() {
@@ -4538,6 +4575,7 @@ export class TelegramShieldBot {
         // Row status is authoritative; audit failure must not fake a global result.
       }
       try { this.store.completeEffect?.(effectKey, { status: 'reversed', priorStatus: result.priorStatus }); } catch {}
+      await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: 'reversed' }, { config: this.config }));
       await this.sendCleanCommandReply(message, `↩️ Reversed ${report.report_id}. Prior outcome ${result.priorStatus} no longer counts toward reporter reliability or corroboration. No global or public record was changed.`);
       return;
     }
@@ -4603,12 +4641,231 @@ export class TelegramShieldBot {
       // Row status is authoritative; do not claim DKG/public authority.
     }
     try { this.store.completeEffect?.(effectKey, { status: result.status }); } catch {}
+    await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: result.status }, { config: this.config }));
     const labels = {
       substantiated: '✅ Marked substantiated for local review history. This is not a global blacklist or automatic sanction.',
       unsubstantiated: '◻️ Marked unsubstantiated. This is neutral and is not treated as dishonest reporting.',
       false: '⚠️ Marked as a false report. The bounded reporter-reliability penalty applies; no public record was created.'
     };
     await this.sendCleanCommandReply(message, `${labels[action]} Report ${report.report_id}. Raw content remains private and expires on its retention schedule.`);
+  }
+
+  exactCheckSubject(message = {}) {
+    const replyUser = message.reply_to_message?.from;
+    if (replyUser?.id && replyUser.is_bot !== true) {
+      return { type: 'telegram_user', exact: String(replyUser.id), attributable: true };
+    }
+    const arg = this.commandText(message, 'check').trim();
+    if (!arg) return null;
+    if (/^@/.test(arg)) return { type: 'username', exact: arg, attributable: false };
+    if (/^[1-9]\d{0,19}$/.test(arg)) return { type: 'telegram_user', exact: arg, attributable: true };
+    const wallets = extractWallets(arg);
+    if (wallets.length === 1 && wallets[0] === arg) return { type: 'wallet', exact: arg, attributable: true };
+    const domains = extractDomains(arg);
+    if (domains.length === 1 && domains[0] === arg.toLowerCase().replace(/\.$/, '')) {
+      return { type: 'domain', exact: domains[0], attributable: true };
+    }
+    return null;
+  }
+
+  async handleCheckCommand(message = {}) {
+    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
+    const actor = actorFromMessage(message);
+    if (isPrivate && !this.isBotOwner(actor)) {
+      await this.sendCleanCommandReply(message, '⚠️ /check is available only to configured bot owners in private chat or a current group admin.');
+      return;
+    }
+    if (!isPrivate) {
+      const liveAdmin = await this.isTelegramChatAdmin(message.chat?.id, actor.id, { requireLiveLookup: true }).catch(() => false);
+      if (!liveAdmin) {
+        await this.sendCleanCommandReply(message, 'Only a current admin of this group can run an exact-subject evidence check.');
+        return;
+      }
+    }
+    const subject = this.exactCheckSubject(message);
+    if (!subject) {
+      await this.sendCleanCommandReply(message, 'Usage: /check <exact Telegram numeric ID|domain|wallet> or reply to a user message with /check. A username or display name is not identity and cannot be checked.');
+      return;
+    }
+    if (subject.type === 'username') {
+      await this.sendCleanCommandReply(message, 'A username is not a stable identity. Reply to the user or use the exact numeric Telegram ID.');
+      return;
+    }
+    const key = `${message.chat?.id || ''}:${subject.type}:${subject.exact}`;
+    const now = Date.now();
+    let view = null;
+    const cached = this.communityCheckCache.get(key);
+    if (cached && now - cached.at < 5 * 60 * 1000) view = cached.view;
+    if (!view) {
+      const last = this.communityCheckLastAt.get(key) || 0;
+      if (now - last < 15000) {
+        await this.sendCleanCommandReply(message, 'An exact check for that subject was just run. Try again in a few seconds.');
+        return;
+      }
+      this.communityCheckLastAt.set(key, now);
+      const history = this.store.all();
+      const reports = subject.type === 'telegram_user'
+        ? this.store.listForwardedReportsForTarget?.(subject.exact, { limit: 20 }) || []
+        : [];
+      const bans = history.filter((event) => event.event_type === 'ban_executed');
+      let graphEvidence = [];
+      let graphError = '';
+      if (subject.type === 'telegram_user' && typeof this.dkg?.queryProtectionEvidence === 'function') {
+        try {
+          const result = await this.dkg.queryProtectionEvidence({ userId: subject.exact });
+          if (result?.ok) graphEvidence = result.evidence || [];
+          else graphError = result?.error || 'unavailable';
+        } catch {
+          graphError = 'unavailable';
+        }
+      }
+      view = reconcileCommunityEvidence({ subject, reports, bans, history, graphEvidence, graphError, now });
+      this.communityCheckCache.set(key, { at: now, view });
+      while (this.communityCheckCache.size > 200) this.communityCheckCache.delete(this.communityCheckCache.keys().next().value);
+      while (this.communityCheckLastAt.size > 200) this.communityCheckLastAt.delete(this.communityCheckLastAt.keys().next().value);
+    }
+    const text = formatCommunityCheck(view);
+    if (isPrivate) {
+      await this.send(message.chat.id, text, { reply_to_message_id: message.message_id });
+      return;
+    }
+    try {
+      await this.send(actor.id, text);
+      await this.sendCleanCommandReply(message, 'Evidence check sent privately to the requesting admin.');
+    } catch {
+      await this.sendCleanCommandReply(message, 'Open a private chat with this bot and send /check <exact subject>; the detailed result is not posted to the group.');
+    }
+  }
+
+  async handleSupplementCommand(message = {}) {
+    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
+    if (!isPrivate) {
+      await this.sendCleanCommandReply(message, 'Supplemental report notes are private. Open a private chat with this bot and send /supplement <report id> <note>.');
+      return;
+    }
+    const args = this.commandText(message, 'supplement');
+    const [reference = '', ...noteParts] = args.split(/\s+/).filter(Boolean);
+    const note = boundedText(noteParts.join(' '), 500);
+    if (!reference || note.length < 3) {
+      await this.sendCleanCommandReply(message, 'Usage: /supplement <report id> <short factual note>. The note stays local and is not a scam confirmation.');
+      return;
+    }
+    let found;
+    try {
+      found = this.store.getForwardedReport?.(reference) || { found: false, ambiguous: false, report: null };
+    } catch {
+      await this.sendCleanCommandReply(message, 'The private report store is unavailable, so the note was not saved.');
+      return;
+    }
+    if (found.ambiguous) {
+      await this.sendCleanCommandReply(message, 'That report ID prefix matches more than one entry. Use the full report ID.');
+      return;
+    }
+    if (!found.found || !found.report) {
+      await this.sendCleanCommandReply(message, 'Report not found.');
+      return;
+    }
+    const report = found.report;
+    const actor = actorFromMessage(message);
+    const owner = this.isBotOwner(actor);
+    if (!owner && String(report.submitter_id || '') !== String(actor.id || '')) {
+      await this.sendCleanCommandReply(message, 'Only the original reporter or the configured bot owner can add a note to that report.');
+      return;
+    }
+    if (report.status === 'expired' || Date.parse(report.metadata_expires_at || '') <= Date.now()) {
+      await this.sendCleanCommandReply(message, 'That report has expired, so no additional note can be attached.');
+      return;
+    }
+    if (!this.forwardedNoticeAllowed(actor.id || actor.username || '', Date.now())) {
+      await this.sendCleanCommandReply(message, 'Too many report notes in a short period. Try again later.');
+      return;
+    }
+    try {
+      await this.record('forwarded_report_supplement', message, {
+        report_id: report.report_id,
+        note,
+        target_user_id: report.target_user_id || '',
+        target_key: report.target_user_id ? `id:${report.target_user_id}` : '',
+        submitter_id: String(actor.id || ''),
+        source: 'reporter_or_owner_supplement',
+        provisional: true,
+        local_only: true,
+        consent_to_share: false,
+        privacy_opt_out: true,
+        publication_status: 'local_only',
+        admin_verified: false,
+        human_verified: false,
+        evidence: [`supplement added to private provisional report ${report.report_id}`]
+      }, { writeDkg: false, idempotencyKey: `forwarded-supplement:${report.report_id}:${createHash('sha256').update(note).digest('hex').slice(0, 12)}` });
+    } catch {
+      await this.sendCleanCommandReply(message, 'The note was not saved because local storage failed.');
+      return;
+    }
+    if (report.target_user_id) {
+      try {
+        this.store.markForwardedReportsForReassessment?.({ targetUserId: report.target_user_id, exceptReportId: report.report_id, now: Date.now() });
+      } catch {}
+    }
+    this.kickForwardedCuration(true);
+    await this.sendCleanCommandReply(message, `Thanks—your note was attached locally to ${report.report_id} and queued for reassessment. It is not a confirmed scam or a publish instruction.`);
+  }
+
+  async handleSetupCommand(message = {}) {
+    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
+    if (isPrivate) {
+      await this.sendCleanCommandReply(message, 'Group setup is used by a current group admin inside the group. Add the bot to a group, then send /setup there.');
+      return;
+    }
+    const chatId = message.chat?.id;
+    const actor = actorFromMessage(message);
+    const liveAdmin = await this.isTelegramChatAdmin(chatId, actor.id, { requireLiveLookup: true }).catch(() => false);
+    if (!liveAdmin) {
+      await this.sendCleanCommandReply(message, 'Only a current admin of this group can use /setup.');
+      return;
+    }
+    const hosted = (this.config.hostedGroupAllowlist || []).map(String).includes(String(chatId));
+    const operatorConsent = (this.config.shareConsentChats || []).map(String).includes(String(chatId));
+    const args = this.commandText(message, 'setup').toLowerCase();
+    if (args.startsWith('consent')) {
+      if (!hosted && !operatorConsent) {
+        await this.sendCleanCommandReply(message, 'Hosted self-configuration is not enabled for this group. Ask the bot operator to review and allowlist it; this bot does not grant itself source-sharing permission.');
+        return;
+      }
+      const value = args.split(/\s+/)[1] || '';
+      if (!['on', 'off'].includes(value)) {
+        await this.sendCleanCommandReply(message, 'Usage: /setup consent on|off');
+        return;
+      }
+      try {
+        this.store.setCommunityShareConsent({ chatId, consent: value === 'on', updatedBy: String(actor.id || actor.username || ''), now: Date.now() });
+      } catch {
+        await this.sendCleanCommandReply(message, 'The local setup change was not saved.');
+        return;
+      }
+      const effective = this.banContextSharingAllowed(chatId);
+      await this.sendCleanCommandReply(message, [
+        `Group source-sharing consent: ${value === 'on' ? 'on' : 'off'} for this chat.`,
+        `Effective projection now: ${effective ? 'eligible (subject to a separate operator flag and safe serializer)' : 'not eligible'}.`,
+        this.config.graphProjection === true
+          ? 'Operator graph projection flag is on; delivery still requires explicit consent, safe validation, and a healthy outbox.'
+          : 'Operator graph projection flag is off, so no new shared write will occur.',
+        'Raw messages, reporter identity, usernames, chat titles and attachments are never part of a projection.'
+      ].join('\n'));
+      return;
+    }
+    const capabilities = await this.getGroupCapabilities(chatId).catch(() => null);
+    await this.sendCleanCommandReply(message, [
+      `Setup status for this group`,
+      `Mode: ${capabilities?.mode || 'unknown'}${capabilities?.degraded ? ' (degraded)' : ''}`,
+      `Hosted self-configuration: ${hosted ? 'allowed by operator' : 'not allowlisted'}`,
+      `Operator consent entry: ${operatorConsent ? 'present' : 'not present'}`,
+      `Local consent setting: ${this.store.getCommunityShareConsent?.(chatId) === true ? 'on' : this.store.getCommunityShareConsent?.(chatId) === false ? 'off' : 'not set'}`,
+      `Source sharing effective: ${this.banContextSharingAllowed(chatId) ? 'eligible' : 'off'}`,
+      `Graph projection: ${this.config.graphProjection === true ? 'configured on' : 'off'}`,
+      '',
+      'Use /setup consent on|off to set this group’s optional source-sharing preference when the operator allows it. Protection, reports and local review work with or without sharing.',
+      'Admin actions require current live Telegram rights. A bot owner cannot bypass group administration.'
+    ].join('\n'));
   }
 
   async handleDmReport(message, explicitText = '') {
@@ -5082,6 +5339,7 @@ export class TelegramShieldBot {
     return this.record('fraud_finding', message, {
       ...risk,
       publication_status: 'context_graph_auto_publish_eligible',
+      consent_to_share: this.banContextSharingAllowed(message.chat?.id),
       evidence: [...risk.evidence, 'high-confidence finding automatically published to the Context Graph for cross-community reuse']
     });
   }
@@ -5099,7 +5357,7 @@ export class TelegramShieldBot {
       source: 'confirmed_campaign_auto_ban', auto_ban_reason: decision.reason,
       evidence_root_ids: decision.roots, confidence: 100,
       evidence: [...(risk.evidence || []), `Auto-ban based on active same-chat local admin review roots: ${decision.roots.join(', ')}`]
-    }, { writeDkg: this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false, idempotencyKey: `${effectKey}:evidence` });
+    }, { writeDkg: this.banContextSharingAllowed(message.chat?.id), idempotencyKey: `${effectKey}:evidence` });
     return true;
   }
 
@@ -6130,6 +6388,18 @@ export class TelegramShieldBot {
     }
     if (isCommand(text, 'forwarded', botUsername)) {
       await this.handleForwardedCommand(message);
+      return;
+    }
+    if (isCommand(text, 'supplement', botUsername)) {
+      await this.handleSupplementCommand(message);
+      return;
+    }
+    if (isCommand(text, 'check', botUsername)) {
+      await this.handleCheckCommand(message);
+      return;
+    }
+    if (isCommand(text, 'setup', botUsername)) {
+      await this.handleSetupCommand(message);
       return;
     }
     if (isCommand(text, 'controls', botUsername)) {
@@ -8212,8 +8482,24 @@ export class TelegramShieldBot {
   scheduleEvidencePromotion() {
     if (this.config.autoPromoteEvidence === false || this.config.dkgWrites === false) return null;
     return Promise.resolve()
-      .then(() => promoteEligibleEvidence({ store: this.store, dkg: this.dkg, config: this.config }))
+      .then(() => promoteEligibleEvidence({
+        store: this.store,
+        dkg: this.dkg,
+        config: this.config,
+        consentFor: (chatId) => this.banContextSharingAllowed(chatId)
+      }))
       .catch((error) => console.error(`evidence promotion failed: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  enqueueCommunityEvidenceRecord(record) {
+    try {
+      const result = enqueueCommunityEvidence({ store: this.store, record, config: this.config });
+      if (result.enqueued) this.kickCommunityEvidenceProjection();
+      return result;
+    } catch (error) {
+      console.error(`community evidence enqueue failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { enqueued: false, reason: 'enqueue_failed' };
+    }
   }
 
   async handleNativeAdminBan(chatMemberUpdate, member, oldStatus, newStatus) {
@@ -8283,6 +8569,7 @@ export class TelegramShieldBot {
       writeDkg: false,
       idempotencyKey: `native-admin-ban:${chatMemberUpdate.chat?.id || ''}:${member.id}:${flag || ''}:${this.currentUpdateId ?? ''}:${oldStatus}:${newStatus}:${actor.id || actor.username || ''}`
     });
+    await this.enqueueCommunityEvidenceRecord(banEvidenceRecord(event, { config: this.config }));
     this.scheduleEvidencePromotion();
     return event;
   }
@@ -8320,7 +8607,7 @@ export class TelegramShieldBot {
       reviewed_target_key: targetKey(member),
       ...(sourceDenied
         ? { consent_to_share: false, privacy_opt_out: true }
-        : { consent_to_share: this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false }),
+        : { consent_to_share: this.banContextSharingAllowed(chatMemberUpdate.chat?.id) }),
       performed_by: { id: actor.id, username: actor.username || '', is_bot: actor.is_bot === true },
       performed_by_key: actorKey(actor),
       occurred_at: occurredAt,
@@ -8330,9 +8617,10 @@ export class TelegramShieldBot {
         'The original enforcement record is retained; the shared claim is marked retracted'
       ]
     }, {
-      writeDkg: !sourceDenied && this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false,
+      writeDkg: !sourceDenied && this.banContextSharingAllowed(chatMemberUpdate.chat?.id),
       idempotencyKey: `native-admin-unban:${chatMemberUpdate.chat?.id || ''}:${member.id}:${ban.id}`
     });
+    await this.enqueueCommunityEvidenceRecord(banWithdrawalRecord({ banEvent: ban, unbanEvent: event, config: this.config }));
     this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
     this.scheduleEvidencePromotion();
     return event;
@@ -8418,7 +8706,12 @@ export class TelegramShieldBot {
       }
     }
     if (this.config.autoPromoteEvidence === true) {
-      await promoteEligibleEvidence({ store: this.store, dkg: this.dkg, config: this.config })
+      await promoteEligibleEvidence({
+        store: this.store,
+        dkg: this.dkg,
+        config: this.config,
+        consentFor: (chatId) => this.banContextSharingAllowed(chatId)
+      })
         .catch((error) => console.error(`evidence promotion failed: ${error instanceof Error ? error.message : String(error)}`));
     }
   }

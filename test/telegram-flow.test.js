@@ -1126,7 +1126,7 @@ test('chat_member joins receive memory-card join challenge', async () => {
 });
 
 test('native admin ban is captured and auto-promoted as enforcement-only evidence', async () => {
-  const { bot, dkgWrites } = makeBot({ canBan: true });
+  const { bot, dkgWrites } = makeBot({ canBan: true, configOverrides: { shareConsentChats: ['-100'] } });
   const chat = { id: -100, title: 'demo', type: 'supergroup' };
   const member = { id: 500, username: 'banned_user', first_name: 'Banned', is_bot: false };
   bot.currentUpdateId = 777;
@@ -1298,7 +1298,7 @@ test('native admin ban attaches bounded same-user cross-chat pre-ban context wit
 });
 
 test('native admin ban context excludes opted-out source chats from selection and derived counts', async () => {
-  const { bot } = makeBot({ canBan: true, configOverrides: { artifactOptOutChats: ['-200'] } });
+  const { bot } = makeBot({ canBan: true, configOverrides: { artifactOptOutChats: ['-200'], shareConsentChats: ['-100'] } });
   const chat = { id: -100, title: 'demo', type: 'supergroup' };
   const otherChat = { id: -200, title: 'opted-out', type: 'supergroup' };
   const member = { id: 510, username: 'context_optout', first_name: 'Context', is_bot: false };
@@ -3166,6 +3166,9 @@ test('telegram command descriptions match the public bot command list', () => {
     { command: 'appeal', description: 'Private: appeal your own ban and review your local cases' },
     { command: 'appeals', description: 'Admin: review pending ban appeals for chats you moderate' },
     { command: 'forwarded', description: 'Private optional: review or correct provisional reports' },
+    { command: 'supplement', description: 'Private: add bounded context to your own provisional report' },
+    { command: 'check', description: 'Admin: exact-subject local and shared evidence check' },
+    { command: 'setup', description: 'Group admin: protection mode and source-sharing consent status' },
     { command: 'controls', description: 'Private: current-admin protection controls and auto-ban overrides' },
     { command: 'status', description: 'Private: capability, coverage, and mode summary for groups you administer' }
   ]);
@@ -3994,6 +3997,7 @@ test('SangMata poll auto-bans BC GAME campaign with prior ban roots and notifies
 test('SangMata poll auto-bans exact mixed-case Bc Game rename with prior hard evidence', async () => {
   const { bot, calls, dkgWrites } = makeBot({
     canBan: true,
+    configOverrides: { shareConsentChats: ['-100'] },
     dkgIntel: {
       riskScore: 90,
       reportsAcrossCommunities: 2,
@@ -4749,7 +4753,7 @@ test('/ban deletes all known messages from the banned user', async () => {
 });
 
 test('/ban persists local evidence before slow memory publishing finishes', async () => {
-  const { bot, calls, dkgWrites } = makeBot({ canBan: true });
+  const { bot, calls, dkgWrites } = makeBot({ canBan: true, configOverrides: { shareConsentChats: ['-100'] } });
   let releaseWrite;
   const writeStarted = new Promise((resolve) => {
     bot.dkg.writeEvent = async (event) => {

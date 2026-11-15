@@ -27,6 +27,7 @@ Implemented in this repository:
 - Separate creator-curator attestation authority with signed status checks.
 - OpenClaw skill surface and a dependency-free public reader with closed-by-default community writes.
 - Observer/admin behavior, consent/lineage filtering, and correction retraction in existing shared outputs.
+- A structured community-evidence contract with a disabled-by-default outbox, final projection validation, affirmative per-source consent, exact-subject `/check`, reporter/owner `/supplement`, and hosted-group `/setup` consent status. The graph projection remains gated: the installed daemon reports the configured graph `accessPolicy: public`, and the adapter exposes no authenticated publisher/issuer binding.
 
 Not implemented, and not to be described as implemented:
 
@@ -54,7 +55,7 @@ An imported finding is context, not a remote ban command. Unknown is not safe. A
 
 Resolve these before the affected build starts; do not infer them from names or existing graph data:
 
-- **DKG:** installed versions, supported operations, graph identities, writer controls, reader visibility, authenticated issuer/provenance binding, result completeness, correction retrieval, outage behavior, and cost exposure. Graph presence and a literal issuer field are not authentication. Do not infer access isolation from a graph name, namespace, subgraph, or predicate.
+- **DKG:** installed versions, supported operations, graph identities, writer controls, reader visibility, authenticated issuer/provenance binding, result completeness, correction retrieval, outage behavior, and cost exposure. Graph presence and a literal issuer field are not authentication. Do not infer access isolation from a graph name, namespace, subgraph, or predicate. The 2026-11-15 audit found DKG 10.0.23 with query/WM/SWM/Verified-Memory capabilities, a configured graph reported as `accessPolicy: public`, and no adapter capability for authenticated publisher approval. Shared records therefore remain context/flag only.
 - **Axiom:** actual repository access, supported display/read path, and whether it can attribute an exact hostname without guessing from an IP. Axiom cannot block the standalone release.
 - **RepNet:** actual repository location, implementation state, canonical schema, signing and verifier behavior. Its Phase 0 audit and independent verifier remain prerequisites. RepNet's own transaction manifest and verifier stay authoritative for transaction state; shared evidence cannot rewrite it.
 

@@ -1,0 +1,88 @@
+import { statSync } from 'node:fs';
+
+const REQUIRED_NODE_MAJOR = 22;
+const REQUIRED_NODE_MINOR = 20;
+
+export function parseEnvText(text = '') {
+  const values = {};
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const index = line.indexOf('=');
+    if (index < 1) continue;
+    const key = line.slice(0, index).trim();
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) continue;
+    let value = line.slice(index + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    values[key] = value;
+  }
+  return values;
+}
+
+export function nodeVersionSupported(version = process.versions.node) {
+  const [major, minor] = String(version || '').split('.').map(Number);
+  return Number.isFinite(major) && (major > REQUIRED_NODE_MAJOR || (major === REQUIRED_NODE_MAJOR && minor >= REQUIRED_NODE_MINOR));
+}
+
+export function envFileMode(path = '') {
+  try {
+    return statSync(path).mode & 0o777;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Local, offline setup validation. It returns only booleans and fixed messages;
+ * never return or log token/key values.
+ */
+export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versions.node } = {}) {
+  const errors = [];
+  const warnings = [];
+  const token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!nodeVersionSupported(nodeVersion)) errors.push(`Node.js ${REQUIRED_NODE_MAJOR}.${REQUIRED_NODE_MINOR}+ is required.`);
+  if (!token) errors.push('TELEGRAM_BOT_TOKEN is required from BotFather.');
+  else if (/^\d+$/.test(token)) errors.push('TELEGRAM_BOT_TOKEN is numeric only; use the BotFather HTTP API token, not the bot numeric ID.');
+  else if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) warnings.push('TELEGRAM_BOT_TOKEN format is unusual; verify it is the BotFather API token.');
+  if (!String(env.TRACABOT_ADMINS || '').trim()) errors.push('TRACABOT_ADMINS is required; add at least one numeric Telegram admin ID.');
+  if (String(env.TRACABOT_DKG_WRITES || 'true').toLowerCase() !== 'false') {
+    const key = String(env.TRACABOT_DKG_PSEUDONYM_KEY || '');
+    if (Buffer.byteLength(key, 'utf8') < 32) errors.push('TRACABOT_DKG_PSEUDONYM_KEY must be at least 32 bytes when DKG writes are enabled, or set TRACABOT_DKG_WRITES=false for local-only mode.');
+    warnings.push('DKG writes are enabled; verify the node, context graph and writer authorization before starting. Fresh installs should start local-only.');
+  } else {
+    warnings.push('DKG writes are disabled; local protection and reports work with explicitly reduced shared coverage.');
+  }
+  const provider = String(env.TRACABOT_LLM_PROVIDER || 'auto').toLowerCase();
+  if (provider !== 'off' && !String(env.TRACABOT_LLM_BASE_URL || '').trim() && !['auto', 'openclaw', 'openclaw-auto'].includes(provider)) {
+    warnings.push('LLM provider is configured without TRACABOT_LLM_BASE_URL; verify the endpoint/model or set TRACABOT_LLM_PROVIDER=off.');
+  }
+  if (String(env.TRACABOT_GRAPH_PROJECTION || 'false').toLowerCase() === 'true') {
+    if (!String(env.TRACABOT_SHARE_CONSENT_CHATS || '').trim()) {
+      warnings.push('TRACABOT_GRAPH_PROJECTION is true but no explicit TRACABOT_SHARE_CONSENT_CHATS are configured; projection stays blocked.');
+    }
+    warnings.push('Graph projection is enabled; confirm the context graph audience and source consent before enabling. The installed adapter does not authenticate publisher approval.');
+  }
+  if (envPath) {
+    const mode = envFileMode(envPath);
+    if (mode === null) errors.push('The .env file does not exist.');
+    else if ((mode & 0o077) !== 0) warnings.push('.env is readable by group/other users; run chmod 600 .env.');
+  }
+  const databasePath = String(env.TRACABOT_DB_PATH || env.TRACABOT_STORE_PATH || '');
+  if (databasePath && !databasePath.startsWith('/')) warnings.push('Use an absolute TRACABOT_DB_PATH in production.');
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    redacted: {
+      node: nodeVersionSupported(nodeVersion) ? 'supported' : 'unsupported',
+      telegramToken: token ? 'configured' : 'missing',
+      admins: Boolean(String(env.TRACABOT_ADMINS || '').trim()),
+      dkgWrites: String(env.TRACABOT_DKG_WRITES || 'true').toLowerCase() !== 'false',
+      llmProvider: provider,
+      graphProjection: String(env.TRACABOT_GRAPH_PROJECTION || 'false').toLowerCase() === 'true',
+      envFileMode: envPath && envFileMode(envPath) !== null ? `0${envFileMode(envPath).toString(8)}` : 'not_checked'
+    }
+  };
+}

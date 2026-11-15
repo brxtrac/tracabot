@@ -187,6 +187,13 @@ export function loadConfig(env = process.env) {
   const wmArtifactMinConfidence = Number(env.TRACABOT_WM_ARTIFACT_MIN_CONFIDENCE || 40);
   const wmArtifactMaxTextChars = Number(env.TRACABOT_WM_ARTIFACT_MAX_TEXT_CHARS || 700);
   const artifactOptOutChats = parseChatIdList(env.TRACABOT_ARTIFACT_OPT_OUT_CHATS || '', 'TRACABOT_ARTIFACT_OPT_OUT_CHATS');
+  const shareConsentChats = parseChatIdList(env.TRACABOT_SHARE_CONSENT_CHATS || '', 'TRACABOT_SHARE_CONSENT_CHATS');
+  const hostedGroupAllowlist = parseChatIdList(env.TRACABOT_HOSTED_GROUP_ALLOWLIST || '', 'TRACABOT_HOSTED_GROUP_ALLOWLIST');
+  const graphProjection = parseBoolean(env.TRACABOT_GRAPH_PROJECTION, false);
+  const graphProjectionBatch = Number(env.TRACABOT_GRAPH_PROJECTION_BATCH || 5);
+  if (!Number.isFinite(graphProjectionBatch) || graphProjectionBatch < 1 || graphProjectionBatch > 20) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_BATCH must be a number from 1 to 20');
+  }
   const banContextMaxMessages = Number(env.TRACABOT_BAN_CONTEXT_MAX_MESSAGES || 20);
   const banContextMaxAgeMinutes = Number(env.TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES || 1440);
   const banContextMaxTextChars = Number(env.TRACABOT_BAN_CONTEXT_MAX_TEXT_CHARS || 1000);
@@ -523,6 +530,10 @@ export function loadConfig(env = process.env) {
     wmArtifactMinConfidence,
     wmArtifactMaxTextChars,
     artifactOptOutChats,
+    shareConsentChats,
+    hostedGroupAllowlist,
+    graphProjection,
+    graphProjectionBatch,
     pendingReviewNotifications: parseBoolean(env.TRACABOT_PENDING_REVIEW_NOTIFICATIONS, true),
     pendingReviewNotificationIntervalHours,
     dailySafeTipIntervalHours: Number(env.TRACABOT_DAILY_SAFE_TIP_INTERVAL_HOURS ?? 0),

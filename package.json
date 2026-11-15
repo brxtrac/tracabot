@@ -19,7 +19,8 @@
     "tracabot-telegram-artifacts": "bin/telegram-artifacts.js",
     "tracabot-web": "bin/tracabot-web.js",
     "tracabot-promote": "bin/tracabot-promote.js",
-    "tracabot-membership": "bin/tracabot-membership.js"
+    "tracabot-membership": "bin/tracabot-membership.js",
+    "tracabot-setup": "bin/tracabot-setup.js"
   },
   "scripts": {
     "start": "node ./bin/tracabot.js",

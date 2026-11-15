@@ -115,6 +115,7 @@ export class EventStore {
         content_fingerprint TEXT NOT NULL,
         content_text TEXT NOT NULL DEFAULT '',
         content_truncated INTEGER NOT NULL DEFAULT 0,
+        source_chat_id TEXT NOT NULL DEFAULT '',
         assessment_json TEXT NOT NULL CHECK (json_valid(assessment_json)),
         status TEXT NOT NULL,
         reviewer_id TEXT NOT NULL DEFAULT '',
@@ -154,6 +155,33 @@ export class EventStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS forwarded_report_curations_due
         ON forwarded_report_curations(status, next_at);
+      CREATE TABLE IF NOT EXISTS community_settings (
+        chat_id TEXT PRIMARY KEY,
+        share_consent INTEGER NOT NULL DEFAULT 0,
+        updated_by TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS community_evidence_outbox (
+        outbox_id TEXT PRIMARY KEY,
+        claim_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        scope_chat_id TEXT NOT NULL DEFAULT '',
+        record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_at TEXT NOT NULL,
+        last_error TEXT NOT NULL DEFAULT '',
+        dkg_ref TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        sent_at TEXT,
+        withheld_at TEXT
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS community_evidence_outbox_due
+        ON community_evidence_outbox(status, next_at);
+      CREATE INDEX IF NOT EXISTS community_evidence_outbox_claim
+        ON community_evidence_outbox(claim_id, revision);
     `);
     this.migrateSchema();
     this.insertEvent = this.db.prepare('INSERT OR IGNORE INTO events (id, event_type, timestamp, dedupe_key, source_update_id, body) VALUES (?, ?, ?, ?, ?, ?)');
@@ -173,6 +201,8 @@ export class EventStore {
     if (!observedColumns.has('caption')) this.db.exec('ALTER TABLE observed_messages ADD COLUMN caption TEXT');
     if (!observedColumns.has('has_media')) this.db.exec('ALTER TABLE observed_messages ADD COLUMN has_media INTEGER NOT NULL DEFAULT 0');
     if (!observedColumns.has('message_date')) this.db.exec('ALTER TABLE observed_messages ADD COLUMN message_date INTEGER');
+    const forwardedColumns = new Set(this.db.prepare('PRAGMA table_info(forwarded_reports)').all().map((column) => column.name));
+    if (!forwardedColumns.has('source_chat_id')) this.db.exec("ALTER TABLE forwarded_reports ADD COLUMN source_chat_id TEXT NOT NULL DEFAULT ''");
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS events_dedupe_key ON events(dedupe_key) WHERE dedupe_key IS NOT NULL;
       PRAGMA user_version = 2;
@@ -428,6 +458,7 @@ export class EventStore {
       content_fingerprint: row.content_fingerprint,
       content_text: row.content_text,
       content_truncated: row.content_truncated === 1,
+      source_chat_id: row.source_chat_id || '',
       assessment: row.assessment_json ? JSON.parse(row.assessment_json) : {},
       status: row.status,
       reviewer_id: row.reviewer_id,
@@ -581,12 +612,15 @@ export class EventStore {
       this.db.prepare('DELETE FROM forwarded_report_curations WHERE report_id NOT IN (SELECT report_id FROM forwarded_reports)').run();
       const admissions = this.db.prepare('DELETE FROM forwarded_report_admissions WHERE admitted_at < ?')
         .run(new Date(now - 24 * 60 * 60 * 1000).toISOString());
+      const outbox = this.db.prepare("DELETE FROM community_evidence_outbox WHERE status IN ('sent', 'withheld', 'error_terminal') AND created_at < ?")
+        .run(new Date(now - 180 * 24 * 60 * 60 * 1000).toISOString());
       return {
         expired: Number(expired.changes || 0),
         redacted: Number(redacted.changes || 0),
         invalidatedCurations: Number(invalidated.changes || 0),
         removed: Number(removed.changes || 0),
-        admissionsRemoved: Number(admissions.changes || 0)
+        admissionsRemoved: Number(admissions.changes || 0),
+        outboxRemoved: Number(outbox.changes || 0)
       };
     };
     if (inTransaction) return run();
@@ -764,9 +798,9 @@ export class EventStore {
       const inserted = this.db.prepare(`
         INSERT INTO forwarded_reports (
           report_id, fingerprint, submitter_id, target_user_id, origin_type, origin_ref, origin_date,
-          content_fingerprint, content_text, content_truncated, assessment_json, status,
+          content_fingerprint, content_text, content_truncated, source_chat_id, assessment_json, status,
           created_at, content_expires_at, metadata_expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
       `).run(
         report.reportId,
         report.fingerprint,
@@ -778,6 +812,7 @@ export class EventStore {
         String(report.contentFingerprint || ''),
         String(report.contentText || '').slice(0, settings.maxContentChars),
         report.contentTruncated === true ? 1 : 0,
+        String(report.sourceChatId || ''),
         JSON.stringify(report.assessment || {}),
         nowIso,
         contentExpiresAt,
@@ -846,6 +881,124 @@ export class EventStore {
     if (!targetUserId) return 0;
     return Number(this.db.prepare("SELECT count(*) AS n FROM forwarded_reports WHERE target_user_id = ? AND status = 'substantiated'")
       .get(String(targetUserId)).n || 0);
+  }
+
+  listForwardedReportsForTarget(targetUserId = '', { limit = 20 } = {}) {
+    if (!targetUserId) return [];
+    const rows = this.db.prepare('SELECT * FROM forwarded_reports WHERE target_user_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(String(targetUserId), Math.max(1, Math.min(50, Number(limit) || 20)));
+    return rows.map((row) => this.withForwardedCuration(this.forwardReportRow(row)));
+  }
+
+  getCommunityShareConsent(chatId = '') {
+    const row = this.db.prepare('SELECT share_consent FROM community_settings WHERE chat_id = ?').get(String(chatId || ''));
+    return row ? row.share_consent === 1 : null;
+  }
+
+  setCommunityShareConsent({ chatId = '', consent = false, updatedBy = '', now = Date.now() } = {}) {
+    const id = String(chatId || '');
+    if (!id) return { ok: false, error: 'missing_chat' };
+    this.db.prepare(`
+      INSERT INTO community_settings (chat_id, share_consent, updated_by, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(chat_id) DO UPDATE SET share_consent=excluded.share_consent, updated_by=excluded.updated_by, updated_at=excluded.updated_at
+    `).run(id, consent === true ? 1 : 0, String(updatedBy || '').slice(0, 64), new Date(now).toISOString());
+    return { ok: true, chatId: id, consent: consent === true };
+  }
+
+  enqueueCommunityEvidence({ outboxId = '', record = {}, scopeChatId = '', now = Date.now() } = {}) {
+    const id = String(outboxId || '');
+    if (!id) return { inserted: false, error: 'missing_outbox_id' };
+    const nowIso = new Date(now).toISOString();
+    const result = this.db.prepare(`
+      INSERT OR IGNORE INTO community_evidence_outbox (
+        outbox_id, claim_id, revision, state, scope_chat_id, record_json, status,
+        attempts, next_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+    `).run(
+      id,
+      String(record.claim_id || ''),
+      Number(record.revision || 1),
+      String(record.state || 'active'),
+      String(scopeChatId || ''),
+      JSON.stringify(record),
+      nowIso,
+      nowIso,
+      nowIso
+    );
+    return { inserted: Number(result.changes || 0) === 1 };
+  }
+
+  communityEvidenceRow(row = null) {
+    if (!row) return null;
+    return {
+      outbox_id: row.outbox_id,
+      claim_id: row.claim_id,
+      revision: Number(row.revision || 0),
+      state: row.state,
+      scope_chat_id: row.scope_chat_id,
+      record: row.record_json ? JSON.parse(row.record_json) : {},
+      status: row.status,
+      attempts: Number(row.attempts || 0),
+      next_at: row.next_at || '',
+      last_error: row.last_error || '',
+      dkg_ref: row.dkg_ref || '',
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      sent_at: row.sent_at || '',
+      withheld_at: row.withheld_at || ''
+    };
+  }
+
+  listCommunityEvidenceDue({ now = Date.now(), limit = 5 } = {}) {
+    const nowIso = new Date(now).toISOString();
+    const rows = this.db.prepare(`
+      SELECT * FROM community_evidence_outbox
+      WHERE ((status IN ('pending', 'error') AND next_at <> '' AND next_at <= ?)
+        OR (status = 'sending' AND updated_at <= ?))
+      ORDER BY created_at ASC LIMIT ?
+    `).all(nowIso, new Date(now - 10 * 60 * 1000).toISOString(), Math.max(1, Math.min(20, Number(limit) || 5)));
+    return rows.map((row) => this.communityEvidenceRow(row));
+  }
+
+  claimCommunityEvidence({ outboxId = '', now = Date.now() } = {}) {
+    const result = this.db.prepare(`
+      UPDATE community_evidence_outbox SET status='sending', updated_at=?
+      WHERE outbox_id=? AND status IN ('pending', 'error')
+    `).run(new Date(now).toISOString(), String(outboxId));
+    return Number(result.changes || 0) === 1;
+  }
+
+  completeCommunityEvidence({ outboxId = '', reference = '', note = '', now = Date.now() } = {}) {
+    const nowIso = new Date(now).toISOString();
+    this.db.prepare(`
+      UPDATE community_evidence_outbox
+      SET status='sent', sent_at=?, updated_at=?, dkg_ref=?, last_error=?
+      WHERE outbox_id=? AND status='sending'
+    `).run(nowIso, nowIso, String(reference || '').slice(0, 500), String(note || '').slice(0, 500), String(outboxId));
+  }
+
+  markCommunityEvidenceWithheld({ outboxId = '', reason = '', now = Date.now() } = {}) {
+    const nowIso = new Date(now).toISOString();
+    this.db.prepare(`
+      UPDATE community_evidence_outbox
+      SET status='withheld', withheld_at=?, updated_at=?, last_error=?
+      WHERE outbox_id=? AND status IN ('pending', 'error', 'sending')
+    `).run(nowIso, nowIso, String(reason || '').slice(0, 500), String(outboxId));
+  }
+
+  failCommunityEvidence({ outboxId = '', error = '', terminal = false, nextAt = '', now = Date.now() } = {}) {
+    const nowIso = new Date(now).toISOString();
+    this.db.prepare(`
+      UPDATE community_evidence_outbox
+      SET status=?, attempts=attempts+1, last_error=?, next_at=?, updated_at=?
+      WHERE outbox_id=? AND status IN ('pending', 'error', 'sending')
+    `).run(terminal ? 'error_terminal' : 'error', String(error || '').slice(0, 500), terminal ? '' : String(nextAt || nowIso), nowIso, String(outboxId));
+  }
+
+  communityEvidenceStats() {
+    const rows = this.db.prepare('SELECT status, count(*) AS n FROM community_evidence_outbox GROUP BY status').all();
+    return Object.fromEntries(rows.map((row) => [row.status, Number(row.n || 0)]));
   }
 
   decideForwardedReport({ reportId = '', decision = '', reviewerId = '', reason = '', now = Date.now() } = {}) {

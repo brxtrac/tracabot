@@ -226,7 +226,9 @@ attempts do not create durable events or unbounded responses.
 - report ID and fingerprint;
 - submitter numeric ID (private, for quotas/reliability);
 - target numeric ID only for a trusted user origin;
-- origin type and a hashed origin reference (no raw channel/chat IDs);
+- origin type and a hashed origin reference; the source group chat ID is retained
+  locally only to check explicit consent, and private-DM reports have no community
+  source scope;
 - bounded raw text/caption, expiring;
 - assessment JSON with codes/counts/bounded reasons, no raw content;
 - status, reviewer ID, bounded review reason, timestamps, retention times.
@@ -240,6 +242,12 @@ status, category, ruleset version, provenance, human-verified flag, bounded
 reasons, safe evidence references, attempts, next-due time, assessment time,
 and invalidation time/reason. It never contains raw content, URLs, reporter
 names, or target display names.
+
+`community_evidence_outbox` contains only the sanitized structured projection and
+its claim/revision/state, scope chat, status, attempts, next-due time, error state and
+DKG reference. `community_settings` contains the local per-chat affirmative consent
+flag. `forwarded_report_supplement` events contain the bounded reporter/owner note and
+stay local; they are never copied into a projection.
 
 Events (`forwarded_report_submitted`, `forwarded_report_reviewed`,
 `forwarded_report_review_reversed`) are local-only and contain no raw reported
@@ -301,7 +309,35 @@ for any actual local enforcement that exists separately.
 - Public sanitization returns `null`; skill/digest/watchlist do not include
   them; federation is not queued; no raw text is logged.
 - Automated curation writes only the local curation table and metrics. It
-  cannot write DKG, publish, sanction, notify, or change a human outcome.
+  cannot write DKG, publish, sanction, notify, or change a human outcome. The
+  separate structured outbox is off by default and requires explicit source consent
+  and operator enablement before any sanitized projection.
+
+## Optional graph projection (gated)
+
+Reports remain local by default. A separate disabled-by-default path can project a
+sanitized structured record after automated curation:
+
+- `TRACABOT_GRAPH_PROJECTION=true` enables the outbox; it does not authorize any chat.
+- The source group must be explicitly listed in `TRACABOT_SHARE_CONSENT_CHATS`, or be
+  in `TRACABOT_HOSTED_GROUP_ALLOWLIST` and opted in by a current group admin with
+  `/setup consent on`. Consent is rechecked immediately before delivery.
+- Private forwarded DMs have no community export consent and are not projected.
+- There is no historical backfill. The existing graph is not deleted or rewritten.
+- The projection contains a stable claim ID/revision/state, typed exact subject or
+  content-only marker, normalized indicators, bounded reasons, observed action vs
+  inferred finding, verification method, audience/consent basis, confidence
+  dimensions, coverage limits, expiry, correction reference, and content digest. Raw
+  text, reporter identity, usernames, chat titles, attachments, tokens and query
+  strings are rejected by the final serializer.
+- Automated categories remain `automated_local`; they never become human-verified or
+  `admin_verified`. A correction/unban appends a withdrawal revision. A failed write
+  stays visible locally and is never reported as synced.
+
+`/check` is an exact-subject read: a current group admin (private reply) or configured
+owner in private chat. `/supplement <id> <note>` lets the original reporter or a
+configured owner attach a bounded local note and requeue assessment. Neither command
+grants publication or sanction authority.
 
 ## Known limitations
 

@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { TelegramShieldBot } from '../src/telegram.js';
+import { EventStore } from '../src/store.js';
+
+function makeBot({ configOverrides = {}, dkgEvidence = { ok: true, evidence: [] } } = {}) {
+  const calls = [];
+  const dkgWrites = [];
+  const dkg = {
+    async queryProtectionEvidence() { return dkgEvidence; },
+    async writeEvent(event) { dkgWrites.push(event); return { eventId: event.id, graph: 'test-swm' }; }
+  };
+  const store = new EventStore(join(mkdtempSync(join(tmpdir(), 'tracabot-community-commands-')), 'events.sqlite'));
+  const bot = new TelegramShieldBot({
+    config: {
+      telegramToken: 'test',
+      botUsername: 'tracethembot',
+      adminIds: new Set(),
+      botOwnerIds: new Set(['1']),
+      autoDelete: true,
+      autoRestrict: false,
+      autoBan: false,
+      knownCampaignAutoBan: false,
+      warnThreshold: 60,
+      restrictThreshold: 75,
+      banThreshold: 85,
+      actionThreshold: 85,
+      proactiveScanMinutes: 30,
+      contextGraph: 'tracabot',
+      agentDid: 'did:dkg:agent:test',
+      autoDeleteBotMessages: true,
+      botMessageTtlSeconds: 60,
+      joinChallenge: false,
+      joinAutoRemove: false,
+      joinTrustedLayers: ['local'],
+      submitSharedEvidence: false,
+      channelMemory: false,
+      wmArtifacts: false,
+      dkgWrites: true,
+      autoPromoteEvidence: false,
+      artifactOptOutChats: [],
+      shareConsentChats: [],
+      hostedGroupAllowlist: [],
+      graphProjection: false,
+      policyId: 'default',
+      communityId: 'test-community',
+      instanceId: '',
+      evidenceHighConfidenceThreshold: 85,
+      evidenceLocalConfidenceThreshold: 60,
+      evidenceMinIndependentSignals: 2,
+      evidenceMinIndependentCommunities: 2,
+      evidencePromotionThreshold: 85,
+      ...configOverrides
+    },
+    analyzer: () => ({ is_scam: false, confidence: 0, scam_type: 'unknown', evidence: [], recommended_action: 'review' }),
+    dkg,
+    store
+  });
+  bot.call = async (method, payload) => {
+    calls.push({ method, payload });
+    if (method === 'getMe') return { id: 999, username: 'tracethembot' };
+    if (method === 'sendMessage') return { message_id: calls.length, ...payload };
+    if (method === 'getChatMember') return { status: 'administrator' };
+    if (method === 'getChatAdministrators') return [{ user: { id: 42 }, status: 'administrator' }];
+    return { ok: true };
+  };
+  return { bot, calls, dkgWrites, store };
+}
+
+function adminMessage(overrides = {}) {
+  return {
+    message_id: 10,
+    date: 1700000000,
+    chat: { id: -1001, type: 'supergroup', title: 'Test' },
+    from: { id: 42, is_bot: false, username: 'admin' },
+    text: '/check 777',
+    ...overrides
+  };
+}
+
+function sentTexts(calls = []) {
+  return calls.filter((call) => call.method === 'sendMessage').map((call) => call.payload.text || '');
+}
+
+test('/check sends exact-subject details privately and does not post them in the group', async () => {
+  const { bot, calls } = makeBot();
+  await bot.handleCheckCommand(adminMessage());
+  const texts = sentTexts(calls);
+  const privateText = texts.find((text) => text.includes('Check: Telegram user 777'));
+  assert.ok(privateText);
+  assert.match(privateText, /no exact active evidence|collected context/);
+  assert.match(privateText, /no automatic sanction/);
+  assert.equal(calls.some((call) => call.method === 'sendMessage' && call.payload.chat_id === -1001 && String(call.payload.text).includes('Check: Telegram user 777')), false);
+});
+
+test('/check rejects usernames and non-admin group callers', async () => {
+  const { bot, calls } = makeBot();
+  await bot.handleCheckCommand(adminMessage({ text: '/check @suspect' }));
+  assert.match(sentTexts(calls).join('\n'), /username is not a stable identity/);
+  const nonAdmin = makeBot();
+  nonAdmin.bot.call = async (method, payload) => {
+    nonAdmin.calls.push({ method, payload });
+    if (method === 'getChatMember') return { status: 'member' };
+    if (method === 'sendMessage') return { message_id: 1, ...payload };
+    return { ok: true };
+  };
+  await nonAdmin.bot.handleCheckCommand(adminMessage({ from: { id: 99, is_bot: false, username: 'member' } }));
+  assert.match(sentTexts(nonAdmin.calls).join('\n'), /Only a current admin/);
+});
+
+test('/supplement accepts the original reporter, stays local, and rejects another user', async () => {
+  const { bot, store, dkgWrites } = makeBot();
+  const now = Date.now();
+  const report = store.admitForwardedReport({
+    report: {
+      reportId: 'fwd_aaaaaaaaaaaaaaaa',
+      fingerprint: 'f'.repeat(64),
+      submitterId: '5001',
+      targetUserId: '777',
+      originType: 'group_reply_user',
+      originRef: 'msg_abc',
+      originDate: 1700000000,
+      contentFingerprint: 'a'.repeat(64),
+      contentText: 'suspicious text',
+      contentTruncated: false,
+      sourceChatId: '-1001',
+      assessment: { score: 50, indicators: [] }
+    },
+    limits: {},
+    now
+  });
+  assert.equal(report.accepted, true);
+  const reporter = { message_id: 20, chat: { id: 5001, type: 'private' }, from: { id: 5001, username: 'reporter' }, text: '/supplement fwd_aaaaaaaaaaaaaaaa saw the same pitch twice' };
+  await bot.handleSupplementCommand(reporter);
+  const events = store.all().filter((event) => event.event_type === 'forwarded_report_supplement');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].payload.note, 'saw the same pitch twice');
+  assert.equal(events[0].local_only, true);
+  assert.equal(dkgWrites.length, 0);
+
+  const stranger = { ...reporter, from: { id: 9001, username: 'stranger' } };
+  await bot.handleSupplementCommand(stranger);
+  assert.equal(store.all().filter((event) => event.event_type === 'forwarded_report_supplement').length, 1);
+});
+
+test('/setup requires a live group admin, an operator allowlist, and can revoke consent', async () => {
+  const { bot, store, calls } = makeBot({ configOverrides: { hostedGroupAllowlist: ['-1001'], graphProjection: true } });
+  const memberBot = makeBot({ configOverrides: { hostedGroupAllowlist: ['-1001'] } });
+  memberBot.bot.call = async (method, payload) => {
+    memberBot.calls.push({ method, payload });
+    if (method === 'getChatMember') return { status: 'member' };
+    if (method === 'sendMessage') return { message_id: 1, ...payload };
+    return { ok: true };
+  };
+  await memberBot.bot.handleSetupCommand(adminMessage({ text: '/setup consent on' }));
+  assert.match(sentTexts(memberBot.calls).join('\n'), /Only a current admin/);
+
+  await bot.handleSetupCommand(adminMessage({ text: '/setup consent on' }));
+  assert.equal(store.getCommunityShareConsent('-1001'), true);
+  await bot.handleSetupCommand(adminMessage({ text: '/setup consent off' }));
+  assert.equal(store.getCommunityShareConsent('-1001'), false);
+
+  const unlisted = makeBot();
+  await unlisted.bot.handleSetupCommand(adminMessage({ text: '/setup consent on' }));
+  assert.match(sentTexts(unlisted.calls).join('\n'), /not enabled for this group/);
+});
+
+test('native ban enqueues only with explicit consent and a disabled projection leaves the outbox unused', async () => {
+  const { bot, store } = makeBot({ configOverrides: { shareConsentChats: ['-1001'], graphProjection: true } });
+  bot.getGroupCapabilities = async () => ({ mode: 'admin', degraded: false, coverage: { banCapture: 'live_chat_member' }, canObserveBanEvents: true });
+  bot.nativeAdminActor = async () => ({ id: '42', username: 'admin' });
+  const event = await bot.handleNativeAdminBan(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, date: 1700000000 },
+    { id: 777, is_bot: false },
+    'member',
+    'kicked'
+  );
+  assert.equal(event.event_type, 'ban_executed');
+  const stats = store.communityEvidenceStats();
+  assert.equal((stats.pending || 0) + (stats.sent || 0), 1);
+
+  const denied = makeBot();
+  denied.bot.getGroupCapabilities = async () => ({ mode: 'admin', degraded: false, coverage: { banCapture: 'live_chat_member' }, canObserveBanEvents: true });
+  denied.bot.nativeAdminActor = async () => ({ id: '42', username: 'admin' });
+  await denied.bot.handleNativeAdminBan(
+    { chat: { id: -1002, type: 'supergroup' }, from: { id: 42 }, date: 1700000000 },
+    { id: 888, is_bot: false },
+    'member',
+    'kicked'
+  );
+  assert.equal(denied.store.communityEvidenceStats().pending || 0, 0);
+});

@@ -58,6 +58,25 @@ Fixtures are synthetic; no real victim, scammer, ban, live message, or graph
 write is used. The feature is deployed on `main`; these tests do not exercise a
 real Telegram forward, group mention, or live reviewer decision.
 
+## Community Evidence and Consent
+
+```bash
+node --test test/community-evidence.test.js test/community-commands.test.js test/setup-check.test.js
+```
+
+Covers the versioned local record, final serializer rejection of private fields and
+forged authority, explicit per-chat consent and revocation, opt-out precedence,
+disabled-by-default outbox, idempotent claim/revision, outage retry, withdrawal
+revisions, reconciliation tiers, unauthenticated graph context, exact-subject
+`/check`, reporter/owner `/supplement`, live-admin `/setup`, native-ban consent, and
+setup-check token/permission parsing. All graph transport is mocked; no live graph
+write or report is submitted.
+
+The graph projection is gated off because the installed daemon reported `accessPolicy:
+public` and the adapter exposes no authenticated publisher approval. These tests prove
+the local/contract behavior, not a live shared-write capability.
+
+
 ## Command Loop Smoke Test
 
 Use this to exercise the Telegram command flow in a controlled command-loop harness:

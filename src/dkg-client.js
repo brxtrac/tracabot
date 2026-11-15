@@ -476,6 +476,41 @@ function eventTriples(event, pseudonymKey = '') {
   if (event.payload?.learning_value) triples.push({ subject, predicate: `${NS}learningValue`, object: literal(event.payload.learning_value) });
   if (event.payload?.operator_note) triples.push({ subject, predicate: `${NS}operatorNote`, object: literal(String(event.payload.operator_note).slice(0, MAX_EVIDENCE_LENGTH)) });
   if (event.payload?.false_positive_reason) triples.push({ subject, predicate: `${NS}falsePositiveReason`, object: literal(String(event.payload.false_positive_reason).slice(0, MAX_EVIDENCE_LENGTH)) });
+  if (event.payload?.claim_id) {
+    const projection = event.payload;
+    const addProjection = (predicate, value) => {
+      if (value === undefined || value === null || value === '') return;
+      triples.push({ subject, predicate: `${NS}${predicate}`, object: literal(String(value).slice(0, MAX_EVIDENCE_LENGTH)) });
+    };
+    addProjection('evidenceSchemaVersion', event.payload.evidence_policy_version || '');
+    addProjection('claimId', projection.claim_id);
+    addProjection('claimRevision', projection.claim_revision);
+    addProjection('claimState', projection.claim_state);
+    addProjection('evidenceSourceType', projection.source_type);
+    addProjection('sourceObservedAt', projection.source_observed_at);
+    addProjection('evidenceRecordedAt', projection.recorded_at);
+    addProjection('evidenceSubjectType', projection.subject_type);
+    addProjection('evidenceSubjectAttributable', projection.subject_attributable === true ? 'true' : 'false');
+    if (projection.subject_type !== 'telegram_user') addProjection('evidenceSubjectValue', projection.subject_exact);
+    for (const evidenceClass of boundedList(projection.evidence_classes || [])) addProjection('evidenceClass', evidenceClass);
+    addProjection('evidenceTier', projection.evidence_tier);
+    addProjection('observedAction', projection.observed_action);
+    addProjection('inferredFinding', projection.inferred_finding);
+    addProjection('verificationMethod', projection.verification_method);
+    addProjection('authorityScope', projection.authority_scope);
+    addProjection('audience', projection.audience);
+    addProjection('consentBasis', projection.consent_basis);
+    addProjection('contentDigest', projection.content_digest);
+    addProjection('confidenceContent', projection.confidence_content);
+    addProjection('confidenceIndependence', projection.confidence_independence);
+    addProjection('confidenceAuthentication', projection.confidence_authentication);
+    addProjection('confidenceSourceAuthenticity', projection.confidence_source_authenticity);
+    addProjection('evidenceCoverageLimits', JSON.stringify(boundedList(projection.coverage_limits || [], 5)));
+    addProjection('expiresAt', projection.expires_at);
+    addProjection('correctsClaimId', projection.corrects_claim_id);
+    addProjection('revisionReason', projection.revision_reason);
+    if (projection.excerpt_permitted === true) addProjection('safeExcerpt', projection.safe_excerpt);
+  }
   for (const url of boundedList(event.payload?.urls || [], MAX_EVIDENCE_ITEMS, MAX_EVIDENCE_LENGTH)) {
     triples.push({ subject, predicate: `${NS}suspiciousUrl`, object: literal(url) });
   }

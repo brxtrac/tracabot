@@ -1,0 +1,747 @@
+import { createHash } from 'node:crypto';
+import { extractDomains, extractPatterns, extractWallets } from './dkg-client.js';
+
+export const COMMUNITY_EVIDENCE_SCHEMA = 'tracabot-community-evidence-v1';
+export const COMMUNITY_EVIDENCE_AUDIENCE = 'shared-working-memory';
+export const COMMUNITY_EVIDENCE_LIMITS = Object.freeze({
+  batch: 5,
+  maxAttempts: 3,
+  backoffMs: [5 * 60 * 1000, 30 * 60 * 1000, 2 * 60 * 60 * 1000],
+  maxExcerptChars: 160,
+  defaultTtlMs: 180 * 24 * 60 * 60 * 1000
+});
+
+const USER_ID_RE = /^[1-9]\d{0,19}$/;
+const DOMAIN_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const WALLET_RE = /^(?:0x[a-fA-F0-9]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$/;
+const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
+const PHONE_RE = /(?<!\d)(?:\+?\d[\s().-]?){7,15}\d(?!\d)/g;
+const URL_RE = /\b(?:https?:\/\/|www\.)\S+/gi;
+const MENTION_RE = /(^|\s)@[A-Za-z0-9_]{3,32}\b/g;
+const FORBIDDEN_KEYS = new Set([
+  'content_text', 'raw_text', 'raw_content', 'message_text', 'caption',
+  'reporter_id', 'submitter_id', 'reviewer_id', 'target_user_id', 'target_username',
+  'telegram_user_id', 'telegram_chat_id', 'chat_id', 'chat_title', 'username',
+  'first_name', 'last_name', 'source_message_id', 'message_id', 'entities',
+  'screenshot', 'file_id', 'attachment', 'email', 'phone', 'token', 'api_key',
+  'authorization', 'cookie'
+]);
+const ALLOWED_VERIFICATION = new Set([
+  'automated_local',
+  'telegram_message_origin',
+  'group_reply_origin',
+  'telegram_chat_member_actor',
+  'local_human_review',
+  'unknown'
+]);
+const ALLOWED_SOURCE_TYPES = new Set([
+  'forwarded_private_report',
+  'group_reply_report',
+  'native_admin_ban',
+  'native_admin_unban',
+  'bot_moderation_action',
+  'automated_assessment',
+  'local_human_review'
+]);
+const ALLOWED_STATES = new Set(['active', 'withdrawn', 'corrected']);
+
+function sha256(value = '') {
+  return createHash('sha256').update(String(value)).digest('hex');
+}
+
+function bounded(value = '', max = 300) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function boundedList(values = [], limit = 8, max = 160) {
+  return [...new Set((Array.isArray(values) ? values : [])
+    .map((value) => bounded(value, max))
+    .filter(Boolean))].slice(0, limit);
+}
+
+function numeric(value = '') {
+  const text = String(value ?? '').trim();
+  return USER_ID_RE.test(text) ? text : '';
+}
+
+function iso(value = '') {
+  const parsed = Date.parse(String(value || ''));
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : '';
+}
+
+function clamp(value = 0) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(0, Math.min(100, Math.round(number))) : 0;
+}
+
+export function evidenceClaimId(kind = '', value = '') {
+  return `claim_${sha256(`${kind}:${value}`).slice(0, 24)}`;
+}
+
+export function normalizeEvidenceSubject(value = {}) {
+  if (!value || typeof value !== 'object') return { type: 'none', exact: '', attributable: false };
+  const type = String(value.type || '').toLowerCase();
+  const exact = String(value.exact ?? value.id ?? '').trim();
+  if (type === 'telegram_user') {
+    const id = numeric(exact);
+    return id ? { type: 'telegram_user', exact: id, attributable: true } : { type: 'none', exact: '', attributable: false };
+  }
+  if (type === 'domain') {
+    const domain = exact.toLowerCase().replace(/\.$/, '');
+    return DOMAIN_RE.test(domain) ? { type: 'domain', exact: domain, attributable: true } : { type: 'none', exact: '', attributable: false };
+  }
+  if (type === 'wallet') {
+    return WALLET_RE.test(exact) ? { type: 'wallet', exact, attributable: true } : { type: 'none', exact: '', attributable: false };
+  }
+  if (type === 'content') {
+    return exact ? { type: 'content', exact: `content:${sha256(exact).slice(0, 24)}`, attributable: false } : { type: 'none', exact: '', attributable: false };
+  }
+  return { type: 'none', exact: '', attributable: false };
+}
+
+/** Strip common personal identifiers from an optional graph excerpt. */
+export function safeEvidenceExcerpt(value = '') {
+  return bounded(String(value || '')
+    .replace(URL_RE, '[link]')
+    .replace(EMAIL_RE, '[email]')
+    .replace(PHONE_RE, '[number]')
+    .replace(MENTION_RE, ' [mention]')
+    .replace(/\b(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{40})\b/g, '[identifier]'), COMMUNITY_EVIDENCE_LIMITS.maxExcerptChars);
+}
+
+function sourceTypeForReport(report = {}) {
+  const origin = String(report.origin_type || '');
+  if (origin.startsWith('group_reply')) return 'group_reply_report';
+  return 'forwarded_private_report';
+}
+
+function reportVerification(report = {}) {
+  return ['substantiated'].includes(String(report.status || ''))
+    ? 'local_human_review'
+    : 'automated_local';
+}
+
+function reportState(report = {}) {
+  return ['reversed', 'false_report'].includes(String(report.status || '')) ? 'withdrawn' : 'active';
+}
+
+function contentIndicators(content = '') {
+  const text = String(content || '').replace(EMAIL_RE, ' ').replace(MENTION_RE, ' ');
+  return {
+    domains: extractDomains(text).slice(0, 8),
+    wallets: extractWallets(text).slice(0, 8),
+    patterns: extractPatterns(text).slice(0, 8)
+  };
+}
+
+function reportReasons(report = {}, assessment = {}, curation = {}) {
+  const reasons = [];
+  if (curation.reasons?.length) reasons.push(...curation.reasons);
+  if (assessment.indicators?.length) reasons.push(`content indicators: ${assessment.indicators.slice(0, 6).join(', ')}`);
+  if (assessment.attribution?.attributable === false) reasons.push('content-only report; no Telegram-verifiable individual user ID');
+  if (curation.category) reasons.push(`automated category: ${curation.category}; not human verified`);
+  if (report.content_truncated) reasons.push('reported content was truncated at the intake bound');
+  if (report.status === 'reversed' || report.status === 'false_report') reasons.push('a later local correction withdrew the provisional report');
+  return boundedList(reasons, 8, 240);
+}
+
+/**
+ * Build a local structured record for a provisional report. The record contains
+ * no raw content unless an operator explicitly permits a sanitized excerpt.
+ */
+export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(), excerptPermitted = false } = {}) {
+  const assessment = report.assessment || {};
+  const curation = report.curation || {};
+  const target = numeric(report.target_user_id);
+  const recordedAt = iso(report.created_at) || new Date(now).toISOString();
+  const sourceTime = Number(report.origin_date) > 0
+    ? new Date(Number(report.origin_date) * 1000).toISOString()
+    : recordedAt;
+  const expiresAt = iso(report.metadata_expires_at)
+    || new Date(Date.parse(recordedAt) + COMMUNITY_EVIDENCE_LIMITS.defaultTtlMs).toISOString();
+  const verification = reportVerification(report);
+  const state = reportState(report);
+  const claimId = evidenceClaimId('telegram_report', report.report_id || report.fingerprint || report.content_fingerprint || '');
+  const indicators = contentIndicators(report.content_text);
+  return {
+    schema_version: COMMUNITY_EVIDENCE_SCHEMA,
+    claim_id: claimId,
+    revision: state === 'active' ? 1 : 2,
+    state,
+    origin: {
+      platform: 'telegram',
+      source_type: sourceTypeForReport(report),
+      source_time: sourceTime,
+      recorded_at: recordedAt
+    },
+    subject: target
+      ? { type: 'telegram_user', exact: target, attributable: true }
+      : { type: 'content', exact: `content:${String(report.content_fingerprint || '').slice(0, 24)}`, attributable: false },
+    evidence: {
+      classes: boundedList([
+        'content_report',
+        ...(curation.category ? [curation.category] : []),
+        ...(assessment.indicators || []).map((item) => `indicator:${item}`).slice(0, 6)
+      ], 10),
+      reasons: reportReasons(report, assessment, curation),
+      indicators: {
+        domains: boundedList(indicators.domains, 8, 253),
+        wallets: boundedList(indicators.wallets, 8, 128),
+        patterns: boundedList(indicators.patterns, 8, 64)
+      },
+      content_digest: String(report.content_fingerprint || '').slice(0, 64),
+      safe_excerpt: excerptPermitted ? safeEvidenceExcerpt(report.content_text) : '',
+      excerpt_permitted: excerptPermitted === true,
+      observed_action: 'report_submitted',
+      inferred_finding: 'none'
+    },
+    authority: {
+      issuer: bounded(config.agentDid || 'did:dkg:agent:tracabot', 160),
+      instance_id: bounded(config.instanceId || '', 64),
+      verification,
+      admin_verified: false,
+      human_verified: verification === 'local_human_review'
+    },
+    scope: {
+      community_id: String(report.source_chat_id || ''),
+      policy_id: bounded(config.policyId || 'default', 64),
+      audience: COMMUNITY_EVIDENCE_AUDIENCE,
+      consent: 'explicit',
+      policy_version: COMMUNITY_EVIDENCE_SCHEMA
+    },
+    confidence: {
+      content: clamp(assessment.contentScore ?? assessment.score ?? 0),
+      independence: clamp((assessment.corroboration?.count || 0) * 20),
+      authentication: verification === 'local_human_review' ? 100 : 0,
+      source_authenticity: assessment.attribution?.attributable ? 100 : 60
+    },
+    coverage: {
+      partial: assessment.priorEvidence?.lookup === 'partial' || report.content_truncated === true,
+      prior_evidence_lookup: bounded(assessment.priorEvidence?.lookup || 'not_checked', 32),
+      limitations: boundedList([
+        report.content_truncated ? 'reported content was truncated' : '',
+        assessment.attribution?.limitation || '',
+        assessment.priorEvidence?.lookup === 'unavailable' ? 'prior-evidence lookup unavailable; absence was not assumed' : ''
+      ], 5, 240)
+    },
+    freshness: {
+      observed_at: sourceTime,
+      expires_at: expiresAt
+    },
+    correction: {
+      corrects_claim_id: '',
+      supersedes_revision: state === 'active' ? 0 : 1,
+      reason: state === 'active' ? '' : 'local report correction or reversal'
+    }
+  };
+}
+
+function banReasonClass(context = {}) {
+  const category = String(context.category || 'unknown');
+  return category === 'unknown' ? 'admin_enforcement' : `admin_enforcement_context_${category}`;
+}
+
+/** Build a structured, non-accusatory record from a native admin ban event. */
+export function banEvidenceRecord(event = {}, { config = {}, now = Date.now(), excerptPermitted = false } = {}) {
+  const payload = event.payload || {};
+  const target = numeric(payload.target?.id || event.user?.id);
+  const banContext = payload.ban_context || {};
+  const recordedAt = iso(event.timestamp) || new Date(now).toISOString();
+  const occurredAt = iso(payload.occurred_at) || recordedAt;
+  const claimId = evidenceClaimId('native_admin_ban', event.id || '');
+  const reasons = boundedList([
+    'Telegram chat_member observed a live ban transition by a community administrator',
+    'ban reason was not provided through the Telegram Bot API',
+    'pre-ban context is not the cause of the enforcement',
+    banContext.category && banContext.category !== 'unknown' ? `recent observed context category: ${banContext.category}` : '',
+    banContext.partial ? 'observed pre-ban context was partial' : ''
+  ], 8, 240);
+  return {
+    schema_version: COMMUNITY_EVIDENCE_SCHEMA,
+    claim_id: claimId,
+    revision: 1,
+    state: 'active',
+    origin: {
+      platform: 'telegram',
+      source_type: 'native_admin_ban',
+      source_time: occurredAt,
+      recorded_at: recordedAt
+    },
+    subject: target
+      ? { type: 'telegram_user', exact: target, attributable: true }
+      : { type: 'content', exact: `content:${sha256(event.id || '')}`, attributable: false },
+    evidence: {
+      classes: boundedList([banReasonClass(banContext), 'native_admin_enforcement'], 6),
+      reasons,
+      indicators: {
+        domains: boundedList(banContext.indicators?.domains || [], 8, 253),
+        wallets: boundedList(banContext.indicators?.wallets || [], 8, 128),
+        patterns: boundedList(banContext.indicators?.patterns || [], 8, 64)
+      },
+      content_digest: sha256(event.id || '').slice(0, 64),
+      safe_excerpt: '',
+      excerpt_permitted: false,
+      observed_action: 'ban',
+      inferred_finding: 'none'
+    },
+    authority: {
+      issuer: bounded(config.agentDid || 'did:dkg:agent:tracabot', 160),
+      instance_id: bounded(payload.instance_id || config.instanceId || '', 64),
+      verification: 'telegram_chat_member_actor',
+      admin_verified: false,
+      human_verified: false
+    },
+    scope: {
+      community_id: String(event.chat?.id || ''),
+      policy_id: bounded(payload.policy_id || config.policyId || 'default', 64),
+      audience: COMMUNITY_EVIDENCE_AUDIENCE,
+      consent: 'explicit',
+      policy_version: COMMUNITY_EVIDENCE_SCHEMA
+    },
+    confidence: {
+      content: 0,
+      independence: 0,
+      authentication: 0,
+      source_authenticity: 100
+    },
+    coverage: {
+      partial: banContext.partial === true,
+      prior_evidence_lookup: 'not_checked',
+      limitations: boundedList([
+        'the Telegram Bot API supplies no ban reason, Recent Actions, or pre-install history',
+        banContext.observed_message_count ? `observed messages before ban: ${Number(banContext.observed_message_count)}` : 'no pre-ban messages observed',
+        banContext.causal_link ? `context label: ${banContext.causal_link}` : ''
+      ], 5, 240)
+    },
+    freshness: {
+      observed_at: occurredAt,
+      expires_at: iso(payload.expires_at)
+        || new Date(Date.parse(recordedAt) + COMMUNITY_EVIDENCE_LIMITS.defaultTtlMs).toISOString()
+    },
+    correction: {
+      corrects_claim_id: '',
+      supersedes_revision: 0,
+      reason: ''
+    }
+  };
+}
+
+/** Build the correction/withdrawal revision for a previously recorded ban. */
+export function banWithdrawalRecord({ banEvent = {}, unbanEvent = {}, config = {}, now = Date.now() } = {}) {
+  const base = banEvidenceRecord(banEvent, { config, now });
+  return {
+    ...base,
+    revision: 2,
+    state: 'withdrawn',
+    origin: {
+      ...base.origin,
+      source_type: 'native_admin_unban',
+      source_time: iso(unbanEvent?.payload?.occurred_at || unbanEvent?.timestamp) || new Date(now).toISOString(),
+      recorded_at: iso(unbanEvent?.timestamp) || new Date(now).toISOString()
+    },
+    evidence: {
+      ...base.evidence,
+      classes: boundedList([...base.evidence.classes, 'enforcement_withdrawn'], 8),
+      reasons: boundedList([
+        ...base.evidence.reasons,
+        'a later Telegram chat_member update showed the ban was lifted; the earlier record is retained as history'
+      ], 10, 240),
+      observed_action: 'unban',
+      inferred_finding: 'none'
+    },
+    authority: {
+      ...base.authority,
+      verification: 'telegram_chat_member_actor',
+      human_verified: false
+    },
+    correction: {
+      corrects_claim_id: base.claim_id,
+      supersedes_revision: 1,
+      reason: 'native admin unban observed'
+    }
+  };
+}
+
+function scanForbidden(value, path, errors) {
+  if (value === null || value === undefined) return;
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => scanForbidden(item, `${path}[${index}]`, errors));
+    return;
+  }
+  if (typeof value !== 'object') return;
+  for (const [key, item] of Object.entries(value)) {
+    if (FORBIDDEN_KEYS.has(String(key).toLowerCase())) errors.push(`forbidden field ${path}.${key}`);
+    scanForbidden(item, `${path}.${key}`, errors);
+  }
+}
+
+/**
+ * Final serializer boundary. No projection may bypass this check before a graph
+ * write. It rejects private fields, unsupported audiences, missing consent, unsafe
+ * excerpts and forged authority booleans.
+ */
+export function validateGraphProjection(record = {}, { expectedIssuer = '' } = {}) {
+  const errors = [];
+  scanForbidden(record, 'record', errors);
+  if (record.schema_version !== COMMUNITY_EVIDENCE_SCHEMA) errors.push('unsupported schema_version');
+  if (!/^claim_[a-f0-9]{24}$/.test(String(record.claim_id || ''))) errors.push('invalid claim_id');
+  if (!Number.isInteger(record.revision) || record.revision < 1) errors.push('invalid revision');
+  if (!ALLOWED_STATES.has(record.state)) errors.push('invalid claim state');
+  if (!ALLOWED_SOURCE_TYPES.has(record.origin?.source_type)) errors.push('invalid source_type');
+  if (!ALLOWED_VERIFICATION.has(record.authority?.verification)) errors.push('invalid verification method');
+  if (!record.authority?.issuer) errors.push('missing issuer binding');
+  if (expectedIssuer && record.authority?.issuer !== expectedIssuer) errors.push('issuer does not match the configured operator identity');
+  if (record.authority?.admin_verified === true) errors.push('graph projection cannot assert admin_verified');
+  if (record.authority?.human_verified === true && record.authority?.verification !== 'local_human_review') {
+    errors.push('human_verified requires local_human_review');
+  }
+  if (record.scope?.audience !== COMMUNITY_EVIDENCE_AUDIENCE) errors.push('unsupported audience');
+  if (record.scope?.consent !== 'explicit') errors.push('explicit consent required');
+  if (!record.subject || !['telegram_user', 'domain', 'wallet', 'content'].includes(record.subject.type)) errors.push('invalid subject');
+  if (!record.subject?.exact) errors.push('missing subject');
+  if (record.subject?.type === 'telegram_user' && !numeric(record.subject.exact)) errors.push('invalid telegram subject');
+  if (record.subject?.type === 'content' && record.subject.attributable !== false) errors.push('content subject cannot be attributable');
+  if (record.evidence?.excerpt_permitted === true) {
+    if (!record.evidence?.safe_excerpt) errors.push('excerpt_permitted requires safe_excerpt');
+    if (String(record.evidence.safe_excerpt).length > COMMUNITY_EVIDENCE_LIMITS.maxExcerptChars) errors.push('excerpt too long');
+    if (new RegExp(EMAIL_RE.source, 'i').test(record.evidence.safe_excerpt) || new RegExp(PHONE_RE.source).test(record.evidence.safe_excerpt) || new RegExp(URL_RE.source, 'i').test(record.evidence.safe_excerpt) || /@[A-Za-z0-9_]{3,32}/.test(record.evidence.safe_excerpt)) {
+      errors.push('unsafe excerpt content');
+    }
+  }
+  for (const key of ['content', 'independence', 'authentication', 'source_authenticity']) {
+    const value = record.confidence?.[key];
+    if (!Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 100) errors.push(`invalid confidence.${key}`);
+  }
+  if (record.correction?.supersedes_revision && record.correction.supersedes_revision >= record.revision) {
+    errors.push('correction must supersede an earlier revision');
+  }
+  return { ok: errors.length === 0, errors: [...new Set(errors)] };
+}
+
+export function sharingConsentFor(chatId = '', { config = {}, store = null } = {}) {
+  const id = String(chatId || '');
+  if (!id) return false;
+  if ((config.artifactOptOutChats || []).map(String).includes(id)) return false;
+  const setting = store?.getCommunityShareConsent?.(id);
+  if (setting === false) return false;
+  if ((config.shareConsentChats || []).map(String).includes(id)) return true;
+  if ((config.hostedGroupAllowlist || []).map(String).includes(id) && setting === true) return true;
+  return false;
+}
+
+export function enqueueCommunityEvidence({ store, record, config = {}, now = Date.now() } = {}) {
+  if (!store?.enqueueCommunityEvidence) return { enqueued: false, reason: 'store_unavailable' };
+  if (config.graphProjection !== true || config.dkgWrites === false) return { enqueued: false, reason: 'graph_projection_disabled' };
+  const validation = validateGraphProjection(record, { expectedIssuer: config.agentDid || '' });
+  if (!validation.ok) return { enqueued: false, reason: 'invalid_projection', errors: validation.errors };
+  if (!sharingConsentFor(record.scope.community_id, { config, store })) return { enqueued: false, reason: 'consent_required' };
+  const outboxId = `${record.claim_id}:r${record.revision}`;
+  const result = store.enqueueCommunityEvidence({ outboxId, record, scopeChatId: record.scope.community_id, now });
+  return { enqueued: result.inserted, duplicate: result.inserted === false, reason: result.inserted ? '' : 'already_queued' };
+}
+
+function projectionEvent(record, now = Date.now()) {
+  const subject = record.subject || {};
+  const safePayload = {
+    claim_id: record.claim_id,
+    claim_revision: record.revision,
+    claim_state: record.state,
+    source_type: record.origin?.source_type || '',
+    source_observed_at: record.origin?.source_time || '',
+    recorded_at: record.origin?.recorded_at || '',
+    subject_type: subject.type || '',
+    subject_exact: subject.type === 'telegram_user' ? '' : (subject.exact || ''),
+    subject_attributable: subject.attributable === true,
+    evidence_classes: record.evidence?.classes || [],
+    evidence_tier: record.authority?.human_verified === true ? 'local_human_review' : 'automated_local',
+    reasons: record.evidence?.reasons || [],
+    observed_action: record.evidence?.observed_action || '',
+    inferred_finding: record.evidence?.inferred_finding || 'none',
+    verification_method: record.authority?.verification || 'unknown',
+    authority_scope: record.scope?.policy_id || '',
+    audience: record.scope?.audience || '',
+    consent_basis: 'explicit_community_consent',
+    policy_id: record.scope?.policy_id || '',
+    community_id: record.scope?.community_id || '',
+    content_digest: record.evidence?.content_digest || '',
+    safe_excerpt: record.evidence?.excerpt_permitted ? record.evidence.safe_excerpt : '',
+    excerpt_permitted: record.evidence?.excerpt_permitted === true,
+    confidence_content: record.confidence?.content ?? 0,
+    confidence_independence: record.confidence?.independence ?? 0,
+    confidence_authentication: record.confidence?.authentication ?? 0,
+    confidence_source_authenticity: record.confidence?.source_authenticity ?? 0,
+    coverage_limits: record.coverage?.limitations || [],
+    expires_at: record.freshness?.expires_at || '',
+    corrects_claim_id: record.correction?.corrects_claim_id || '',
+    revision_reason: record.correction?.reason || '',
+    provenance: 'community_evidence_projection',
+    publication_status: 'shared_memory',
+    evidence_policy_version: record.schema_version,
+    consent_to_share: true
+  };
+  return {
+    id: `community-evidence-${record.claim_id}-r${record.revision}`,
+    event_type: 'community_evidence',
+    timestamp: new Date(now).toISOString(),
+    agentDid: record.authority?.issuer || '',
+    chat: { id: record.scope?.community_id || '' },
+    user: subject.type === 'telegram_user' ? { id: subject.exact } : { id: '' },
+    payload: safePayload
+  };
+}
+
+/**
+ * Drain a bounded outbox batch. The feature flag is off by default; a disabled
+ * configuration leaves rows untouched and returns an explicit state.
+ */
+export async function projectCommunityEvidence({
+  store,
+  dkg,
+  config = {},
+  now = Date.now(),
+  limit = config.graphProjectionBatch || COMMUNITY_EVIDENCE_LIMITS.batch,
+  logger = console
+} = {}) {
+  if (!store?.listCommunityEvidenceDue) return { disabled: true, reason: 'store_unavailable', processed: 0 };
+  if (config.graphProjection !== true || config.dkgWrites === false) {
+    return { disabled: true, reason: 'graph_projection_disabled', processed: 0 };
+  }
+  if (!dkg?.writeEvent) return { disabled: true, reason: 'dkg_unavailable', processed: 0 };
+  const rows = store.listCommunityEvidenceDue({ now, limit: Math.max(1, Math.min(20, Number(limit) || COMMUNITY_EVIDENCE_LIMITS.batch)) });
+  const results = [];
+  for (const row of rows) {
+    const record = row.record;
+    const outboxId = row.outbox_id;
+    if (!sharingConsentFor(record?.scope?.community_id, { config, store })) {
+      store.markCommunityEvidenceWithheld({ outboxId, reason: 'consent_revoked_or_missing', now });
+      results.push({ outboxId, status: 'withheld' });
+      continue;
+    }
+    const validation = validateGraphProjection(record, { expectedIssuer: config.agentDid || '' });
+    if (!validation.ok) {
+      store.failCommunityEvidence({ outboxId, error: `invalid projection: ${validation.errors.join('; ')}`, terminal: true, now });
+      results.push({ outboxId, status: 'error', errors: validation.errors });
+      continue;
+    }
+    const claimed = store.claimCommunityEvidence({ outboxId, now });
+    if (!claimed) continue;
+    const event = projectionEvent(record, now);
+    try {
+      const write = await dkg.writeEvent(event);
+      if (write?.skipped) {
+        store.markCommunityEvidenceWithheld({ outboxId, reason: write.reason || 'skipped', now });
+        results.push({ outboxId, status: 'withheld' });
+        continue;
+      }
+      store.completeCommunityEvidence({
+        outboxId,
+        now,
+        reference: String(write?.graph || write?.ual || write?.eventId || event.id),
+        note: write?.publish_error ? `shared write completed; verified publish failed: ${bounded(write.publish_error, 200)}` : ''
+      });
+      results.push({ outboxId, status: 'sent', reference: String(write?.graph || write?.ual || write?.eventId || event.id) });
+    } catch (error) {
+      const attempts = Number(row.attempts || 0) + 1;
+      const terminal = attempts >= COMMUNITY_EVIDENCE_LIMITS.maxAttempts;
+      const backoff = COMMUNITY_EVIDENCE_LIMITS.backoffMs[Math.min(attempts - 1, COMMUNITY_EVIDENCE_LIMITS.backoffMs.length - 1)];
+      store.failCommunityEvidence({
+        outboxId,
+        error: error instanceof Error ? error.message : String(error),
+        terminal,
+        nextAt: terminal ? '' : new Date(now + backoff).toISOString(),
+        now
+      });
+      logger?.error?.(`community evidence projection failed for ${record.claim_id}: ${error instanceof Error ? error.message : String(error)}`);
+      results.push({ outboxId, status: terminal ? 'error_terminal' : 'error' });
+    }
+  }
+  return { disabled: false, processed: rows.length, results };
+}
+
+function rootSet(item = {}) {
+  return new Set([
+    item.claim_id, item.eventId, item.event_id, item.report_id,
+    item.correction?.corrects_claim_id,
+    item.targetEventId, item.target_event_id, item.sourceEventId, item.source_event_id,
+    ...(item.evidenceRootIds || item.evidence_root_ids || [])
+  ].map((value) => String(value || '')).filter(Boolean));
+}
+
+function independentRootCount(items = []) {
+  const sets = items.map(rootSet);
+  const seen = new Set();
+  let count = 0;
+  for (let index = 0; index < sets.length; index += 1) {
+    if (seen.has(index)) continue;
+    count += 1;
+    seen.add(index);
+    const stack = [index];
+    while (stack.length) {
+      const current = stack.pop();
+      for (let other = 0; other < sets.length; other += 1) {
+        if (seen.has(other)) continue;
+        for (const value of sets[current]) {
+          if (sets[other].has(value)) {
+            seen.add(other);
+            stack.push(other);
+            break;
+          }
+        }
+      }
+    }
+  }
+  return count;
+}
+
+function sameSubject(item = {}, subject = {}) {
+  if (subject.type === 'telegram_user') {
+    const id = numeric(item.subject?.exact || item.target_user_id || item.payload?.target?.id || item.user?.id);
+    return Boolean(id && id === subject.exact);
+  }
+  return String(item.subject?.exact || '') === subject.exact;
+}
+
+/**
+ * Read-only reconciliation for an exact subject. It extends the existing
+ * protection policy rather than replacing it. No path here sanctions a user.
+ */
+export function reconcileCommunityEvidence({
+  subject = {},
+  reports = [],
+  bans = [],
+  history = [],
+  graphEvidence = [],
+  graphError = '',
+  now = Date.now()
+} = {}) {
+  const normalized = normalizeEvidenceSubject(subject);
+  if (!normalized.attributable) {
+    return {
+      subject: normalized,
+      tier: 'unknown',
+      action: 'collect',
+      graphStatus: 'not_checked',
+      reasons: ['an exact stable subject is required; usernames and display names are not identity'],
+      independentRoots: 0,
+      localReports: 0,
+      localBans: 0,
+      graphItems: 0,
+      humanVerified: 0,
+      expiresAt: '',
+      limitations: ['no exact subject was checked']
+    };
+  }
+  const overturned = new Set();
+  for (const item of history || []) {
+    if (item.event_type !== 'review_overturned') continue;
+    for (const value of [item.payload?.target_event_id, ...(item.payload?.evidence_root_ids || [])]) {
+      if (value) overturned.add(String(value));
+    }
+  }
+  const activeReports = (reports || []).filter((report) => {
+    if (!sameSubject({ target_user_id: report.target_user_id, subject: { exact: report.target_user_id } }, normalized)) return false;
+    if (['expired', 'reversed', 'false_report'].includes(String(report.status || ''))) return false;
+    if (Date.parse(report.metadata_expires_at || '') && Date.parse(report.metadata_expires_at) <= now) return false;
+    return true;
+  });
+  const activeBans = (bans || []).filter((event) => {
+    if (event.event_type !== 'ban_executed') return false;
+    if (overturned.has(String(event.id || ''))) return false;
+    return sameSubject(event, normalized);
+  });
+  const graphItems = (graphEvidence || []).filter((item) => item?.exactActorMatch === true);
+  const authenticatedGraph = graphItems.filter((item) => item.publisherApprovalVerified === true && item.issuerAuthenticated === true);
+  const humanReports = activeReports.filter((report) => report.status === 'substantiated');
+  const reviewed = humanReports.length > 0
+    || authenticatedGraph.some((item) => item.claimLevel === 'confirmed_scam' || item.eventType === 'review_upheld');
+  const independentRoots = independentRootCount([
+    ...activeReports.map((report) => ({ report_id: report.report_id, claim_id: evidenceClaimId('telegram_report', report.report_id) })),
+    ...activeBans.map((event) => ({ eventId: event.id, claim_id: evidenceClaimId('native_admin_ban', event.id) })),
+    ...authenticatedGraph.map((item) => ({ eventId: item.eventId }))
+  ]);
+  const distinctReporters = new Set(activeReports.map((report) => String(report.submitter_id || '')).filter(Boolean)).size;
+  const assessedReport = activeReports.some((report) => ['possible_impersonation', 'possible_scam_attempt'].includes(String(report.curation?.category || ''))
+    && ['assessed'].includes(String(report.curation?.status || '')));
+  const supportedSuspicion = !reviewed && independentRoots >= 2 && (assessedReport || activeBans.length > 0 || distinctReporters >= 2);
+  const tier = reviewed
+    ? 'high_assurance_local'
+    : supportedSuspicion
+      ? 'supported_suspicion'
+      : (activeReports.length || activeBans.length || graphItems.length)
+        ? 'collected'
+        : 'unknown';
+  const action = reviewed
+    ? 'review_and_consider_local_action'
+    : supportedSuspicion
+      ? 'private_admin_review'
+      : 'collect';
+  const graphStatus = graphError
+    ? 'unavailable'
+    : authenticatedGraph.length
+      ? 'authenticated'
+      : graphItems.length
+        ? 'context_only_unauthenticated'
+        : 'no_match';
+  const reasons = [];
+  if (reviewed) reasons.push('an exact local human review substantiated this subject; the claim stays scoped to this community');
+  if (supportedSuspicion) reasons.push('multiple independent local signals support suspicion; this is not a confirmed scam and not a cross-community sanction');
+  if (activeReports.length) reasons.push(`${activeReports.length} active local report(s)`);
+  if (activeBans.length) reasons.push(`${activeBans.length} observed native admin ban(s); the reason may be unknown and context is not cause`);
+  if (graphItems.length && !authenticatedGraph.length) reasons.push('shared graph records are context only: publisher approval is not authenticated');
+  if (graphError) reasons.push('graph lookup was unavailable; absence of a match was not assumed');
+  if (!reasons.length) reasons.push('no exact active local or authenticated shared evidence was found; unknown is not safe');
+  const expiryCandidates = [
+    ...activeReports.map((report) => report.metadata_expires_at),
+    ...activeBans.map((event) => event.payload?.expires_at),
+    ...authenticatedGraph.map((item) => item.expiresAt)
+  ].filter(Boolean).sort();
+  return {
+    subject: normalized,
+    tier,
+    action,
+    graphStatus,
+    reasons,
+    independentRoots,
+    localReports: activeReports.length,
+    localBans: activeBans.length,
+    graphItems: graphItems.length,
+    authenticatedGraphItems: authenticatedGraph.length,
+    humanVerified: reviewed ? 1 : 0,
+    expiresAt: expiryCandidates[0] || '',
+    limitations: [
+      'no automatic sanction is created by this view',
+      'two reports, two bans, copied text, reporter volume or an LLM score are not proof',
+      'a username or display name is never treated as identity'
+    ]
+  };
+}
+
+export function formatCommunityCheck(view = {}) {
+  const subject = view.subject?.type === 'telegram_user'
+    ? `Telegram user ${view.subject.exact}`
+    : view.subject?.type === 'content'
+      ? 'content-only report (no user identity)'
+      : `${view.subject?.type || 'unknown'} ${view.subject?.exact || ''}`.trim();
+  const tierLabels = {
+    high_assurance_local: 'high-assurance local evidence (scoped; not a global label)',
+    supported_suspicion: 'supported suspicion (not confirmed)',
+    collected: 'collected context only',
+    unknown: 'no exact active evidence'
+  };
+  const graphLabels = {
+    unavailable: 'unavailable (unknown, not safe)',
+    context_only_unauthenticated: 'context only; publisher approval not authenticated',
+    authenticated: 'authenticated issuer evidence',
+    no_match: 'no matching record',
+    not_checked: 'not checked'
+  };
+  return [
+    `Check: ${subject}`,
+    `Assessment: ${tierLabels[view.tier] || view.tier}`,
+    `Local: ${view.localReports || 0} active report(s), ${view.localBans || 0} observed ban(s), ${view.independentRoots || 0} independent root(s)`,
+    `Shared graph: ${graphLabels[view.graphStatus] || view.graphStatus || 'unknown'}`,
+    `Action: ${view.action === 'review_and_consider_local_action' ? 'local admin review; no automatic sanction' : view.action === 'private_admin_review' ? 'private admin review suggested; no automatic sanction' : 'collect only; no automatic sanction'}`,
+    ...(view.expiresAt ? [`Freshness: active evidence expires by ${view.expiresAt}`] : []),
+    `Limits: ${(view.limitations || []).join('; ')}`
+  ].join('\n');
+}

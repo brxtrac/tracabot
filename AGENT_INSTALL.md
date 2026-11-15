@@ -116,13 +116,30 @@ Store the token securely. It will go into `TELEGRAM_BOT_TOKEN`. Record the BotFa
 
 ## Phase 3: Clone and Install TRACaBot
 
+The canonical repository is private. Authenticate `gh` (or git) with access to
+`OpenDKG/tracabot`; an unrelated user cannot clone it anonymously. Do not replace this
+with a public unauthenticated tarball or `curl | bash` installer.
+
+```bash
+gh auth login
+gh repo clone OpenDKG/tracabot tracabot && cd tracabot && bash scripts/self-host.sh
+```
+
+The script installs production dependencies, creates `.env` from `.env.example` only
+when it is absent, sets `.env` to 0600, and runs an offline check. It never uses sudo,
+starts the bot, contacts Telegram, or writes the graph. Review `scripts/self-host.sh`
+and the pinned checkout before running it. For a fully manual path:
+
 ```bash
 git clone https://github.com/OpenDKG/tracabot.git
 cd tracabot
 npm install
+cp .env.example .env
+chmod 600 .env
+node ./bin/tracabot-setup.js --check .env
 ```
 
-Alternative after npm publication: `npm install -g tracabot`, copy `$(npm root -g)/tracabot/.env.example` into a runtime directory, and run `tracabot` from that directory. The git clone path remains easiest when the agent must edit or inspect source files.
+Alternative after npm publication: `npm install -g tracabot`, copy `$(npm root -g)/tracabot/.env.example` into a runtime directory, and run `tracabot`. This repository is still private and has no published package release.
 
 ---
 
@@ -150,10 +167,13 @@ Keep `.env` out of Git. Never paste the complete file, bot token, API keys, DKG 
 DKG_NODE_URL=http://127.0.0.1:9200
 TRACABOT_DKG_MODE=openclaw-adapter
 TRACABOT_DKG_READS=true
-TRACABOT_DKG_WRITES=true
+TRACABOT_DKG_WRITES=false
 ```
 
-When `TRACABOT_DKG_WRITES=true`, `TRACABOT_DKG_PSEUDONYM_KEY` is required and must contain at least 32 random bytes. Generate a 32-byte random value as 64 hexadecimal characters, then place only the generated value in `.env`:
+`TRACABOT_DKG_WRITES=false` is the safe first run. Opt in to graph writes only after
+verifying your node, graph identity, source consent and write authorization. When you
+set it to `true`, `TRACABOT_DKG_PSEUDONYM_KEY` is required and must contain at least 32
+random bytes. Generate a 32-byte random value as 64 hexadecimal characters, then place only the generated value in `.env`:
 
 ```bash
 openssl rand -hex 32
@@ -354,14 +374,16 @@ Be exact about platform limits when explaining this to an operator:
 - TRACaBot can attach up to 8 messages it already observed from the same user ID in the same chat during the 60 minutes before the ban. The block is labeled `recent pre-ban context; causal link unverified`; it is not the ban reason and does not prove guilt. Missing messages, media-only messages, and unrecognized text stay `unknown` or partial.
 - Context classification is deterministic (`unknown`, `behavior`, `spam`, `suspected_scam`, `suspected_campaign`) and never upgrades an admin enforcement record to `confirmed_scam`. Raw text stays local and is removed from older ban events on store startup and on later store activity (at most hourly) after the 7-day observed-message retention window; public records carry only bounded categories, counts, and indicators.
 - `/ban <reason>` remains available for a bot-performed ban with an explicit reason, but it is optional.
-- A live admin ban is `admin_enforcement`, not `confirmed_scam`. With DKG writes and `TRACABOT_AUTO_PROMOTE_EVIDENCE=true`, eligible provenance-backed bans are shared automatically as enforcement-only claims. They do not by themselves authorize a cross-community ban.
+- A live admin ban is `admin_enforcement`, not `confirmed_scam`. With DKG writes, `TRACABOT_AUTO_PROMOTE_EVIDENCE=true`, and explicit source consent in `TRACABOT_SHARE_CONSENT_CHATS`, eligible provenance-backed bans are shared as enforcement-only claims. Absence from the old opt-out list is not consent. They do not by themselves authorize a cross-community ban.
 - An observed unban records a correction; the original enforcement history remains.
 
 ```env
 TRACABOT_AUTO_PROMOTE_EVIDENCE=true
+TRACABOT_SHARE_CONSENT_CHATS=
+TRACABOT_GRAPH_PROJECTION=false
 ```
 
-Set `TRACABOT_AUTO_PROMOTE_EVIDENCE=false` for local-only enforcement records. `TRACABOT_DKG_WRITES=false` stops graph writes entirely.
+Set `TRACABOT_AUTO_PROMOTE_EVIDENCE=false` for local-only enforcement records. `TRACABOT_DKG_WRITES=false` stops graph writes entirely. `TRACABOT_GRAPH_PROJECTION` is a separate, disabled-by-default structured report/ban outbox; enabling it does not backfill history and still requires explicit per-source consent. The installed adapter does not authenticate publisher approval, so graph records remain context only.
 
 ---
 
@@ -370,11 +392,16 @@ Set `TRACABOT_AUTO_PROMOTE_EVIDENCE=false` for local-only enforcement records. `
 Run the offline checks first. They do not contact Telegram or write to DKG:
 
 ```bash
+node ./bin/tracabot-setup.js --check .env
 npm test
 npm run test:commands
 npm run check:release   # optional: test + command loop + production audit + pack preview
 git diff --check
 ```
+
+`tracabot-setup` validates the token shape (rejecting a numeric bot ID), admin ID
+presence, DKG write/key consistency, projection consent warnings, Node version, and
+`.env` permission. It prints only booleans/status, never the token or key values.
 
 Then start the bot:
 
@@ -495,9 +522,11 @@ Automatic evidence promotion is controlled by:
 TRACABOT_AUTO_PROMOTE_EVIDENCE=true
 TRACABOT_EVIDENCE_HIGH_CONFIDENCE_THRESHOLD=85
 TRACABOT_EVIDENCE_PROMOTION_THRESHOLD=85
+TRACABOT_SHARE_CONSENT_CHATS=
+TRACABOT_GRAPH_PROJECTION=false
 ```
 
-Admin bans are evidence signals, not proof. Live native admin bans with provenance can be auto-promoted as `admin_enforcement` only; model-only suspicion cannot become a confirmed-scam record or cause a ban. Missing reasons stay `reason not provided`, and missing provenance is never promoted. Retracted reviews and observed unbans suppress promotion and remain visible as corrections. See `docs/PUBLIC_GRAPH.md` for the full boundary and API examples.
+Admin bans are evidence signals, not proof. Live native admin bans with provenance and explicit source consent can be promoted as `admin_enforcement` only; model-only suspicion cannot become a confirmed-scam record or cause a ban. Missing reasons stay `reason not provided`, and missing provenance or consent is never promoted. Retracted reviews and observed unbans suppress promotion and remain visible as corrections. See `docs/PUBLIC_GRAPH.md` for the full boundary and API examples.
 
 The exact DKG/OpenClaw setup supported by this repository remains:
 

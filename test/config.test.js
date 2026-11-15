@@ -348,3 +348,23 @@ test('loadConfig parses pending review notification policy', () => {
   assert.throws(() => loadConfig({ TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS: '0' }), /TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS/);
   assert.throws(() => loadConfig({ TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS: '169' }), /TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS/);
 });
+
+test('loadConfig defaults graph projection off and requires explicit chat consent values', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.graphProjection, false);
+  assert.equal(defaults.graphProjectionBatch, 5);
+  assert.deepEqual(defaults.shareConsentChats, []);
+  assert.deepEqual(defaults.hostedGroupAllowlist, []);
+  const configured = loadConfig({
+    TRACABOT_GRAPH_PROJECTION: 'true',
+    TRACABOT_GRAPH_PROJECTION_BATCH: '8',
+    TRACABOT_SHARE_CONSENT_CHATS: '-100123, -100456',
+    TRACABOT_HOSTED_GROUP_ALLOWLIST: '-100789'
+  });
+  assert.equal(configured.graphProjection, true);
+  assert.equal(configured.graphProjectionBatch, 8);
+  assert.deepEqual(configured.shareConsentChats, ['-100123', '-100456']);
+  assert.deepEqual(configured.hostedGroupAllowlist, ['-100789']);
+  assert.throws(() => loadConfig({ TRACABOT_GRAPH_PROJECTION_BATCH: '0' }), /TRACABOT_GRAPH_PROJECTION_BATCH/);
+  assert.throws(() => loadConfig({ TRACABOT_SHARE_CONSENT_CHATS: '-100123, not-a-chat' }), /TRACABOT_SHARE_CONSENT_CHATS/);
+});

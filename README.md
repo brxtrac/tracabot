@@ -91,6 +91,10 @@ Submissions are bounded, deduplicated per case, rate limited per user, and store
 
 The default context graph `tracabot` can be creator-hosted. Every instance can read the same sanctioned shared/public records while keeping its own local private state. Reading requires a DKG node connected to that graph; it does not require write credentials. Writing is closed by default.
 
+Source sharing is affirmative, not opt-out. `TRACABOT_ARTIFACT_OPT_OUT_CHATS` still denies sharing, but absence from that list is not consent. New native-ban, report, and moderation projections require an explicit source-chat entry in `TRACABOT_SHARE_CONSENT_CHATS`, or an operator-hosted allowlist plus a current group admin’s `/setup consent on`. Consent is checked again at delivery. Existing graph records are not deleted or rewritten by a later opt-out.
+
+The installed daemon reported the configured graph as `accessPolicy: "public"` during the 2026-11-15 audit. Treat shared content as public evidence, not a private partition. The adapter also does not expose authenticated publisher-approval provenance, so graph records remain flag/context only and cannot authorize removal. A graph name, a literal `issuer` field, Verified Memory membership, or a boolean is not authentication.
+
 Independent instances can opt in to send bounded observations/allegations to a creator-hosted API with `TRACABOT_SUBMIT_SHARED_EVIDENCE=true`, `TRACABOT_CREATOR_SUBMIT_URL`, and a community-scoped `TRACABOT_CREATOR_SUBMIT_TOKEN`. Submissions are queued locally, deduplicated by an idempotency key, and retried with bounded backoff. They carry no raw message text, screenshots, or reporter identity. Disabling the flag stops new submissions; it cannot unpublish records the creator already accepted. The creator API keeps them as untrusted working-memory observations until its own review/promotion policy applies. Do not treat every fork report as verified, and do not publish a live graph from tests.
 
 Instance scoping uses the actual DKG context graph plus `communityId`, `communityToken`, `policyId`, and an optional `TRACABOT_INSTANCE_ID` provenance label. TRACaBot does not invent a DKG subgraph or membership primitive that the installed adapter does not expose.
@@ -108,11 +112,25 @@ The default Context Graph is `tracabot`. Every community running TRACaBot agains
 
 ## Quick Start For Testers
 
+The canonical repository is **private**. Authenticate `gh` (or git) with access to
+`OpenDKG/tracabot` first; an unrelated user cannot clone it anonymously. This is not a
+public `curl | bash` installer.
+
+```bash
+gh auth login   # once, with access to OpenDKG/tracabot
+gh repo clone OpenDKG/tracabot tracabot && cd tracabot && bash scripts/self-host.sh
+```
+
+The setup script never uses sudo, never overwrites an existing `.env`, never starts a
+second poller, and never writes the graph. For a manual review path:
+
 ```bash
 git clone https://github.com/OpenDKG/tracabot.git
 cd tracabot
 npm install
 cp .env.example .env
+chmod 600 .env
+node ./bin/tracabot-setup.js --check .env
 npm test
 npm run demo
 npm run skill -- get_digest '{}'
@@ -137,6 +155,9 @@ Telegram is one of the most active social surfaces for many Web3 and AI communit
 - `/appeal` is private-chat only. It lists the caller’s own locally stored ban cases and accepts `/appeal <case code> <reason>`. The bot cannot send the first DM.
 - `/appeals` works in private chat for admins of affected groups. Group use only returns private-chat guidance because appeal details are not posted to the group. The `/start` Appeals button opens the same live admin-scoped view.
 - `/forwarded` is an optional private-chat operator override, restricted to configured bot owners. It lists provisional reports and can record a local substantiated/unsubstantiated/false decision or reversal. Intake and automated assessment do not require it. Decisions never create a global finding, sanction, DKG/public/skill record, or notification to the accused.
+- `/supplement <report id> <note>` lets the original reporter, or a configured bot owner, attach a short factual note to that private provisional report. It stays local, is rate limited, never enumerates another user's reports, and requeues assessment. It is not a publish instruction.
+- `/check <exact Telegram numeric ID|domain|wallet>` or reply with `/check` runs an exact-subject local evidence check. It is limited to a current group admin (details are sent privately) or a configured owner in private chat. Usernames and display names are rejected as identity. Shared graph records without an authenticated publisher are context only; the check never creates an automatic sanction.
+- `/setup` is a group-admin status/consent command. It shows the live mode and whether this group is eligible for source sharing. `/setup consent on|off` works only when the operator allowlists the group; a bot owner cannot bypass live group administration.
 - `/controls` is the private admin keyboard for groups where you are a current Telegram admin. It pauses/resumes future automatic join removals, shows recent automatic join bans, and supports selection → confirmation → **Override / allow return**. A failed unban exposes **Retry unban**. Pausing future removals is separate from reversing a specific ban; resume cannot enable a policy configured off or bypass missing bot rights or trusted-layer bounds. Only current group admins see a group's controls, bans, or appeals; configured bot owners do not bypass group administration.
 - `/status` is private-chat only. For groups where the caller is a current Telegram admin, it reports the live effective mode, exact restrict/delete rights, ordinary-message visibility, and explicit coverage limits (including observer partial coverage and degraded lookup). It never exposes another group's admin scope to a non-admin or owner.
 
@@ -182,6 +203,8 @@ This is the safe meaning of “add to the list”:
 Automated curation is a bounded local job, not human review. It runs without any owner ID and classifies a report as `possible_impersonation`, `possible_scam_attempt`, `insufficient_evidence`, or `contradicted_or_withdrawn`. These are suspected local categories, never a confirmed finding, legal conclusion, sanction, or public label. Automation stores its ruleset version, time, reasons, and safe evidence references; it never sets `admin_verified` or a human-verified outcome. A reversal or content expiry invalidates the automated category. Cases with insufficient evidence or a hidden sender are retained under the same limits rather than discarded for lack of a reviewer.
 
 Optional operator overrides remain available in private chat for accountability: `/forwarded` lists provisional reports, and a configured owner may record a local substantiated/unsubstantiated/false decision or reverse one. Review is not required to queue or assess a report, and a random DM sender cannot choose its reviewer. A local “substantiated” decision is still not global publication authority.
+
+A report stays local by default. Structured graph projection is a separate, disabled-by-default feature: the operator must enable `TRACABOT_GRAPH_PROJECTION`, and each source group must be explicitly consented in `TRACABOT_SHARE_CONSENT_CHATS` or, for hosted groups, allowlisted and opted in by a current group admin. Private forwarded DMs have no community export consent and are never projected in this slice. No historical report is backfilled. Projection is rechecked at delivery and never includes raw text, reporter identity, usernames, chat titles, attachments, or an unauthenticated “admin verified” claim. A projection failure stays visible locally and is never reported as “synced”.
 
 Assessment uses deterministic content indicators (including a bounded forex/EA solicitation check), whether a trusted Telegram user origin exists, prior reviewed exact-identity evidence (with lookup-outage shown separately from no match), reviewed corroboration without claiming independence, and a bounded reporter history derived only from prior authorized final human outcomes. New reporters are neutral. Pending, unsubstantiated, expired, reversed, duplicate, and self reports do not inflate trust. Automation never trains reporter reliability from its own guesses.
 
@@ -475,8 +498,9 @@ TRACABOT_ADMINS=123456789,@your_admin_username
 TRACABOT_CONTEXT_GRAPH=tracabot
 TRACABOT_DKG_MODE=openclaw-adapter
 TRACABOT_DKG_READS=true
-TRACABOT_DKG_WRITES=true
+TRACABOT_DKG_WRITES=false
 TRACABOT_DKG_PUBLISH_VERIFIED=false
+# Required only if you opt in to DKG writes:
 TRACABOT_DKG_PSEUDONYM_KEY=replace-with-at-least-32-random-bytes
 TRACABOT_CHANNEL_MEMORY=true
 TRACABOT_CHANNEL_MEMORY_MIN_CONFIDENCE=80

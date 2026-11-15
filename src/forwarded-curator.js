@@ -1,5 +1,6 @@
 import { analyzeMessage } from './scam-analyzer.js';
 import { assessForwardedReport, reliabilityFromOutcomes } from './forwarded-report.js';
+import { enqueueCommunityEvidence, reportEvidenceRecord } from './community-evidence.js';
 
 export const FORWARDED_CURATION_LIMITS = Object.freeze({
   intervalMs: 15 * 60 * 1000,
@@ -113,6 +114,7 @@ function evidenceRefs(row = {}, assessment = {}) {
 export async function curateForwardedReports({
   store,
   dkg = null,
+  config = {},
   now = Date.now(),
   batchSize = FORWARDED_CURATION_LIMITS.batchSize,
   rulesetVersion = FORWARDED_CURATION_RULESET,
@@ -182,6 +184,21 @@ export async function curateForwardedReports({
       });
       store.incrementMetric?.(`forwarded_curation_${decision.category}`);
       results.push({ reportId: row.report_id, status, category: decision.category });
+      if (row.source_chat_id && config?.graphProjection === true) {
+        const curation = {
+          status,
+          category: decision.category,
+          ruleset_version: rulesetVersion,
+          reasons: decision.reasons.map(boundedReason),
+          human_verified: false
+        };
+        enqueueCommunityEvidence({
+          store,
+          config,
+          now,
+          record: reportEvidenceRecord({ ...row, curation }, { config, now })
+        });
+      }
     } catch (error) {
       const backoff = FORWARDED_CURATION_LIMITS.errorBackoffMs[Math.min(attempts - 1, FORWARDED_CURATION_LIMITS.errorBackoffMs.length - 1)];
       const exhausted = attempts >= FORWARDED_CURATION_LIMITS.maxAttempts;
