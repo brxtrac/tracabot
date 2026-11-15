@@ -11,7 +11,7 @@ import { curateForwardedReports, curationDecision, FORWARDED_CURATION_LIMITS } f
 const MALICIOUS = 'URGENT official support admin says verify wallet 0x1111111111111111111111111111111111111111 to claim free USDT airdrop now';
 const FOREX_PITCH = 'Hi, hope you’re doing well. I have an EA I’d like you to see for yourself. It’s designed to automate forex trading. I’m willing to share the investor password so you can check the account history. If you’re interested, just reply “YES” and I’ll send you the details.';
 
-function makeBot({ botOwnerIds = [] } = {}) {
+function makeBot({ botOwnerIds = [], configOverrides = {} } = {}) {
   const calls = [];
   const dkgWrites = [];
   const dkg = {
@@ -36,7 +36,8 @@ function makeBot({ botOwnerIds = [] } = {}) {
       wmArtifacts: false, dkgWrites: false, autoPromoteEvidence: false, artifactOptOutChats: [],
       policyId: 'default', communityId: 'test-community', instanceId: '',
       evidenceHighConfidenceThreshold: 85, evidenceLocalConfidenceThreshold: 60,
-      evidenceMinIndependentSignals: 2, evidenceMinIndependentCommunities: 2, evidencePromotionThreshold: 85
+      evidenceMinIndependentSignals: 2, evidenceMinIndependentCommunities: 2, evidencePromotionThreshold: 85,
+      ...configOverrides
     },
     analyzer: analyzeMessage, dkg, store
   });
@@ -295,4 +296,32 @@ test('a report statement is collected while a safety question keeps the existing
   assert.equal(store.listForwardedReports({ status: 'pending', limit: 10 }).length, 1);
   await bot.handleMessage(mention({ message_id: 71, text: '@tracethembot is this a scam?', reply_to_message: replyTo(MALICIOUS) }));
   assert.equal(store.listForwardedReports({ status: 'pending', limit: 10 }).length, 1);
+});
+
+test('a chat sharing opt-out still permits local intake but never shares or echoes content', async () => {
+  const { bot, calls, store, dkgWrites } = makeBot({ configOverrides: { artifactOptOutChats: ['-100555'] } });
+  await bot.handleMessage(mention({ message_id: 80, reply_to_message: replyTo(`${MALICIOUS} PRIVATE_MARKER_80`) }));
+  assert.equal(store.listForwardedReports({ status: 'pending', limit: 10 }).length, 1);
+  assert.equal(dkgWrites.length, 0);
+  assert.doesNotMatch(sentTexts(calls).join('\n'), /PRIVATE_MARKER_80|0x1111|USDT/);
+});
+
+test('private and group routes share the same submitter burst budget', async () => {
+  const { bot, calls, store } = makeBot();
+  for (let index = 0; index < 3; index += 1) {
+    await bot.handleMessage({
+      message_id: 90 + index,
+      chat: { id: 9001, type: 'private' },
+      from: { id: 5300, is_bot: false },
+      forward_origin: { type: 'user', date: 1699999000 + index, sender_user: { id: 730 + index } },
+      text: `${MALICIOUS} shared-budget ${index}`
+    });
+  }
+  await bot.handleMessage(mention({
+    message_id: 94,
+    from: { id: 5300, is_bot: false, username: 'same_reporter' },
+    reply_to_message: replyTo(`${MALICIOUS} shared-budget group`)
+  }));
+  assert.equal(store.listForwardedReports({ status: 'pending', limit: 10 }).length, 3);
+  assert.ok(sentTexts(calls).some((text) => /Too many forwards/.test(text)));
 });
