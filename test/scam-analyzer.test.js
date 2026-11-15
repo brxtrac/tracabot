@@ -71,6 +71,15 @@ test('detects fullwidth display names that copy configured admin handles', () =>
   assert.ok(result.confidence >= 60);
 });
 
+test('urgency terms do not match inside ordinary words such as know', () => {
+  const result = analyzeMessage({
+    text: 'I know you may have received messages from other sellers.',
+    user: { username: 'regular_member' }
+  });
+  assert.equal(result.confidence, 0);
+  assert.deepEqual(result.evidence, []);
+});
+
 test('detects investment profit testimonial Telegram scams', () => {
   const result = analyzeMessage({
     text: 'From Zero to $685K profit I joined Alpha Trading (https://t.me/alpha_trading_cricle) 16 months ago and within the past 3 months I earned $685,000 thanks to the coaching and education Mr Theo provides. The strategy and community support made all the difference.',

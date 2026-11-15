@@ -19,6 +19,12 @@ export const FORWARDED_REPORT_LIMITS = Object.freeze({
 const POSITIVE_USER_ID_RE = /^[1-9]\d{0,19}$/;
 const WARNING_CONTEXT_RE = /\b(?:do not|don't|never)\s+(?:click|trust|send|share|pay|invest|connect|approve)|\b(?:warning|beware|heads?\s*up|scam alert|scammers?\s+(?:are|is|will|may|have)|report(?:ed)?\s+(?:this|these)|example of|forwarded\s+(?:this|from))\b/i;
 const QUOTED_CONTEXT_RE = /(^|\n)\s*(?:>|["'“‘])|```|\b(?:they|he|she|it|scammers?)\s+(?:said|wrote|sent|asked)\b/i;
+// shortcut: lexical trading-offer heuristic, not intent detection; revisit if
+// ordinary broker discussion is mislabelled.
+const TRADING_CONTEXT_RE = /\b(?:forex|fx|expert advisor|automated trading|trading bot|trade copier|trading signals?)\b|\bEA\b(?=[^.!?\n]{0,48}\b(?:trad(?:e|ing|er)|forex|account|broker|investor|robot|expert|seller)\b)/i;
+const TRADING_OFFER_RE = /\b(?:just\s+)?reply\s+(?:with\s+)?["“']?yes\b|\bsee for yourself\b|\b(?:send|share|give|provide)\s+(?:me\s+)?your\s+(?:investor\s+)?password\b|\b(?:i|we)(?:['’](?:m|re|ll|d)| am| are| will| can| could| would)?\b[^.!?\n]{0,32}\b(?:offer|share|send|show|provide|give|try)\b[^.!?\n]{0,48}\b(?:investor password|account (?:history|statement)|performance|results?|details?|trial|demo|access|signals?|trades?|(?:my|our)\s+(?:EA|expert advisor|trading bot|system|strategy))\b/i;
+const ADDRESSED_RE = /\b(?:i|me|my|we|our|you|your)\b/i;
+const PASSWORD_REQUEST_RE = /\b(?:send|share|give|provide|enter)\s+(?:me\s+)?your\s+(?:investor\s+)?password\b/i;
 
 function sha256(value = '') {
   return createHash('sha256').update(String(value)).digest('hex');
@@ -255,21 +261,41 @@ function benignContext(content = '') {
   return { warning, quoted, active: warning || quoted };
 }
 
+function tradingSolicitation(content = '', benign = {}) {
+  if (benign.active) return { matched: false, credentialDirection: '' };
+  const matched = TRADING_CONTEXT_RE.test(content) && TRADING_OFFER_RE.test(content) && ADDRESSED_RE.test(content);
+  if (!matched) return { matched: false, credentialDirection: '' };
+  const credentialDirection = PASSWORD_REQUEST_RE.test(content)
+    ? 'requested'
+    : /\binvestor\s+password\b/i.test(content) && /\b(?:share|send|give|provide|offer)\b/i.test(content)
+      ? 'offered'
+      : /\binvestor\s+password\b/i.test(content) ? 'mentioned' : '';
+  return { matched: true, credentialDirection };
+}
+
 function contentAssessment({ content = '', analysis = {} } = {}) {
   const codes = indicatorCodes(analysis);
   const benign = benignContext(content);
+  const trading = tradingSolicitation(content, benign);
+  if (trading.matched) codes.push('trading-solicitation');
+  if (trading.credentialDirection === 'offered') codes.push('investor-password-offer');
   let score = Math.max(0, Math.min(100, Number(analysis.confidence || 0)));
+  if (trading.matched) score = Math.max(score, 40);
   const highSignalCategories = codes.filter((code) => ['investment-testimonial', 'partnership-lure', 'gambling-promotion', 'wallet-request', 'impersonation', 'admin-lookalike'].includes(code)).length;
   if (benign.active && !(highSignalCategories >= 2 && !benign.warning)) score = Math.min(score, 35);
   const reasons = [];
-  if (codes.length) reasons.push(`content indicators: ${codes.slice(0, 4).join(', ')}`);
+  if (codes.length) reasons.push(`content indicators: ${[...new Set(codes)].slice(0, 4).join(', ')}`);
   else reasons.push('no deterministic scam indicator was strong in the supplied content');
+  if (trading.matched) reasons.push('trading solicitation language present; this is not proof of fraud');
+  if (trading.credentialDirection === 'offered') reasons.push('an investor (read-only) password was offered for checking; no recipient credentials were requested');
+  if (trading.credentialDirection === 'requested') reasons.push('the message asked for a password; that is not proof of credential theft');
   if (benign.active) reasons.push('warning or quotation language present; content was not treated as a solicitation');
   return {
     score,
     severity: score >= 70 ? 'high' : score >= 40 ? 'medium' : 'low',
-    indicators: codes.slice(0, 8),
+    indicators: [...new Set(codes)].slice(0, 8),
     benignContext: benign,
+    tradingSolicitation: trading,
     scamType: boundedString(analysis.scam_type || 'unknown', 40),
     reasons
   };
@@ -389,6 +415,7 @@ export function assessForwardedReport({
     contentContext: contentResult.benignContext,
     indicators: contentResult.indicators,
     scamType: contentResult.scamType,
+    tradingSolicitation: contentResult.tradingSolicitation,
     attribution: {
       attributable: Boolean(origin.attributable),
       originType: origin.originType || 'missing',
@@ -419,46 +446,50 @@ export function assessForwardedReport({
   };
 }
 
+function receiptAssessmentLine(assessment = {}) {
+  if (assessment.tradingSolicitation?.matched) {
+    return assessment.label === 'suspicious'
+      ? 'The content shows strong scam-pattern signals, but this is not a confirmed scam.'
+      : 'This looks like a trading solicitation worth checking, though it is not confirmed fraud.';
+  }
+  if (assessment.label === 'suspicious') return 'The content shows strong scam-pattern signals, but this is not a confirmed scam.';
+  if (assessment.label === 'needs-review') return 'Some signals are worth a closer look, but this is not confirmed fraud.';
+  return 'There is not enough information to call it a scam, so it is saved as an informational report.';
+}
+
+function receiptIdentityLine(origin = {}) {
+  if (origin.attributable && origin.target?.id) {
+    return `Telegram linked this forward to user ID ${origin.target.id}; intent is not proven.`;
+  }
+  if (origin.originType === 'hidden_user') {
+    return "Telegram hid the sender's identity, so this report is linked to the message, not an account.";
+  }
+  if (origin.originType === 'conflict') {
+    return 'The forward identity metadata conflicted, so this report is linked to the message, not an account.';
+  }
+  return 'The forward has no Telegram-verifiable individual sender, so this report is linked to the message, not an account.';
+}
+
 export function formatForwardedReceipt({
   reportId = '',
   duplicate = false,
   assessment = {},
   origin = {},
-  limits = FORWARDED_REPORT_LIMITS,
   reviewerConfigured = true
 } = {}) {
-  const heading = duplicate
-    ? `ℹ️ This exact forward already has private reference ${reportId}. No duplicate was stored.`
-    : `${assessment.label === 'suspicious' ? '⚠️ Suspicious content' : assessment.label === 'needs-review' ? '⚠️ Needs review' : 'ℹ️ Insufficient evidence'} — private provisional entry ${reportId}`;
-  const senderLine = origin.attributable && origin.target?.id
-    ? `Original sender: Telegram user ID ${origin.target.id} (attributed by forward metadata${origin.target.username ? `, @${safeUsername(origin.target.username)}` : ''}).`
-    : `Original sender: no Telegram-verifiable user ID in this forward. ${boundedString(origin.limitation, 220)}`;
-  const priorLine = assessment.priorEvidence?.lookup === 'not_checked'
-    ? 'Prior reviewed evidence: not checked because this forward has no verifiable user ID.'
-    : assessment.priorEvidence?.lookup === 'unavailable'
-      ? 'Prior reviewed evidence: exact-identity lookup unavailable (not the same as no match).'
-      : assessment.priorEvidence?.lookup === 'partial'
-        ? `Prior reviewed evidence: ${assessment.priorEvidence?.count || 0} exact-identity signal(s) in a truncated lookup; no complete-history claim is made.`
-        : assessment.priorEvidence?.count
-          ? `Prior reviewed evidence: ${assessment.priorEvidence.count} exact-identity signal(s); not a new confirmation.`
-          : 'Prior reviewed evidence: none found in the exact-identity lookup.';
-  const corroborationLine = assessment.corroboration?.count
-    ? `Corroboration: ${assessment.corroboration.count} prior locally substantiated report(s); independence unverified.`
-    : 'Corroboration: none.';
-  const reasonsLine = (assessment.reasons || []).slice(0, 3).join('; ');
+  const reviewLine = reviewerConfigured
+    ? 'A local operator can review it.'
+    : 'No reviewer is configured yet, so it may not be reviewed.';
+  const thanks = duplicate
+    ? `Thanks — this forward is already saved as ${reportId}, so it was not counted again.`
+    : `Thanks for flagging this. Your report is saved as ${reportId}.`;
   return [
-    heading,
-    senderLine,
-    `Assessment: ${assessment.label} (${assessment.score}/100). ${reasonsLine}`,
-    priorLine,
-    corroborationLine,
-    `Your reviewer-outcome history: ${assessment.reporter?.label || 'new reporter (neutral)'}.`,
-    'This is a private suspected-report queue entry, not a confirmed scammer and not a global blacklist. No automatic ban, public post, graph write, or notification to the accused was made.',
-    'A forwarded message is evidence to assess. Telegram metadata proves the attributed forward origin, not intent or that the message was unsolicited.',
-    reviewerConfigured
-      ? `Retention: raw content up to ${Math.round(limits.rawContentTtlMs / 86400000)} days; minimal review metadata up to ${Math.round(limits.metadataTtlMs / 86400000)} days. Local operator review only; no external sharing by default.`
-      : `Retention: raw content up to ${Math.round(limits.rawContentTtlMs / 86400000)} days; minimal review metadata up to ${Math.round(limits.metadataTtlMs / 86400000)} days. No operator reviewer is currently configured, so this entry may expire without review. No external sharing.`
-  ].join('\n');
+    thanks,
+    duplicate ? '' : receiptAssessmentLine(assessment),
+    receiptIdentityLine(origin),
+    reviewLine,
+    'Privacy and limits are in the bot Help menu.'
+  ].filter(Boolean).join(' ');
 }
 
 export function formatForwardedDenial(reason = '', retryAfterMs = 0) {
@@ -499,8 +530,4 @@ export function formatForwardedReviewDetail(report = {}) {
     `/forwarded ${report.report_id} reverse [reason]`,
     'Substantiated is a local review outcome. It never creates a global blacklist, sanction, DKG/public/skill/federation record, or notification to the accused.'
   ].join('\n');
-}
-
-export function safeUsername(value = '') {
-  return boundedString(String(value || '').replace(/[^A-Za-z0-9_]/g, ''), 32);
 }

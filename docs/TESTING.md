@@ -42,11 +42,13 @@ Set `TRACABOT_TEST_MODE=true` in `.env` if you want to prevent accidental produc
 `node --test test/forwarded-report.test.js` covers private forwarded-DM
 intake, current and legacy Telegram origin parsing, unattributable origins,
 embedded-command safety, duplicate/quota/queue bounds, storage failure,
-deterministic assessment, bounded reporter reliability, operator review and
-reversal, retention, and fail-closed public/promotion/DKG behavior. Fixtures
-are synthetic; no real victim, scammer, ban, live message, or graph write is
-used. The feature is deployed on `main`; these tests remain synthetic and do not
-exercise a real Telegram forward or a live reviewer decision.
+deterministic assessment, concise receipts, trading-solicitation and
+investor-password offer/request cases, Help privacy/retention, bounded reporter
+reliability, operator review and reversal, retention, and fail-closed
+public/promotion/DKG behavior. Fixtures are synthetic; no real victim, scammer,
+ban, live message, or graph write is used. The baseline is deployed on `main`;
+the receipt refinement branch is not deployed until separately reviewed. These
+tests do not exercise a real Telegram forward or a live reviewer decision.
 
 ## Command Loop Smoke Test
 

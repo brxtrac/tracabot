@@ -14,6 +14,7 @@ import { DkgClient } from '../src/dkg-client.js';
 const MALICIOUS = 'URGENT official support admin says verify wallet 0x1111111111111111111111111111111111111111 to claim free USDT airdrop now';
 const BENIGN_WARNING = 'Warning: scammers are sending this message. Never share your seed phrase or click wallet-verify links.';
 const LINK_ONLY = 'https://claim.example/path?token=secret#fragment';
+const FOREX_PITCH = 'Hi, hope you’re doing well. Sorry for reaching out unexpectedly. I know you may have received messages from different EA sellers before, and I understand why some can seem like scams. I have an EA I’d like you to see for yourself. It’s designed to automate forex trading with defined entries and risk management. Rather than asking you to simply trust me, I’m willing to share the investor password so you can check the account history and performance yourself. If you’re interested, just reply “YES” and I’ll send you the details.';
 
 function makeBot({ dkgEvidence = { ok: true, evidence: [] }, botOwnerIds = [1], configOverrides = {}, analyzer = analyzeMessage } = {}) {
   const calls = [];
@@ -124,11 +125,13 @@ test('user-origin private forward is accepted once and targets original author, 
   assert.equal(reports[0].assessment.label, 'suspicious');
   assert.equal(reports[0].assessment.confirmed, false);
   const receipt = sentTexts(calls).at(-1);
-  assert.match(receipt, /private provisional entry/);
-  assert.match(receipt, /not a confirmed scammer/);
-  assert.match(receipt, /user ID 777/);
-  assert.match(receipt, /not a global blacklist/);
-  assert.match(receipt, /not the same as no match|Prior reviewed evidence/);
+  assert.match(receipt, /^Thanks for flagging this\. Your report is saved as fwd_/);
+  assert.match(receipt, /not a confirmed scam/);
+  assert.match(receipt, /Telegram linked this forward to user ID 777/);
+  assert.match(receipt, /A local operator can review it/);
+  assert.match(receipt, /Privacy and limits are in the bot Help menu/);
+  assert.doesNotMatch(receipt, /\/100|global blacklist|Corroboration|reporter|Retention:/);
+  assert.ok(receipt.length <= 550, `receipt was ${receipt.length} chars`);
   assert.equal(calls.filter((call) => call.method === 'sendMessage' && call.payload.chat_id !== 9001).length, 0);
 });
 
@@ -148,6 +151,52 @@ test('hidden, channel, chat, missing and conflicting origins never invent a user
   assert.equal(reports.length, cases.length);
   assert.ok(reports.every((report) => report.target_user_id === ''));
   assert.equal(new Set(reports.map((report) => report.submitter_id)).size, cases.length);
+});
+
+test('hidden-user trading pitch is saved durably, content-only and not called fraud', async () => {
+  const { bot, calls, store } = makeBot({ botOwnerIds: [] });
+  await bot.handleMessage(forwardMessage({
+    message_id: 16,
+    forward_origin: { type: 'hidden_user', date: 1699999000, sender_user_name: 'FX Mentor' },
+    text: FOREX_PITCH
+  }));
+  const reports = store.listForwardedReports({ status: 'pending', limit: 10 });
+  assert.equal(reports.length, 1);
+  const saved = store.getForwardedReport(reports[0].report_id).report;
+  assert.equal(saved.target_user_id, '');
+  assert.equal(saved.status, 'pending');
+  assert.equal(saved.origin_type, 'hidden_user');
+  assert.match(saved.content_text, /investor password/);
+  assert.equal(saved.assessment.tradingSolicitation.matched, true);
+  assert.equal(saved.assessment.tradingSolicitation.credentialDirection, 'offered');
+  assert.equal(saved.assessment.confirmed, false);
+  assert.equal(saved.assessment.sanction, false);
+  assert.equal(saved.assessment.publication, 'none');
+  const receipt = sentTexts(calls).at(-1) || '';
+  assert.match(receipt, /trading solicitation worth checking/);
+  assert.match(receipt, /not confirmed fraud/);
+  assert.match(receipt, /Telegram hid the sender's identity, so this report is linked to the message, not an account/);
+  assert.match(receipt, /No reviewer is configured yet/);
+  assert.doesNotMatch(receipt, /FX Mentor|credential theft|confirmed scam|suspicious|insufficient evidence|\/100/);
+  assert.ok(receipt.length <= 550, `receipt was ${receipt.length} chars`);
+  assert.equal(calls.filter((call) => call.method === 'sendMessage' && call.payload.chat_id !== 9001).length, 0);
+});
+
+test('repeated hidden forward returns the original saved reference without a new count', async () => {
+  const { bot, calls, store } = makeBot();
+  const message = forwardMessage({
+    message_id: 17,
+    forward_origin: { type: 'hidden_user', date: 1699999000, sender_user_name: 'FX Mentor' },
+    text: FOREX_PITCH
+  });
+  await bot.handleMessage(message);
+  const reportId = store.listForwardedReports({ status: 'pending', limit: 10 })[0].report_id;
+  await bot.handleMessage({ ...message, message_id: 18 });
+  const receipt = sentTexts(calls).at(-1) || '';
+  assert.match(receipt, new RegExp(`already saved as ${reportId}`));
+  assert.match(receipt, /not counted again/);
+  assert.equal(store.listForwardedReports({ status: 'pending', limit: 10 }).length, 1);
+  assert.ok(receipt.length <= 550, `receipt was ${receipt.length} chars`);
 });
 
 test('legacy user forward is only a conservative fallback; embedded commands never execute', async () => {
@@ -179,7 +228,9 @@ test('missing reviewer configuration is disclosed and never falls back to the su
   const { bot, calls, store } = makeBot({ botOwnerIds: [] });
   await bot.handleMessage(forwardMessage({ message_id: 41 }));
   const receipt = sentTexts(calls).at(-1) || '';
-  assert.match(receipt, /No operator reviewer is currently configured/);
+  assert.match(receipt, /No reviewer is configured yet, so it may not be reviewed/);
+  assert.doesNotMatch(receipt, /operator can review/);
+  assert.ok(receipt.length <= 550, `receipt was ${receipt.length} chars`);
   await bot.handleForwardedCommand({ ...forwardMessage({ message_id: 42 }), from: { id: 5001, is_bot: false }, text: '/forwarded' });
   assert.ok(sentTexts(calls).some((text) => /restricted to the configured bot operator/.test(text)));
   assert.equal(store.getForwardedReport(store.listForwardedReports({ status: 'pending', limit: 1 })[0].report_id).report.status, 'pending');
@@ -230,7 +281,9 @@ test('abuse bounds, duplicate idempotence, restart persistence and queue capacit
     }));
   }
   assert.equal(limited.store.listForwardedReports({ status: 'pending', limit: 10 }).length, 3);
-  assert.equal(limited.calls.filter((call) => /Too many forwards/.test(String(call.payload?.text || ''))).length, 1);
+  const denials = limited.calls.filter((call) => /Too many forwards/.test(String(call.payload?.text || '')));
+  assert.equal(denials.length, 1);
+  assert.doesNotMatch(String(denials[0].payload.text), /saved as|already saved/);
 
   const capacity = makeBot();
   const first = capacity.store.admitForwardedReport({
@@ -325,7 +378,7 @@ test('storage failure fails intake closed without a false queued claim', async (
   await bot.handleMessage(forwardMessage({ message_id: 70 }));
   const receipt = sentTexts(calls).at(-1) || '';
   assert.match(receipt, /not queued|temporarily unavailable/);
-  assert.doesNotMatch(receipt, /private provisional entry/);
+  assert.doesNotMatch(receipt, /private provisional entry|saved as/);
 });
 
 test('deterministic assessment distinguishes malicious, benign warning, link-only, and DKG outage', () => {
@@ -380,6 +433,81 @@ test('deterministic assessment distinguishes malicious, benign warning, link-onl
   assert.equal(overturned.priorEvidence.count, 0);
 });
 
+test('trading solicitation is assessed as worth checking, not proven fraud or credential theft', () => {
+  const origin = parseForwardedOrigin(forwardMessage(), '5001');
+  const analysis = analyzeMessage({ text: FOREX_PITCH, user: origin.target });
+  assert.doesNotMatch(analysis.evidence.join('\n'), /Urgency language/);
+  const result = assessForwardedReport({
+    origin,
+    content: FOREX_PITCH,
+    analysis,
+    reliability: reliabilityFromOutcomes({})
+  });
+  assert.equal(result.label, 'needs-review');
+  assert.equal(result.tradingSolicitation.matched, true);
+  assert.equal(result.tradingSolicitation.credentialDirection, 'offered');
+  assert.equal(result.confirmed, false);
+  assert.equal(result.sanction, false);
+  assert.match(result.reasons.join(' '), /trading solicitation language present; this is not proof of fraud/);
+  assert.match(result.reasons.join(' '), /investor \(read-only\) password was offered for checking; no recipient credentials were requested/);
+  assert.doesNotMatch(result.reasons.join(' '), /confirmed scam|impersonation|credential theft/);
+
+  const requested = assessForwardedReport({
+    origin,
+    content: 'Forex EA seller: send me your investor password so I can check it.',
+    analysis: analyzeMessage({ text: 'Forex EA seller: send me your investor password so I can check it.', user: origin.target }),
+    reliability: reliabilityFromOutcomes({})
+  });
+  assert.equal(requested.tradingSolicitation.credentialDirection, 'requested');
+  assert.doesNotMatch(requested.reasons.join(' '), /password was offered/);
+  assert.notEqual(requested.label, 'suspicious');
+
+  const research = assessForwardedReport({
+    origin,
+    content: 'I am researching forex EA performance and risk management for a class.',
+    analysis: analyzeMessage({ text: 'I am researching forex EA performance and risk management for a class.', user: origin.target }),
+    reliability: reliabilityFromOutcomes({})
+  });
+  assert.equal(research.tradingSolicitation.matched, false);
+  assert.notEqual(research.label, 'suspicious');
+
+  const benignQuestion = assessForwardedReport({
+    origin,
+    content: 'Can you share the forex trading results from class? I missed the reply.',
+    analysis: analyzeMessage({ text: 'Can you share the forex trading results from class? I missed the reply.', user: origin.target }),
+    reliability: reliabilityFromOutcomes({})
+  });
+  assert.equal(benignQuestion.tradingSolicitation.matched, false);
+  assert.notEqual(benignQuestion.label, 'suspicious');
+
+  const gameAcronym = assessForwardedReport({
+    origin,
+    content: 'EA is releasing a new game, are you interested?',
+    analysis: analyzeMessage({ text: 'EA is releasing a new game, are you interested?', user: origin.target }),
+    reliability: reliabilityFromOutcomes({})
+  });
+  assert.equal(gameAcronym.tradingSolicitation.matched, false);
+  assert.notEqual(gameAcronym.label, 'suspicious');
+
+  const warning = assessForwardedReport({
+    origin,
+    content: 'Warning: do not reply YES to forex EA sellers offering investor passwords.',
+    analysis: analyzeMessage({ text: 'Warning: do not reply YES to forex EA sellers offering investor passwords.', user: origin.target }),
+    reliability: reliabilityFromOutcomes({})
+  });
+  assert.equal(warning.tradingSolicitation.matched, false);
+  assert.notEqual(warning.label, 'suspicious');
+
+  const quoted = assessForwardedReport({
+    origin,
+    content: '> I have an EA. Reply YES and I will share the investor password.\nIs this a known scam?',
+    analysis: analyzeMessage({ text: '> I have an EA. Reply YES and I will share the investor password.\nIs this a known scam?', user: origin.target }),
+    reliability: reliabilityFromOutcomes({})
+  });
+  assert.equal(quoted.tradingSolicitation.matched, false);
+  assert.notEqual(quoted.label, 'suspicious');
+});
+
 test('bounded reporter reliability only uses authorized final outcomes and cannot force suspicion alone', async () => {
   const { bot, store } = makeBot();
   for (let index = 0; index < 2; index += 1) {
@@ -422,6 +550,13 @@ test('review authority, exact-once decisions, reversal, stale state and expired 
 
   await bot.handleForwardedCommand({ chat: { id: -100, type: 'supergroup' }, from: { id: 1, is_bot: false }, message_id: 102, text: `/forwarded ${report.report_id}` });
   assert.ok(sentTexts(calls).some((text) => /private/.test(text)));
+
+  await bot.handleForwardedCommand({ ...forwardMessage({ message_id: 109 }), from: { id: 1, is_bot: false }, text: `/forwarded ${report.report_id}` });
+  const ownerDetail = sentTexts(calls).at(-1) || '';
+  assert.match(ownerDetail, /Content excerpt:/);
+  assert.match(ownerDetail, /Factors:/);
+  assert.match(ownerDetail, /Decide from this private chat/);
+  assert.match(ownerDetail, /never creates a global blacklist/);
 
   await bot.handleForwardedCommand({ ...forwardMessage({ message_id: 103 }), from: { id: 1, is_bot: false }, text: `/forwarded ${report.report_id} substantiated evidence reviewed` });
   assert.equal(store.getForwardedReport(report.report_id).report.status, 'substantiated');
@@ -492,6 +627,25 @@ test('retention actually expires pending content and deletes metadata without to
   store.db.prepare('UPDATE forwarded_reports SET metadata_expires_at=? WHERE report_id=?').run(new Date(Date.now() - 1000).toISOString(), 'fwd_retention0001');
   store.pruneForwardedReports({ now: Date.now() });
   assert.equal(store.getForwardedReport('fwd_retention0001').found, false);
+});
+
+test('private help states retention and the current reviewer status without leaking report data', async () => {
+  const { bot, store } = makeBot({ botOwnerIds: [] });
+  await bot.handleMessage(forwardMessage({
+    message_id: 121,
+    forward_origin: { type: 'hidden_user', date: 1699999000, sender_user_name: 'FX Mentor' },
+    text: `${FOREX_PITCH} UNIQUE_HELP_MARKER`
+  }));
+  const help = bot.formatMenuHelp();
+  assert.match(help, /saved locally with a reference/);
+  assert.match(help, /not confirmed, not a global blacklist/);
+  assert.match(help, /Raw content is kept up to 30 days and minimal review metadata up to 180 days/);
+  assert.match(help, /no external sharing by default/);
+  assert.match(help, /No operator reviewer is configured right now/);
+  assert.doesNotMatch(help, /UNIQUE_HELP_MARKER|investor password|fwd_|5001|FX Mentor/);
+  const configuredHelp = makeBot({ botOwnerIds: [1] }).bot.formatMenuHelp();
+  assert.match(configuredHelp, /Configured operators can review the private queue/);
+  assert.equal(store.listForwardedReports({ status: 'pending', limit: 1 }).length, 1);
 });
 
 test('existing private report restriction and public command metadata remain explicit', async () => {

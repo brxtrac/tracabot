@@ -156,7 +156,7 @@ Community members can use TRACaBot without needing admin permissions:
 
 ### Forward a suspicious DM
 
-Any non-bot user can forward a suspicious DM to TRACaBot in a **private chat**. No command is required. The bot returns a deterministic assessment, a private reference, and a provisional suspected-report queue entry.
+Any non-bot user can forward a suspicious DM to TRACaBot in a **private chat**. No command is required. The bot saves a private provisional suspected-report entry and replies with a short, grateful receipt containing the reference and one plain-language assessment. “Saved” is not a confirmed scam verdict and does not promise review.
 
 This is the safe meaning of “add to the list”:
 
@@ -168,13 +168,13 @@ This is the safe meaning of “add to the list”:
 - No LLM is used for forwarded content, and the bot never fetches attacker links or domains.
 - Only a configured bot owner can review the private queue with `/forwarded`; a random DM sender cannot choose its reviewer. A local “substantiated” decision is still not global publication authority.
 
-Assessment factors are shown to the submitter: deterministic content indicators, whether a trusted Telegram user origin exists, prior reviewed exact-identity evidence (with lookup-outage shown separately from no match), reviewed corroboration without claiming independence, and a bounded reporter history derived only from prior authorized final review outcomes. New reporters are neutral. Pending, unsubstantiated, expired, reversed, duplicate, and self reports do not inflate trust.
+The short receipt states one plain-language assessment and any identity limitation. Detailed factors remain available to an authorized operator in `/forwarded`; Help and the operations document explain privacy, retention, why a forward is evidence rather than proof, and whether review is currently available. Assessment uses deterministic content indicators (including a bounded forex/EA solicitation check), whether a trusted Telegram user origin exists, prior reviewed exact-identity evidence (with lookup-outage shown separately from no match), reviewed corroboration without claiming independence, and a bounded reporter history derived only from prior authorized final review outcomes. New reporters are neutral. Pending, unsubstantiated, expired, reversed, duplicate, and self reports do not inflate trust.
 
 Anti-abuse defaults: 3 accepted forwards per submitter per rolling 10 minutes, 10 per submitter per rolling 24 hours, 5 per target per rolling 24 hours, 100 globally per rolling 24 hours, and 200 pending entries. Duplicate source/content submissions are idempotent. Rejections are bounded and do not create one durable event per attempt. Storage failure fails intake closed and never promises a queue entry; local group moderation is unaffected.
 
-Privacy and retention: raw forwarded text/caption is stored only in the private local SQLite row for up to 30 days, then blanked; pending entries become `expired`. Minimal review/dedupe metadata is deleted after 180 days. Events, receipts, logs, public/skill outputs, DKG, and federation never include raw forwarded content, full URLs/query strings, reporter identity, or private chat identities.
+Privacy and retention: raw forwarded text/caption is stored only in the private local SQLite row for up to 30 days, then blanked; pending entries become `expired`. Minimal review/dedupe metadata is deleted after 180 days. Reports are remembered locally within those scoped limits, not as an indefinite actor profile or global blacklist. Events, receipts, logs, public/skill outputs, DKG, and federation never include raw forwarded content, full URLs/query strings, reporter identity, or private chat identities.
 
-Status: deployed on `main` on 2026-11-15 after full tests and command smoke checks (intake commit `d21591f`). Intake and private receipts work without configuration; the `/forwarded` review command additionally requires at least one operator ID in `TRACABOT_BOT_OWNER_IDS`. No live user report was submitted during deployment verification. See [`docs/FORWARDED_REPORTS.md`](./docs/FORWARDED_REPORTS.md) for exact limits, review commands, data lifecycle, and limitations.
+Status: the baseline is deployed on `main` (intake commit `d21591f`, 2026-11-15). A receipt/trading-solicitation refinement on branch `feat/forwarded-report-receipts-20261115` is committed locally and **not deployed**. Intake and private receipts work without configuration; the `/forwarded` review command additionally requires at least one operator ID in `TRACABOT_BOT_OWNER_IDS`. The running deployment currently has none configured, so review remains unavailable and the receipt says so; this source change does not invent an ID. No live user report was submitted during deployment verification. See [`docs/FORWARDED_REPORTS.md`](./docs/FORWARDED_REPORTS.md) for exact limits, review commands, data lifecycle, and limitations.
 
 ## Admin Workflow
 

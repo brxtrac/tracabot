@@ -1,6 +1,6 @@
 import { canonicalizeMessageText, detectGamblingPromotion } from './message-patterns.js';
 
-const URGENCY = ['urgent', 'hurry', 'fast', 'last chance', 'limited', 'now', 'expires'];
+const URGENCY = ['urgent', 'urgently', 'hurry', 'fast', 'last chance', 'limited', 'now', 'expires'];
 const CRYPTO_LURES = ['airdrop', 'free usdt', 'giveaway', 'double your', 'seed phrase', 'private key'];
 const WALLET_LURE_PATTERNS = [
   /\b(?:verify|validate|sync|connect|link|unlock|restore)\s+(?:your\s+)?wallet\b/i,
@@ -38,6 +38,11 @@ function matchesAny(text, terms) {
   return terms.filter((term) => lower.includes(term));
 }
 
+function matchesWholeTerm(text, terms) {
+  const lower = text.toLowerCase();
+  return terms.filter((term) => new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower));
+}
+
 function normalizeHandle(value = '') {
   return String(value).normalize('NFKC').toLowerCase().replace(/^@/, '').replace(/[^a-z0-9]/g, '');
 }
@@ -55,7 +60,7 @@ function adminImpersonationMatches(user = {}) {
 export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
   const normalizedText = canonicalizeMessageText(text);
   const evidence = [];
-  const urgency = matchesAny(normalizedText, URGENCY);
+  const urgency = matchesWholeTerm(normalizedText, URGENCY);
   const lures = matchesAny(normalizedText, CRYPTO_LURES);
   const walletLures = WALLET_LURE_PATTERNS.filter((pattern) => pattern.test(normalizedText));
   const userIdentityText = `${user.username || ''} ${user.first_name || ''}`;

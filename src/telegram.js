@@ -1745,6 +1745,7 @@ export class TelegramShieldBot {
   }
 
   formatMenuHelp() {
+    const reviewerConfigured = Boolean(this.config?.botOwnerIds?.size);
     return [
       '❔ TRACaBot Help',
       '',
@@ -1767,7 +1768,7 @@ export class TelegramShieldBot {
       '',
       'Forwarded DM reports',
       '',
-      'Forward a suspicious DM to this bot in a private chat. TRACaBot gives a deterministic assessment and reference, then stores a private provisional suspected-report queue entry. It is not a confirmed scammer, global blacklist, automatic ban, or public post. Telegram proves the attributed forward origin, not intent or that the message was unsolicited. Hidden users, channels, and chat origins never become a user-ID claim. Raw content is kept locally for up to 30 days; minimal review metadata for up to 180 days. Configured operators review the queue privately with /forwarded.',
+      `Forward a suspicious DM here in a private chat. It is saved locally with a reference, not confirmed, not a global blacklist, and no automatic ban, public post, or graph write happens. A forward shows the attributed origin, not intent or that the message was unsolicited; hidden senders stay content-only. Raw content is kept up to 30 days and minimal review metadata up to 180 days, with no external sharing by default. ${reviewerConfigured ? 'Configured operators can review the private queue.' : 'No operator reviewer is configured right now, so a saved report may expire without review.'}`,
       '',
       'Commands',
       '',
@@ -4123,7 +4124,6 @@ export class TelegramShieldBot {
           duplicate: true,
           assessment: precheck.report?.assessment || {},
           origin,
-          limits: FORWARDED_REPORT_LIMITS,
           reviewerConfigured
         }), { reply_to_message_id: message.message_id, disable_web_page_preview: true });
         try { this.store.incrementMetric?.('forwarded_reports_duplicate'); } catch {}
@@ -4204,7 +4204,6 @@ export class TelegramShieldBot {
           duplicate: true,
           assessment: existingAssessment,
           origin,
-          limits: FORWARDED_REPORT_LIMITS,
           reviewerConfigured
         }), { reply_to_message_id: message.message_id, disable_web_page_preview: true });
         try { this.store.incrementMetric?.('forwarded_reports_duplicate'); } catch {}
@@ -4256,7 +4255,6 @@ export class TelegramShieldBot {
       reportId: admission.reportId,
       assessment,
       origin,
-      limits: FORWARDED_REPORT_LIMITS,
       reviewerConfigured
     }), { reply_to_message_id: message.message_id, disable_web_page_preview: true });
     try { this.store.incrementMetric?.('forwarded_reports_accepted'); } catch {}

@@ -3,7 +3,9 @@
 Status: deployed on `main` on 2026-11-15. The reviewed feature was implemented
 in `feat/forwarded-dm-reporting-20261114` at `73780c4` on base
 `8c476b21521cd718f5b2c8af6220f962c6edcde3` and integrated for deployment as
-`d21591f`. It is not a public or collective-knowledge release.
+`d21591f`. A follow-up receipt and assessment refinement on
+`feat/forwarded-report-receipts-20261115` is local-only and **not deployed**. It
+is not a public or collective-knowledge release.
 
 ## What it does
 
@@ -15,7 +17,7 @@ chat. The bot:
 3. assesses bounded text/caption content deterministically;
 4. checks exact-identity previously reviewed evidence when a user ID is
    attributable, with an explicit outage state;
-5. returns a private assessment and reference;
+5. returns a short private receipt with a reference;
 6. stores a private provisional suspected-report queue entry, subject to
    atomic abuse bounds.
 
@@ -24,7 +26,28 @@ delete, notify the accused, call an LLM, download media, fetch links, write DKG,
 queue federation, publish a public record, expose a skill record, or grant
 creator/publication authority.
 
-“Added to the list” means the private provisional queue described here.
+“Added to the list” means the private provisional queue described here. The
+report is remembered locally under the retention limits below, not in an
+indefinite global profile.
+
+## Receipt
+
+The submitter gets a short, friendly receipt: thanks, the saved reference, one
+plain-language assessment, a short identity limitation when Telegram did not
+provide a verifiable account, the current review status, and a pointer to Help
+for privacy and limits. It does not include a score, factor inventory, reporter
+history, a legal paragraph, or a promise that a human will review it.
+
+Typical hidden-sender receipt for a trading solicitation:
+
+```text
+Thanks for flagging this. Your report is saved as fwd_c2fda40808c31a75. This looks like a trading solicitation worth checking, though it is not confirmed fraud. Telegram hid the sender's identity, so this report is linked to the message, not an account. No reviewer is configured yet, so it may not be reviewed. Privacy and limits are in the bot Help menu.
+```
+
+“Saved” means the private row exists. It is distinct from “confirmed scam”.
+When a trusted user origin exists, the receipt says Telegram linked the forward
+to that numeric user ID and that intent is not proven. Hidden senders remain
+content-only; the bot never turns the display name into an account claim.
 
 ## Telegram identity rules
 
@@ -47,7 +70,8 @@ clients send `forward_origin`; legacy support is conservative compatibility.
 A forwarded message proves only the attributed forward origin. It does not
 prove that the message was unsolicited, that the reporter received it as
 claimed, that the whole conversation is represented, or that the author
-intended fraud. The receipt says this explicitly.
+intended fraud. The short receipt gives a one-line identity limitation; Help
+and this document explain why the forward is evidence rather than proof.
 
 Self-forwards, bot origins, media-only forwards, and forwards without
 text/caption do not create queue entries. Embedded commands such as `/appeal`
@@ -67,6 +91,11 @@ No LLM is called. Inputs are:
 - newline/entity URL text only as local content (never fetched);
 - a warning/quotation guard that caps a content score at 35 for explicit
   warnings or quoted examples;
+- a conservative trading-solicitation indicator: forex/FX/expert-advisor/
+  trading-automation/EA context plus a direct offer or reply request, ignored
+  in warning or quotation context. An investor (read-only) password offered
+  for checking is noted as an offer, never as a request for the recipient's
+  credentials, and never as proof of fraud;
 - exact-identity prior reviewed evidence, only for an attributable user ID;
 - prior locally **substantiated** forwarded reports for the same target,
   capped, with an explicit “independence unverified” caveat;
@@ -147,6 +176,11 @@ create durable events or unbounded responses.
 - assessment JSON with codes/counts/bounded reasons, no raw content;
 - status, reviewer ID, bounded review reason, timestamps, retention times.
 
+This is local, bounded memory of the submitted message, not a global actor
+profile. Hidden or unverifiable senders have no target row and never become a
+watchlist entry. Duplicate forwarding of the same source and content returns
+the original reference instead of adding another independent report.
+
 `forwarded_report_admissions` contains a rolling 24-hour ledger of accepted
 report IDs with submitter, target, and admission time. It is pruned with normal
 intake and bounds all quota scans.
@@ -175,7 +209,10 @@ Reviewer scope is deliberately narrow: a user in `TRACABOT_BOT_OWNER_IDS` /
 `TRACABOT_BOT_OWNER_ID`, acting in a private chat with the bot. Group admins,
 random DM senders, creator-curator credentials, skill tokens, and global
 publication flags do not inherit authority over a forwarded DM with no group
-subject. If no bot owner is configured, no one can review.
+subject. If no bot owner is configured, no one can review. At the time of this
+receipt refinement the running deployment has no configured operator ID, so the
+receipt says review may not happen. This source change does not invent one;
+configure `TRACABOT_BOT_OWNER_IDS` before advertising operator review.
 
 Commands:
 
@@ -232,27 +269,31 @@ for any actual local enforcement that exists separately.
 
 ## Test evidence
 
-Focused suite: `test/forwarded-report.test.js` (15 tests) covers origin
-attribution, hidden/channel/chat/conflict cases, legacy fallback, embedded
-commands, self/bot/media-only handling, group isolation, duplicate idempotence,
-restart persistence, burst/target/global/queue bounds, storage failure,
-deterministic malicious/benign/link-only/outage/withdrawn assessment, bounded
-reliability and reversal, reviewer authority/exact-once/expiry, fail-closed
-promotion/public/DKG behavior, retention, and existing private-report
-restriction.
+Focused suite: `test/forwarded-report.test.js` (19 tests) covers origin
+attribution, hidden/channel/chat/conflict cases, hidden-origin durable
+persistence, legacy fallback, embedded commands, self/bot/media-only handling,
+group isolation, duplicate idempotence, restart persistence, burst/target/
+global/queue bounds, storage failure, deterministic malicious/benign/link-only/
+outage/withdrawn assessment, the trading-solicitation and investor-password
+offer/request cases, concise grateful receipts, honest reviewer-unavailable
+copy, Help privacy/retention, bounded reliability and reversal, reviewer
+authority/exact-once/expiry, fail-closed promotion/public/DKG behavior,
+retention, and existing private-report restriction.
 
 The full suite and command smoke test are run on the exact integrated commit
 before deployment. Test counts are evidence snapshots; they do not prove a real
 Telegram forward or a live reviewer decision.
 
-Verified on the deployment tree on 2026-11-15:
+Verified on the refinement branch tree on 2026-11-15 (baseline deployment
+snapshot was 15 focused / 644 full):
 
 ```text
-node --test test/forwarded-report.test.js   # 15 pass, 0 fail
-npm test                                    # 644 pass, 0 fail
+node --test test/forwarded-report.test.js   # 19 pass, 0 fail
+node --test test/scam-analyzer.test.js      # 14 pass, 0 fail
+npm test                                    # 649 pass, 0 fail
 npm run test:commands                       # exit 0, synthetic forwarded flow
 npm run audit:production                    # 0 vulnerabilities
-npm pack --dry-run                          # includes this document, no private files
+npm pack --dry-run                          # 77 files, includes this document
 node --check <changed JS>                   # pass
 git diff --check                            # pass
 ```
@@ -263,6 +304,11 @@ The feature is loaded by the existing `tracabot.service` from the canonical
 checkout. The schema change is additive (`CREATE TABLE IF NOT EXISTS`), so a
 rollback to the prior source revision leaves the new optional tables unused.
 A consistent SQLite backup was taken before the source update.
+
+The `feat/forwarded-report-receipts-20261115` refinement is **not deployed**.
+It changes receipt wording, adds the bounded trading-solicitation indicator and
+word-boundary urgency matching, and updates Help/docs. Do not restart the live
+service or present it as active until a separate deployment decision.
 
 Intake and private receipts need no new environment variable. The `/forwarded`
 review command additionally needs at least one Telegram operator ID in
