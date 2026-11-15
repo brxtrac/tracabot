@@ -88,13 +88,16 @@ ban - Admin: optional ban command; normal admin bans are logged automatically
 mute - Admin: mute a replied or mentioned user for a duration
 appeal - Private: appeal your own ban and review your local cases
 appeals - Admin: review pending ban appeals for chats you moderate
+forwarded - Private operator: review forwarded DM reports
 controls - Private: current-admin protection controls and auto-ban overrides
 status - Private: capability, coverage, and mode summary for groups you administer
 ```
 
-8. Invite the bot to the target Telegram group and grant it **admin rights** (at minimum: Delete Messages, Restrict Users, Ban Users). This admin setup is also what enables automatic native ban logging; no per-ban command is required.
+8. Decide whether the private forwarded-DM queue is enabled for this deployment. It needs no new environment variable, but review requires at least one configured `TRACABOT_BOT_OWNER_IDS` entry. Users forward a suspicious DM to the bot in private chat; they do not need a command. The bot returns a deterministic assessment and private reference and stores a provisional queue entry, not a confirmed scammer or global blacklist. Hidden users, channels, chat origins, and media-only forwards cannot become user-ID claims or be downloaded. Raw content is local for up to 30 days; review metadata for up to 180 days. Operators review with `/forwarded`. This feature is present in the isolated feature branch and is not deployed by this guide revision; confirm the running revision before telling users it is active.
 
-9. Choose the message-visibility setting. In BotFather, `/setprivacy` → select the bot → **Disable** to request broader ordinary-message delivery. Existing observer memberships may require removing and re-adding the bot before that setting takes effect, so do not treat it as proof of effective coverage. If privacy stays enabled, the bot still receives commands, mentions, replies, and service messages such as joins, but not every ordinary message. Adding the bot as an administrator also gives it ordinary-message visibility under Telegram's admin semantics. Delete actions require Telegram's explicit `can_delete_messages=true`; an absent or false value is denied (creator is the exception).
+9. Invite the bot to the target Telegram group and grant it **admin rights** (at minimum: Delete Messages, Restrict Users, Ban Users). This admin setup is also what enables automatic native ban logging; no per-ban command is required.
+
+10. Choose the message-visibility setting. In BotFather, `/setprivacy` → select the bot → **Disable** to request broader ordinary-message delivery. Existing observer memberships may require removing and re-adding the bot before that setting takes effect, so do not treat it as proof of effective coverage. If privacy stays enabled, the bot still receives commands, mentions, replies, and service messages such as joins, but not every ordinary message. Adding the bot as an administrator also gives it ordinary-message visibility under Telegram's admin semantics. Delete actions require Telegram's explicit `can_delete_messages=true`; an absent or false value is denied (creator is the exception).
 
 Effective mode is detected per group from live `getChatMember`, never from `.env` or a desired policy. Tell the operator plainly:
 

@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { canonicalizeMessageText, detectGamblingPromotion } from './message-patterns.js';
 import {
   CLAIM_LEVELS,
+  isLocalOnlyEventType,
   publicBanContextCategory,
   publicBanContextSeverity,
   publicBehaviorFlags,
@@ -693,6 +694,15 @@ export class DkgClient {
   }
 
   async writeEvent(event) {
+    if (isLocalOnlyEventType(event?.event_type)) {
+      return {
+        mode: 'local-only',
+        output: 'Provisional private intake events are never written to DKG',
+        skipped: true,
+        reason: 'local_only_provisional_report',
+        eventId: event.id
+      };
+    }
     if (sharingDenied(event)) throw new Error('DKG shared write blocked by explicit privacy denial');
     if (this.config.dkgWrites === false) {
       return {

@@ -5,7 +5,7 @@ import { EventStore } from './store.js';
 import { loadConfig, validateDkgPseudonymKey } from './config.js';
 import { combineRisk } from './risk-engine.js';
 import { LlmClient } from './llm-client.js';
-import { EVIDENCE_POLICY_VERSION, evaluateEvidence, sharingDeniedInLineage } from './evidence-policy.js';
+import { EVIDENCE_POLICY_VERSION, evaluateEvidence, isLocalOnlyEventType, sharingDeniedInLineage } from './evidence-policy.js';
 import { resolveReviewTarget } from './review-target.js';
 
 function actorAliases(user = {}) {
@@ -147,6 +147,7 @@ export class TracabotSkillService {
       || String(item.chat?.id || '') === String(chatId)
       || String(item.payload?.target_chat_id || '') === String(chatId);
     const event = this.store.all().find((item) => inScope(item)
+      && !isLocalOnlyEventType(item.event_type)
       && (item.id === eventId || item.payload?.target_event_id === eventId || item.payload?.report_event_id === eventId));
     if (!event) return { tool: 'explain_event', found: false, eventId };
     return {
@@ -166,7 +167,8 @@ export class TracabotSkillService {
   }
 
   getDigest() {
-    const events = this.store.all().filter((event) => Date.now() - Date.parse(event.timestamp || '') <= 24 * 60 * 60 * 1000);
+    const events = this.store.all().filter((event) => !isLocalOnlyEventType(event.event_type))
+      .filter((event) => Date.now() - Date.parse(event.timestamp || '') <= 24 * 60 * 60 * 1000);
     const count = (types) => events.filter((event) => types.includes(event.event_type)).length;
     return {
       tool: 'get_digest',

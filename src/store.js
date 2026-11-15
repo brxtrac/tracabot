@@ -104,11 +104,45 @@ export class EventStore {
         status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL, review_started_at TEXT, error TEXT
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS forwarded_reports (
+        report_id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL UNIQUE,
+        submitter_id TEXT NOT NULL,
+        target_user_id TEXT NOT NULL DEFAULT '',
+        origin_type TEXT NOT NULL,
+        origin_ref TEXT NOT NULL DEFAULT '',
+        origin_date INTEGER NOT NULL DEFAULT 0,
+        content_fingerprint TEXT NOT NULL,
+        content_text TEXT NOT NULL DEFAULT '',
+        content_truncated INTEGER NOT NULL DEFAULT 0,
+        assessment_json TEXT NOT NULL CHECK (json_valid(assessment_json)),
+        status TEXT NOT NULL,
+        reviewer_id TEXT NOT NULL DEFAULT '',
+        review_reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        content_expires_at TEXT NOT NULL,
+        metadata_expires_at TEXT NOT NULL,
+        reviewed_at TEXT,
+        reversed_at TEXT
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS forwarded_reports_status_created ON forwarded_reports(status, created_at);
+      CREATE INDEX IF NOT EXISTS forwarded_reports_submitter_status ON forwarded_reports(submitter_id, status);
+      CREATE INDEX IF NOT EXISTS forwarded_reports_target_status ON forwarded_reports(target_user_id, status);
+      CREATE TABLE IF NOT EXISTS forwarded_report_admissions (
+        report_id TEXT PRIMARY KEY,
+        submitter_id TEXT NOT NULL,
+        target_user_id TEXT NOT NULL DEFAULT '',
+        admitted_at TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS forwarded_report_admissions_submitter ON forwarded_report_admissions(submitter_id, admitted_at);
+      CREATE INDEX IF NOT EXISTS forwarded_report_admissions_target ON forwarded_report_admissions(target_user_id, admitted_at);
+      CREATE INDEX IF NOT EXISTS forwarded_report_admissions_time ON forwarded_report_admissions(admitted_at);
     `);
     this.migrateSchema();
     this.insertEvent = this.db.prepare('INSERT OR IGNORE INTO events (id, event_type, timestamp, dedupe_key, source_update_id, body) VALUES (?, ?, ?, ?, ?, ?)');
     this.importLegacy();
     this.maybePruneExpiredContext({ force: true });
+    this.pruneForwardedReports();
   }
 
   migrateSchema() {
@@ -362,6 +396,360 @@ export class EventStore {
 
   releaseCooldown(key) {
     this.db.prepare("DELETE FROM cooldowns WHERE cooldown_key=? AND status='reserved'").run(key);
+  }
+
+  forwardReportRow(row = null) {
+    if (!row) return null;
+    return {
+      report_id: row.report_id,
+      fingerprint: row.fingerprint,
+      submitter_id: row.submitter_id,
+      target_user_id: row.target_user_id,
+      origin_type: row.origin_type,
+      origin_ref: row.origin_ref,
+      origin_date: Number(row.origin_date || 0),
+      content_fingerprint: row.content_fingerprint,
+      content_text: row.content_text,
+      content_truncated: row.content_truncated === 1,
+      assessment: row.assessment_json ? JSON.parse(row.assessment_json) : {},
+      status: row.status,
+      reviewer_id: row.reviewer_id,
+      review_reason: row.review_reason,
+      created_at: row.created_at,
+      content_expires_at: row.content_expires_at,
+      metadata_expires_at: row.metadata_expires_at,
+      reviewed_at: row.reviewed_at || '',
+      reversed_at: row.reversed_at || ''
+    };
+  }
+
+  pruneForwardedReports({ now = Date.now(), inTransaction = false } = {}) {
+    const run = () => {
+      const nowIso = new Date(now).toISOString();
+      const expired = this.db.prepare("UPDATE forwarded_reports SET status='expired' WHERE status='pending' AND content_expires_at <= ?").run(nowIso);
+      const redacted = this.db.prepare("UPDATE forwarded_reports SET content_text='', content_truncated=0 WHERE content_text <> '' AND content_expires_at <= ?").run(nowIso);
+      const removed = this.db.prepare('DELETE FROM forwarded_reports WHERE metadata_expires_at <= ?').run(nowIso);
+      const admissions = this.db.prepare('DELETE FROM forwarded_report_admissions WHERE admitted_at < ?')
+        .run(new Date(now - 24 * 60 * 60 * 1000).toISOString());
+      return {
+        expired: Number(expired.changes || 0),
+        redacted: Number(redacted.changes || 0),
+        removed: Number(removed.changes || 0),
+        admissionsRemoved: Number(admissions.changes || 0)
+      };
+    };
+    if (inTransaction) return run();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = run();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  precheckForwardedReport({ fingerprint = '', submitterId = '', targetUserId = '', limits = {}, now = Date.now() } = {}) {
+    const settings = {
+      burstWindowMs: 10 * 60 * 1000,
+      burstMax: 3,
+      submitterDailyMax: 10,
+      targetDailyMax: 5,
+      globalDailyMax: 100,
+      pendingMax: 200,
+      ...limits
+    };
+    const dayMs = 24 * 60 * 60 * 1000;
+    const existing = fingerprint
+      ? this.db.prepare('SELECT * FROM forwarded_reports WHERE fingerprint = ?').get(fingerprint)
+      : null;
+    if (existing) {
+      return { allowed: false, duplicate: true, reason: 'duplicate', reportId: existing.report_id, report: this.forwardReportRow(existing) };
+    }
+    const pending = Number(this.db.prepare("SELECT count(*) AS n FROM forwarded_reports WHERE status='pending' AND content_expires_at > ?")
+      .get(new Date(now).toISOString()).n || 0);
+    if (pending >= settings.pendingMax) {
+      return { allowed: false, duplicate: false, reason: 'queue_full', retryAfterMs: 60 * 60 * 1000 };
+    }
+    const buckets = [
+      {
+        reason: 'submitter_burst',
+        windowMs: settings.burstWindowMs,
+        max: settings.burstMax,
+        count: () => Number(this.db.prepare('SELECT count(*) AS n FROM forwarded_report_admissions WHERE submitter_id = ? AND admitted_at > ?')
+          .get(String(submitterId), new Date(now - settings.burstWindowMs).toISOString()).n || 0),
+        earliest: () => this.db.prepare('SELECT MIN(admitted_at) AS first FROM forwarded_report_admissions WHERE submitter_id = ? AND admitted_at > ?')
+          .get(String(submitterId), new Date(now - settings.burstWindowMs).toISOString())?.first
+      },
+      {
+        reason: 'submitter_daily',
+        windowMs: dayMs,
+        max: settings.submitterDailyMax,
+        count: () => Number(this.db.prepare('SELECT count(*) AS n FROM forwarded_report_admissions WHERE submitter_id = ? AND admitted_at > ?')
+          .get(String(submitterId), new Date(now - dayMs).toISOString()).n || 0),
+        earliest: () => this.db.prepare('SELECT MIN(admitted_at) AS first FROM forwarded_report_admissions WHERE submitter_id = ? AND admitted_at > ?')
+          .get(String(submitterId), new Date(now - dayMs).toISOString())?.first
+      },
+      {
+        reason: 'global_daily',
+        windowMs: dayMs,
+        max: settings.globalDailyMax,
+        count: () => Number(this.db.prepare('SELECT count(*) AS n FROM forwarded_report_admissions WHERE admitted_at > ?')
+          .get(new Date(now - dayMs).toISOString()).n || 0),
+        earliest: () => this.db.prepare('SELECT MIN(admitted_at) AS first FROM forwarded_report_admissions WHERE admitted_at > ?')
+          .get(new Date(now - dayMs).toISOString())?.first
+      }
+    ];
+    if (targetUserId) {
+      buckets.push({
+        reason: 'target_daily',
+        windowMs: dayMs,
+        max: settings.targetDailyMax,
+        count: () => Number(this.db.prepare('SELECT count(*) AS n FROM forwarded_report_admissions WHERE target_user_id = ? AND admitted_at > ?')
+          .get(String(targetUserId), new Date(now - dayMs).toISOString()).n || 0),
+        earliest: () => this.db.prepare('SELECT MIN(admitted_at) AS first FROM forwarded_report_admissions WHERE target_user_id = ? AND admitted_at > ?')
+          .get(String(targetUserId), new Date(now - dayMs).toISOString())?.first
+      });
+    }
+    for (const bucket of buckets) {
+      if (bucket.count() < bucket.max) continue;
+      const first = Date.parse(bucket.earliest() || '');
+      return {
+        allowed: false,
+        duplicate: false,
+        reason: bucket.reason,
+        retryAfterMs: Number.isFinite(first) ? Math.max(1000, first + bucket.windowMs - now) : bucket.windowMs
+      };
+    }
+    return { allowed: true, duplicate: false, reason: '', retryAfterMs: 0 };
+  }
+
+  admitForwardedReport({ report = {}, limits = {}, now = Date.now() } = {}) {
+    const settings = {
+      burstWindowMs: 10 * 60 * 1000,
+      burstMax: 3,
+      submitterDailyMax: 10,
+      targetDailyMax: 5,
+      globalDailyMax: 100,
+      pendingMax: 200,
+      maxContentChars: 4096,
+      rawContentTtlMs: 30 * 24 * 60 * 60 * 1000,
+      metadataTtlMs: 180 * 24 * 60 * 60 * 1000,
+      ...limits
+    };
+    const nowIso = new Date(now).toISOString();
+    const dayMs = 24 * 60 * 60 * 1000;
+    this.db.exec('BEGIN IMMEDIATE');
+    let committed = false;
+    try {
+      this.pruneForwardedReports({ now, inTransaction: true });
+      const existing = this.db.prepare('SELECT * FROM forwarded_reports WHERE fingerprint = ?').get(report.fingerprint);
+      if (existing) {
+        this.db.exec('COMMIT');
+        committed = true;
+        return { accepted: false, duplicate: true, reason: 'duplicate', reportId: existing.report_id, report: this.forwardReportRow(existing) };
+      }
+      const pending = Number(this.db.prepare("SELECT count(*) AS n FROM forwarded_reports WHERE status='pending'").get().n || 0);
+      if (pending >= settings.pendingMax) {
+        this.db.exec('COMMIT');
+        committed = true;
+        return { accepted: false, duplicate: false, reason: 'queue_full', retryAfterMs: 60 * 60 * 1000 };
+      }
+      const burstSince = new Date(now - settings.burstWindowMs).toISOString();
+      const daySince = new Date(now - dayMs).toISOString();
+      const buckets = [
+        {
+          reason: 'submitter_burst',
+          windowMs: settings.burstWindowMs,
+          max: settings.burstMax,
+          count: Number(this.db.prepare('SELECT count(*) AS n FROM forwarded_report_admissions WHERE submitter_id = ? AND admitted_at > ?')
+            .get(String(report.submitterId), burstSince).n || 0),
+          first: this.db.prepare('SELECT MIN(admitted_at) AS first FROM forwarded_report_admissions WHERE submitter_id = ? AND admitted_at > ?')
+            .get(String(report.submitterId), burstSince)?.first
+        },
+        {
+          reason: 'submitter_daily',
+          windowMs: dayMs,
+          max: settings.submitterDailyMax,
+          count: Number(this.db.prepare('SELECT count(*) AS n FROM forwarded_report_admissions WHERE submitter_id = ? AND admitted_at > ?')
+            .get(String(report.submitterId), daySince).n || 0),
+          first: this.db.prepare('SELECT MIN(admitted_at) AS first FROM forwarded_report_admissions WHERE submitter_id = ? AND admitted_at > ?')
+            .get(String(report.submitterId), daySince)?.first
+        },
+        {
+          reason: 'global_daily',
+          windowMs: dayMs,
+          max: settings.globalDailyMax,
+          count: Number(this.db.prepare('SELECT count(*) AS n FROM forwarded_report_admissions WHERE admitted_at > ?').get(daySince).n || 0),
+          first: this.db.prepare('SELECT MIN(admitted_at) AS first FROM forwarded_report_admissions WHERE admitted_at > ?').get(daySince)?.first
+        }
+      ];
+      if (report.targetUserId) {
+        buckets.push({
+          reason: 'target_daily',
+          windowMs: dayMs,
+          max: settings.targetDailyMax,
+          count: Number(this.db.prepare('SELECT count(*) AS n FROM forwarded_report_admissions WHERE target_user_id = ? AND admitted_at > ?')
+            .get(String(report.targetUserId), daySince).n || 0),
+          first: this.db.prepare('SELECT MIN(admitted_at) AS first FROM forwarded_report_admissions WHERE target_user_id = ? AND admitted_at > ?')
+            .get(String(report.targetUserId), daySince)?.first
+        });
+      }
+      for (const bucket of buckets) {
+        if (bucket.count < bucket.max) continue;
+        const first = Date.parse(bucket.first || '');
+        this.db.exec('COMMIT');
+        committed = true;
+        return {
+          accepted: false,
+          duplicate: false,
+          reason: bucket.reason,
+          retryAfterMs: Number.isFinite(first) ? Math.max(1000, first + bucket.windowMs - now) : bucket.windowMs
+        };
+      }
+      const contentExpiresAt = new Date(now + settings.rawContentTtlMs).toISOString();
+      const metadataExpiresAt = new Date(now + settings.metadataTtlMs).toISOString();
+      const inserted = this.db.prepare(`
+        INSERT INTO forwarded_reports (
+          report_id, fingerprint, submitter_id, target_user_id, origin_type, origin_ref, origin_date,
+          content_fingerprint, content_text, content_truncated, assessment_json, status,
+          created_at, content_expires_at, metadata_expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+      `).run(
+        report.reportId,
+        report.fingerprint,
+        String(report.submitterId),
+        String(report.targetUserId || ''),
+        String(report.originType || 'missing'),
+        String(report.originRef || ''),
+        Number(report.originDate || 0),
+        String(report.contentFingerprint || ''),
+        String(report.contentText || '').slice(0, settings.maxContentChars),
+        report.contentTruncated === true ? 1 : 0,
+        JSON.stringify(report.assessment || {}),
+        nowIso,
+        contentExpiresAt,
+        metadataExpiresAt
+      );
+      if (Number(inserted.changes || 0) !== 1) throw new Error('forwarded report insert was ignored');
+      this.db.prepare('INSERT INTO forwarded_report_admissions (report_id, submitter_id, target_user_id, admitted_at) VALUES (?, ?, ?, ?)')
+        .run(report.reportId, String(report.submitterId), String(report.targetUserId || ''), nowIso);
+      this.db.exec('COMMIT');
+      committed = true;
+      return {
+        accepted: true,
+        duplicate: false,
+        reason: '',
+        reportId: report.reportId,
+        status: 'pending',
+        contentExpiresAt,
+        metadataExpiresAt
+      };
+    } catch (error) {
+      if (!committed) this.db.exec('ROLLBACK');
+      return { accepted: false, duplicate: false, reason: 'storage_error', error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  getForwardedReport(reference = '') {
+    const value = String(reference || '').trim();
+    if (!value) return { found: false, ambiguous: false, report: null };
+    const exact = this.db.prepare('SELECT * FROM forwarded_reports WHERE report_id = ?').get(value);
+    if (exact) return { found: true, ambiguous: false, report: this.forwardReportRow(exact) };
+    if (!/^fwd_[a-f0-9]{4,}$/i.test(value)) return { found: false, ambiguous: false, report: null };
+    const rows = this.db.prepare('SELECT * FROM forwarded_reports WHERE report_id LIKE ? LIMIT 2').all(`${value}%`);
+    if (rows.length > 1) return { found: false, ambiguous: true, report: null };
+    return rows.length === 1
+      ? { found: true, ambiguous: false, report: this.forwardReportRow(rows[0]) }
+      : { found: false, ambiguous: false, report: null };
+  }
+
+  listForwardedReports({ status = 'pending', limit = 10 } = {}) {
+    const rows = this.db.prepare('SELECT * FROM forwarded_reports WHERE status = ? ORDER BY created_at DESC LIMIT ?')
+      .all(String(status), Math.max(1, Math.min(50, Number(limit) || 10)));
+    return rows.map((row) => this.forwardReportRow(row));
+  }
+
+  reviewedOutcomesForSubmitter(submitterId = '') {
+    const rows = this.db.prepare(`
+      SELECT status, count(*) AS n FROM forwarded_reports
+      WHERE submitter_id = ? AND status IN ('substantiated', 'unsubstantiated', 'false_report')
+      GROUP BY status
+    `).all(String(submitterId));
+    const counts = { substantiated: 0, unsubstantiated: 0, falseReports: 0 };
+    for (const row of rows) {
+      if (row.status === 'substantiated') counts.substantiated = Number(row.n || 0);
+      if (row.status === 'unsubstantiated') counts.unsubstantiated = Number(row.n || 0);
+      if (row.status === 'false_report') counts.falseReports = Number(row.n || 0);
+    }
+    return counts;
+  }
+
+  substantiatedReportsForTarget(targetUserId = '') {
+    if (!targetUserId) return 0;
+    return Number(this.db.prepare("SELECT count(*) AS n FROM forwarded_reports WHERE target_user_id = ? AND status = 'substantiated'")
+      .get(String(targetUserId)).n || 0);
+  }
+
+  decideForwardedReport({ reportId = '', decision = '', reviewerId = '', reason = '', now = Date.now() } = {}) {
+    const statuses = { substantiated: 'substantiated', unsubstantiated: 'unsubstantiated', false: 'false_report' };
+    const nextStatus = statuses[decision];
+    if (!nextStatus) return { ok: false, error: 'invalid_decision' };
+    const nowIso = new Date(now).toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT * FROM forwarded_reports WHERE report_id = ?').get(String(reportId));
+      if (!row) {
+        this.db.exec('COMMIT');
+        return { ok: false, error: 'not_found' };
+      }
+      if (row.status !== 'pending') {
+        this.db.exec('COMMIT');
+        return { ok: false, error: row.status === 'expired' ? 'expired' : 'already_reviewed', report: this.forwardReportRow(row) };
+      }
+      if (Date.parse(row.content_expires_at || '') <= now) {
+        this.db.prepare("UPDATE forwarded_reports SET status='expired', content_text='' WHERE report_id = ? AND status='pending'").run(String(reportId));
+        this.db.exec('COMMIT');
+        return { ok: false, error: 'expired' };
+      }
+      const update = this.db.prepare(`
+        UPDATE forwarded_reports SET status = ?, reviewer_id = ?, review_reason = ?, reviewed_at = ?
+        WHERE report_id = ? AND status = 'pending'
+      `).run(nextStatus, String(reviewerId), String(reason || '').slice(0, 500), nowIso, String(reportId));
+      if (Number(update.changes || 0) !== 1) throw new Error('forwarded report decision lost a race');
+      this.db.exec('COMMIT');
+      return { ok: true, priorStatus: 'pending', status: nextStatus, reportId: String(reportId) };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      return { ok: false, error: 'storage_error', detail: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  reverseForwardedReport({ reportId = '', reviewerId = '', reason = '', now = Date.now() } = {}) {
+    const nowIso = new Date(now).toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT * FROM forwarded_reports WHERE report_id = ?').get(String(reportId));
+      if (!row) {
+        this.db.exec('COMMIT');
+        return { ok: false, error: 'not_found' };
+      }
+      if (!['substantiated', 'unsubstantiated', 'false_report'].includes(row.status)) {
+        this.db.exec('COMMIT');
+        return { ok: false, error: row.status === 'reversed' ? 'already_reversed' : 'not_reviewed', report: this.forwardReportRow(row) };
+      }
+      const update = this.db.prepare(`
+        UPDATE forwarded_reports SET status = 'reversed', reviewer_id = ?, review_reason = ?, reversed_at = ?
+        WHERE report_id = ? AND status = ?
+      `).run(String(reviewerId), String(reason || '').slice(0, 500), nowIso, String(reportId), row.status);
+      if (Number(update.changes || 0) !== 1) throw new Error('forwarded report reversal lost a race');
+      this.db.exec('COMMIT');
+      return { ok: true, priorStatus: row.status, status: 'reversed', reportId: String(reportId) };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      return { ok: false, error: 'storage_error', detail: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   incrementMetric(name, amount = 1) {

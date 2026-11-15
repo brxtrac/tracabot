@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import {
   EVIDENCE_POLICY_VERSION,
   evaluateEvidence,
-  eventTargetKey
+  eventTargetKey,
+  isLocalOnlyEventType
 } from './evidence-policy.js';
 import { queueFederationSubmission } from './federation-client.js';
 
@@ -167,6 +168,7 @@ export async function promoteEligibleEvidence({
   const history = (events || store.all()).slice();
   const candidates = history
     .filter((event) => event?.id && event.event_type)
+    .filter((event) => !isLocalOnlyEventType(event.event_type))
     .filter((event) => event.payload?.provenance !== 'automatic_evidence_policy')
     .filter((event) => !contextSharingDenied(event, config))
     .filter((event) => {

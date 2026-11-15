@@ -367,6 +367,25 @@ test('skill service query_campaigns returns campaign roots and indicators', () =
   assert.deepEqual(result.campaigns[0].patterns, ['wallet-drain']);
 });
 
+test('skill surface excludes provisional forwarded reports', async () => {
+  const { service } = makeService();
+  service.store.append({
+    id: 'fwd-event',
+    event_type: 'forwarded_report_submitted',
+    timestamp: new Date().toISOString(),
+    chat: { id: 1, type: 'private' },
+    user: { id: '5001' },
+    local_only: true,
+    payload: { report_id: 'fwd_test', provisional: true, local_only: true, privacy_opt_out: true, evidence: ['private forwarded report'] }
+  });
+  assert.equal(service.explainEvent({ eventId: 'fwd-event' }).found, false);
+  assert.equal(service.getDigest().totalEvents, 0);
+  await assert.rejects(
+    () => service.reviewEvent({ eventId: 'fwd-event', decision: 'uphold', actorUsername: 'admin', writeToken: 'test-write-token' }),
+    /not a genuine fraud finding/
+  );
+});
+
 test('tracabot-skill CLI returns JSON and rejects unknown tools', async () => {
   const env = {
     ...process.env,

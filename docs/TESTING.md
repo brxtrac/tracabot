@@ -37,6 +37,16 @@ npm run demo
 
 Set `TRACABOT_TEST_MODE=true` in `.env` if you want to prevent accidental production writes while exploring configuration.
 
+## Forwarded DM Reports
+
+`node --test test/forwarded-report.test.js` covers private forwarded-DM
+intake, current and legacy Telegram origin parsing, unattributable origins,
+embedded-command safety, duplicate/quota/queue bounds, storage failure,
+deterministic assessment, bounded reporter reliability, operator review and
+reversal, retention, and fail-closed public/promotion/DKG behavior. Fixtures
+are synthetic; no real victim, scammer, ban, live message, or graph write is
+used. The feature is test-verified in an isolated branch, not deployed.
+
 ## Command Loop Smoke Test
 
 Use this to exercise the Telegram command flow in a controlled command-loop harness:

@@ -28,6 +28,17 @@ import { analyzeBanContext, BAN_CONTEXT_LIMITS, emptyBanContext } from './ban-co
 import { evaluateJoinProtection, PROTECTION_POLICY_VERSION, protectionSummary } from './protection-policy.js';
 import { fetchCreatorAttestation } from './creator-attestation.js';
 import { flushFederationQueue } from './federation-client.js';
+import {
+  FORWARDED_REPORT_LIMITS,
+  assessForwardedReport,
+  formatForwardedDenial,
+  formatForwardedReceipt,
+  formatForwardedReviewDetail,
+  forwardedContent,
+  forwardedFingerprint,
+  parseForwardedOrigin,
+  reliabilityFromOutcomes
+} from './forwarded-report.js';
 import { resolveReviewTarget } from './review-target.js';
 import {
   GROUP_MODE_ADMIN,
@@ -54,6 +65,7 @@ export const TELEGRAM_COMMANDS = [
   { command: 'mute', description: 'Admin: mute a replied or mentioned user for a duration' },
   { command: 'appeal', description: 'Private: appeal your own ban and review your local cases' },
   { command: 'appeals', description: 'Admin: review pending ban appeals for chats you moderate' },
+  { command: 'forwarded', description: 'Private operator: review forwarded DM reports' },
   { command: 'controls', description: 'Private: current-admin protection controls and auto-ban overrides' },
   { command: 'status', description: 'Private: capability, coverage, and mode summary for groups you administer' }
 ];
@@ -677,6 +689,7 @@ export class TelegramShieldBot {
     this.conversationHistory = new Map();
     this.lastBotReplyByThread = new Map();
     this.lastPendingReviewNoticeAt = new Map(); // chatId -> timestamp for throttled review notices
+    this.forwardedNoticeAt = new Map(); // bounded submitter notice throttle
     this.skillService = null;
     this.seenChats = new Map();
     this.observedUserMessages = new Map();
@@ -1642,7 +1655,7 @@ export class TelegramShieldBot {
 
   async rejectNonOwnerPrivateReport(message) {
     if (message.chat?.type !== 'private' || this.isPrivateOwnerMessage(message)) return false;
-    await this.send(message.chat.id, '⚠️ Private reports are restricted to bot owner. Use /report in the group, or ask group admins to review.', { reply_to_message_id: message.message_id, private: true });
+    await this.send(message.chat.id, '⚠️ Private /report and /scan are restricted to the bot operator. To report a suspicious DM, forward that DM to this private chat; it gets a private assessment and a provisional queue entry, not an automatic ban.', { reply_to_message_id: message.message_id, private: true });
     return true;
   }
 
@@ -1752,12 +1765,17 @@ export class TelegramShieldBot {
       '',
       'Banned users can start a private chat with TRACaBot and send /appeal. The bot looks up only that Telegram account’s own locally stored ban cases, then asks an admin of the affected group to uphold or overturn. Telegram does not allow bots to send the first private message, so the user must start the chat. A local overturn records a correction and asks Telegram to unban; it never edits the creator-curator global record.',
       '',
+      'Forwarded DM reports',
+      '',
+      'Forward a suspicious DM to this bot in a private chat. TRACaBot gives a deterministic assessment and reference, then stores a private provisional suspected-report queue entry. It is not a confirmed scammer, global blacklist, automatic ban, or public post. Telegram proves the attributed forward origin, not intent or that the message was unsolicited. Hidden users, channels, and chat origins never become a user-ID claim. Raw content is kept locally for up to 30 days; minimal review metadata for up to 180 days. Configured operators review the queue privately with /forwarded.',
+      '',
       'Commands',
       '',
       '/start - open the TRACaBot Agent menu. In private chat it includes Protection controls, Status, Recent automatic bans, and Appeals for groups where you are a current admin.',
       '/scan - check a user, wallet, link, or replied message for scam risk. Best used as a reply to the exact message or user.',
       '/appeal - private only; list your own ban cases or submit one with /appeal <case> <reason>.',
       '/appeals - private admin review; only current admins of the affected group see pending appeals.',
+      '/forwarded - private configured-operator review of forwarded DM reports. Decisions are local and never create global findings.',
       '/controls - private only; current-admin keyboard to pause future join removals, resume, and review/override recent automatic join bans.',
       '/status - private only; effective mode, exact Telegram rights, message visibility, and explicit coverage limits for groups where you are a current admin.',
       '',
@@ -4049,6 +4067,394 @@ export class TelegramShieldBot {
     };
   }
 
+  isForwardedReportCandidate(message = {}) {
+    const hasOrigin = Boolean(message.forward_origin || message.forward_from || message.forward_from_chat || message.forward_sender_name);
+    return message.chat?.type === 'private' && Boolean(message.from) && hasOrigin;
+  }
+
+  forwardedNoticeAllowed(submitterId = '', now = Date.now()) {
+    const key = String(submitterId || 'unknown');
+    const previous = this.forwardedNoticeAt.get(key) || 0;
+    if (now - previous < FORWARDED_REPORT_LIMITS.noticeWindowMs) return false;
+    this.forwardedNoticeAt.delete(key);
+    this.forwardedNoticeAt.set(key, now);
+    while (this.forwardedNoticeAt.size > 500) {
+      this.forwardedNoticeAt.delete(this.forwardedNoticeAt.keys().next().value);
+    }
+    return true;
+  }
+
+  async handleForwardedReport(message = {}) {
+    const now = Date.now();
+    const submitterId = String(message.from?.id || '');
+    if (!submitterId || message.from?.is_bot === true || message.sender_chat) {
+      if (submitterId && this.forwardedNoticeAllowed(submitterId, now)) {
+        await this.send(message.chat.id, formatForwardedDenial('unsupported'), { reply_to_message_id: message.message_id });
+      }
+      return null;
+    }
+    const reviewerConfigured = Boolean(this.config.botOwnerIds?.size);
+    const content = forwardedContent(message);
+    const origin = parseForwardedOrigin(message, submitterId);
+    if (origin.selfForward || origin.botOrigin || !content.text) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        const reason = origin.selfForward ? 'self_forward' : origin.botOrigin ? 'bot_origin' : 'unsupported';
+        await this.send(message.chat.id, formatForwardedDenial(reason), { reply_to_message_id: message.message_id });
+      }
+      return null;
+    }
+    const fingerprint = forwardedFingerprint({ origin, content: content.text, submitterId });
+    let precheck;
+    try {
+      precheck = this.store.precheckForwardedReport({
+        fingerprint: fingerprint.fingerprint,
+        submitterId,
+        targetUserId: origin.attributable ? origin.target.id : '',
+        limits: FORWARDED_REPORT_LIMITS,
+        now
+      });
+    } catch {
+      precheck = { allowed: false, duplicate: false, reason: 'storage_error' };
+    }
+    if (precheck?.duplicate) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        await this.send(message.chat.id, formatForwardedReceipt({
+          reportId: precheck.reportId,
+          duplicate: true,
+          assessment: precheck.report?.assessment || {},
+          origin,
+          limits: FORWARDED_REPORT_LIMITS,
+          reviewerConfigured
+        }), { reply_to_message_id: message.message_id, disable_web_page_preview: true });
+        try { this.store.incrementMetric?.('forwarded_reports_duplicate'); } catch {}
+      }
+      return precheck.report || null;
+    }
+    if (!precheck?.allowed) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        await this.send(message.chat.id, formatForwardedDenial(precheck?.reason || 'storage_error', precheck?.retryAfterMs), { reply_to_message_id: message.message_id });
+        try { this.store.incrementMetric?.(`forwarded_reports_rejected_${precheck?.reason || 'storage_error'}`); } catch {}
+      }
+      return null;
+    }
+    let analysis;
+    try {
+      analysis = this.analyzer({ text: content.text, user: origin.target || {}, globalIntel: null });
+    } catch {
+      analysis = { confidence: 0, scam_type: 'unknown', evidence: [] };
+    }
+    let priorEvidence = [];
+    let priorEvidenceLookup = origin.attributable ? 'unavailable' : 'not_checked';
+    if (origin.attributable && typeof this.dkg.queryProtectionEvidence === 'function') {
+      try {
+        const result = await this.dkg.queryProtectionEvidence({ userId: origin.target.id });
+        if (result?.ok) {
+          priorEvidence = result.evidence || [];
+          priorEvidenceLookup = result.complete === false ? 'partial' : 'available';
+        } else priorEvidenceLookup = 'unavailable';
+      } catch {
+        priorEvidenceLookup = 'unavailable';
+      }
+    }
+    let reliability = reliabilityFromOutcomes({});
+    let corroboration = 0;
+    try {
+      reliability = reliabilityFromOutcomes(this.store.reviewedOutcomesForSubmitter?.(submitterId) || {});
+      corroboration = origin.attributable ? Number(this.store.substantiatedReportsForTarget?.(origin.target.id) || 0) : 0;
+    } catch {
+      reliability = reliabilityFromOutcomes({});
+      corroboration = 0;
+    }
+    const assessment = assessForwardedReport({
+      origin,
+      content: content.text,
+      analysis,
+      priorEvidence,
+      priorEvidenceLookup,
+      corroboration,
+      reliability
+    });
+    let admission;
+    try {
+      admission = this.store.admitForwardedReport({
+        report: {
+          reportId: fingerprint.reportId,
+          fingerprint: fingerprint.fingerprint,
+          submitterId,
+          targetUserId: origin.attributable ? origin.target.id : '',
+          originType: origin.originType,
+          originRef: origin.originRef,
+          originDate: origin.originDate,
+          contentFingerprint: fingerprint.contentFingerprint,
+          contentText: content.text,
+          contentTruncated: content.truncated,
+          assessment
+        },
+        limits: FORWARDED_REPORT_LIMITS,
+        now
+      });
+    } catch {
+      admission = { accepted: false, duplicate: false, reason: 'storage_error' };
+    }
+    if (!admission.accepted && admission.duplicate) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        const existingAssessment = admission.report?.assessment || assessment;
+        await this.send(message.chat.id, formatForwardedReceipt({
+          reportId: admission.reportId,
+          duplicate: true,
+          assessment: existingAssessment,
+          origin,
+          limits: FORWARDED_REPORT_LIMITS,
+          reviewerConfigured
+        }), { reply_to_message_id: message.message_id, disable_web_page_preview: true });
+        try { this.store.incrementMetric?.('forwarded_reports_duplicate'); } catch {}
+      }
+      return admission.report || null;
+    }
+    if (!admission.accepted) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        await this.send(message.chat.id, formatForwardedDenial(admission.reason, admission.retryAfterMs), { reply_to_message_id: message.message_id });
+        try { this.store.incrementMetric?.(`forwarded_reports_rejected_${admission.reason || 'unknown'}`); } catch {}
+      }
+      return null;
+    }
+    const target = origin.attributable ? { ...origin.target } : null;
+    try {
+      await this.record('forwarded_report_submitted', message, {
+        report_id: admission.reportId,
+        target,
+        target_key: target ? targetKey(target) : '',
+        target_user_id: target?.id || '',
+        origin_type: origin.originType,
+        attribution: origin.attributable ? 'telegram_user_origin' : 'unattributable',
+        assessment_label: assessment.label,
+        assessment_score: assessment.score,
+        content_indicators: assessment.indicators,
+        prior_evidence_count: assessment.priorEvidence.count,
+        prior_evidence_lookup: assessment.priorEvidence.lookup,
+        corroboration_count: assessment.corroboration.count,
+        reporter_bucket: assessment.reporter.bucket,
+        reporter_weight: assessment.reporter.weight,
+        provisional: true,
+        local_only: true,
+        consent_to_share: false,
+        privacy_opt_out: true,
+        publication_status: 'local_only',
+        content_expires_at: admission.contentExpiresAt,
+        metadata_expires_at: admission.metadataExpiresAt,
+        evidence: [
+          `private forwarded DM report ${admission.reportId} stored locally`,
+          `assessment ${assessment.label} (${assessment.score}/100); provisional local review only`,
+          `origin ${origin.originType}; verifiable user identity ${origin.attributable ? 'present' : 'absent'}`
+        ]
+      }, { writeDkg: false, idempotencyKey: `forwarded-report:${admission.reportId}` });
+    } catch {
+      // The durable intake row is authoritative; do not fail the receipt or
+      // re-admit the report because a secondary audit write failed.
+    }
+    await this.send(message.chat.id, formatForwardedReceipt({
+      reportId: admission.reportId,
+      assessment,
+      origin,
+      limits: FORWARDED_REPORT_LIMITS,
+      reviewerConfigured
+    }), { reply_to_message_id: message.message_id, disable_web_page_preview: true });
+    try { this.store.incrementMetric?.('forwarded_reports_accepted'); } catch {}
+    return admission;
+  }
+
+  async handleForwardedCommand(message = {}) {
+    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
+    if (!isPrivate) {
+      await this.sendCleanCommandReply(message, 'Forwarded report review is private. Open a private chat with this bot and send /forwarded.');
+      return;
+    }
+    if (!this.isBotOwner(message.from || {})) {
+      await this.sendCleanCommandReply(message, 'Forwarded report review is restricted to the configured bot operator.');
+      return;
+    }
+    const botUsername = this.ownBotUsername() || await this.botUsername().catch(() => '');
+    const args = String(message.text || '').replace(commandRegex('forwarded', botUsername), '').trim();
+    if (!args) {
+      let pending;
+      try {
+        pending = this.store.listForwardedReports?.({ status: 'pending', limit: 10 }) || [];
+      } catch {
+        await this.sendCleanCommandReply(message, 'The private forwarded-report store is unavailable.');
+        return;
+      }
+      const lines = ['📥 Pending forwarded DM reports', ''];
+      if (!pending.length) lines.push('No pending reports. Forwarded DM text is assessed privately and never auto-published.');
+      for (const report of pending) {
+        const target = report.target_user_id ? `user ${report.target_user_id}` : 'no verifiable user ID';
+        lines.push(`• ${report.report_id} · ${ageLabel(report.created_at)} · ${report.assessment?.label || 'unknown'} · ${target}`);
+      }
+      lines.push('', 'Inspect: /forwarded <id>. Decide: /forwarded <id> substantiated|unsubstantiated|false [reason]. Reverse: /forwarded <id> reverse [reason].');
+      lines.push('This queue is private and local. Decisions do not create global findings, sanctions, or DKG/public/skill records. Raw content expires after 30 days; review metadata after 180 days.');
+      await this.sendCleanCommandReply(message, lines.join('\n'));
+      return;
+    }
+    const [reference = '', action = '', ...reasonParts] = args.split(/\s+/).filter(Boolean);
+    let found;
+    try {
+      found = this.store.getForwardedReport?.(reference) || { found: false, ambiguous: false, report: null };
+    } catch {
+      await this.sendCleanCommandReply(message, 'The private forwarded-report store is unavailable.');
+      return;
+    }
+    if (found.ambiguous) {
+      await this.sendCleanCommandReply(message, 'That report ID prefix matches more than one entry. Use the full report ID.');
+      return;
+    }
+    if (!found.found || !found.report) {
+      await this.sendCleanCommandReply(message, 'Forwarded report not found.');
+      return;
+    }
+    const report = found.report;
+    if (!action) {
+      await this.sendCleanCommandReply(message, formatForwardedReviewDetail(report));
+      return;
+    }
+    if (!['substantiated', 'unsubstantiated', 'false', 'reverse'].includes(action)) {
+      await this.sendCleanCommandReply(message, 'Usage: /forwarded <id> substantiated|unsubstantiated|false|reverse [reason]');
+      return;
+    }
+    const reason = boundedText(reasonParts.join(' ') || (action === 'reverse' ? 'operator reversed the prior forwarded-report decision' : `operator marked forwarded report ${action}`), 500);
+    const reviewerId = String(message.from?.id || message.from?.username || '');
+    if (action === 'reverse') {
+      const effectKey = `forwarded-reverse:${report.report_id}`;
+      let claim;
+      try {
+        claim = this.store.beginEffect?.(effectKey, 'forwarded-report-reversal', { reportId: report.report_id });
+      } catch {
+        await this.sendCleanCommandReply(message, 'The reversal was not saved because storage failed.');
+        return;
+      }
+      if (claim?.completed) {
+        await this.sendCleanCommandReply(message, 'That report was already reversed.');
+        return;
+      }
+      if (claim?.inProgress) {
+        await this.sendCleanCommandReply(message, 'A reversal for that report is already in progress.');
+        return;
+      }
+      if (claim?.uncertain) {
+        await this.sendCleanCommandReply(message, 'The prior reversal outcome is unknown; manual verification is required.');
+        return;
+      }
+      let result;
+      try {
+        result = this.store.reverseForwardedReport?.({ reportId: report.report_id, reviewerId, reason, now: Date.now() }) || { ok: false, error: 'storage_error' };
+      } catch {
+        result = { ok: false, error: 'storage_error' };
+      }
+      if (!result.ok) {
+        try { this.store.failEffect?.(effectKey, result.error); } catch {}
+        const errors = {
+          not_found: 'Forwarded report not found.',
+          already_reversed: 'That report was already reversed.',
+          not_reviewed: 'Only a reviewed report can be reversed.',
+          storage_error: 'The reversal was not saved because storage failed.'
+        };
+        await this.sendCleanCommandReply(message, errors[result.error] || 'The reversal could not be recorded.');
+        return;
+      }
+      try {
+        await this.record('forwarded_report_review_reversed', message, {
+          report_id: report.report_id,
+          prior_status: result.priorStatus,
+          status: 'reversed',
+          target_user_id: report.target_user_id,
+          target_key: report.target_user_id ? `id:${report.target_user_id}` : '',
+          reviewer: { id: message.from?.id || '', username: message.from?.username || '' },
+          reason,
+          provisional: true,
+          local_only: true,
+          consent_to_share: false,
+          privacy_opt_out: true,
+          publication_status: 'local_only',
+          decision_scope: 'private_provisional_queue',
+          admin_verified: false,
+          local_admin_verified: false,
+          evidence: [`operator reversed private forwarded-report outcome for ${report.report_id}`]
+        }, { writeDkg: false, idempotencyKey: `forwarded-reverse-event:${report.report_id}` });
+      } catch {
+        // Row status is authoritative; audit failure must not fake a global result.
+      }
+      try { this.store.completeEffect?.(effectKey, { status: 'reversed', priorStatus: result.priorStatus }); } catch {}
+      await this.sendCleanCommandReply(message, `↩️ Reversed ${report.report_id}. Prior outcome ${result.priorStatus} no longer counts toward reporter reliability or corroboration. No global or public record was changed.`);
+      return;
+    }
+    const effectKey = `forwarded-review:${report.report_id}`;
+    let claim;
+    try {
+      claim = this.store.beginEffect?.(effectKey, 'forwarded-report-review', { reportId: report.report_id });
+    } catch {
+      await this.sendCleanCommandReply(message, 'The review was not saved because storage failed.');
+      return;
+    }
+    if (claim?.completed) {
+      await this.sendCleanCommandReply(message, 'That report was already reviewed.');
+      return;
+    }
+    if (claim?.inProgress) {
+      await this.sendCleanCommandReply(message, 'A review decision for that report is already in progress.');
+      return;
+    }
+    if (claim?.uncertain) {
+      await this.sendCleanCommandReply(message, 'The prior review outcome is unknown; manual verification is required.');
+      return;
+    }
+    let result;
+    try {
+      result = this.store.decideForwardedReport?.({ reportId: report.report_id, decision: action, reviewerId, reason, now: Date.now() }) || { ok: false, error: 'storage_error' };
+    } catch {
+      result = { ok: false, error: 'storage_error' };
+    }
+    if (!result.ok) {
+      try { this.store.failEffect?.(effectKey, result.error); } catch {}
+      const errors = {
+        not_found: 'Forwarded report not found.',
+        already_reviewed: 'That report was already reviewed. Use reverse if the decision was wrong.',
+        expired: 'The raw content retention period elapsed, so this report can no longer be reviewed.',
+        invalid_decision: 'Unsupported review decision.',
+        storage_error: 'The review was not saved because storage failed.'
+      };
+      await this.sendCleanCommandReply(message, errors[result.error] || 'The review could not be recorded.');
+      return;
+    }
+    try {
+      await this.record('forwarded_report_reviewed', message, {
+        report_id: report.report_id,
+        decision: action,
+        status: result.status,
+        target_user_id: report.target_user_id,
+        target_key: report.target_user_id ? `id:${report.target_user_id}` : '',
+        reviewer: { id: message.from?.id || '', username: message.from?.username || '' },
+        reason,
+        provisional: true,
+        local_only: true,
+        consent_to_share: false,
+        privacy_opt_out: true,
+        publication_status: 'local_only',
+        decision_scope: 'private_provisional_queue',
+        admin_verified: false,
+        local_admin_verified: false,
+        trust_basis: 'bot_owner_private_queue_review',
+        evidence: [`operator recorded private forwarded-report outcome ${result.status} for ${report.report_id}`]
+      }, { writeDkg: false, idempotencyKey: `forwarded-review-event:${report.report_id}` });
+    } catch {
+      // Row status is authoritative; do not claim DKG/public authority.
+    }
+    try { this.store.completeEffect?.(effectKey, { status: result.status }); } catch {}
+    const labels = {
+      substantiated: '✅ Marked substantiated for local review history. This is not a global blacklist or automatic sanction.',
+      unsubstantiated: '◻️ Marked unsubstantiated. This is neutral and is not treated as dishonest reporting.',
+      false: '⚠️ Marked as a false report. The bounded reporter-reliability penalty applies; no public record was created.'
+    };
+    await this.sendCleanCommandReply(message, `${labels[action]} Report ${report.report_id}. Raw content remains private and expires on its retention schedule.`);
+  }
+
   async handleDmReport(message, explicitText = '') {
     const report = await this.buildDmReport(message, explicitText);
     const event = await this.record('report_review_needed', message, report.payload, { writeDkg: false });
@@ -5548,7 +5954,7 @@ export class TelegramShieldBot {
       const isPrivateChat = message.chat?.type === 'private' || Number(chatId) > 0;
       const replyContext = isPrivateChat ? { reply_to_message_id: message.message_id } : {};
       const helpText = isPrivateChat
-        ? [this.formatHelp(), '', 'Banned from a group that uses TRACaBot? Send /appeal here to list your own locally stored ban cases. Telegram only lets the bot message you after you start this private chat; the bot cannot send the first DM.', 'Group admins: use Protection controls, Status, Recent automatic bans, or Appeals below. /status shows effective mode, rights, and coverage limits; only current admins of the affected group see its details, and bot owners do not bypass group administration.'].join('\n')
+        ? [this.formatHelp(), '', 'Forward a suspicious DM here: TRACaBot assesses the forwarded text or caption and stores a private provisional suspected-report entry with a reference. It is not a confirmed scammer or global blacklist, no automatic ban or public/graph post happens, hidden/channel/chat forward origins never become a user-ID claim, and raw forwarded content expires after up to 30 days. Open Help for limits and review behavior.', '', 'Banned from a group that uses TRACaBot? Send /appeal here to list your own locally stored ban cases. Telegram only lets the bot message you after you start this private chat; the bot cannot send the first DM.', 'Group admins: use Protection controls, Status, Recent automatic bans, or Appeals below. /status shows effective mode, rights, and coverage limits; only current admins of the affected group see its details, and bot owners do not bypass group administration.'].join('\n')
         : this.formatHelp();
       await this.sendInteractiveReply(chatId, helpText, this.dashboardKeyboard(message.from?.id || message.from?.username || '', { includeControls: isPrivateChat }), replyContext);
       await this.cleanupMenuTrigger(message);
@@ -5564,6 +5970,10 @@ export class TelegramShieldBot {
     }
     if (isCommand(text, 'appeal', botUsername)) {
       await this.handleAppealCommand(message);
+      return;
+    }
+    if (isCommand(text, 'forwarded', botUsername)) {
+      await this.handleForwardedCommand(message);
       return;
     }
     if (isCommand(text, 'controls', botUsername)) {
@@ -6880,8 +7290,15 @@ export class TelegramShieldBot {
       await this.handleNewMembers(message);
       return;
     }
+    // A forward is untrusted data, not a command. Route it before the no-text
+    // early return, private command dispatch, join-challenge text matching, and
+    // all natural-language/report flows.
+    if (this.isForwardedReportCandidate(message)) {
+      await this.handleForwardedReport(message);
+      return;
+    }
     const fullMessageText = messageText(message);
-    if (!fullMessageText && !(message.forward_from || message.forward_sender_name || message.forward_from_chat)) return;
+    if (!fullMessageText) return;
     if (message.chat?.type === 'private' && /^\/start\s+verify_/i.test(message.text)) {
       await this.sendJoinChallengeDmIntro(message);
       return;

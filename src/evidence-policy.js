@@ -195,6 +195,18 @@ const PUBLIC_EVENT_TYPES = new Set([
 const ADMIN_ENFORCEMENT_TYPES = new Set(['ban_executed', 'restrict_executed']);
 const ALLEGATION_TYPES = new Set(['report_submitted', 'dm_scam_report', 'report_review_needed', 'risk_review_needed']);
 
+// Private intake and its review state never leave local storage. This is a
+// defensive gate in addition to the promotable/public allowlists.
+export const LOCAL_ONLY_EVENT_TYPES = new Set([
+  'forwarded_report_submitted',
+  'forwarded_report_reviewed',
+  'forwarded_report_review_reversed'
+]);
+
+export function isLocalOnlyEventType(eventType = '') {
+  return LOCAL_ONLY_EVENT_TYPES.has(String(eventType)) || String(eventType).startsWith('forwarded_report_');
+}
+
 const DEFAULTS = Object.freeze({
   highConfidenceThreshold: 85,
   localConfidenceThreshold: 60,
@@ -516,6 +528,7 @@ export function evaluateEvidence(event = {}, { history = [], policy = {} } = {})
   const shareableEnforcement = shareableAdminEnforcement(event);
   const enforcementEvent = ADMIN_ENFORCEMENT_TYPES.has(event.event_type);
   const reasons = [];
+  if (isLocalOnlyEventType(event.event_type)) reasons.push('local_only_provisional_report');
   if (!PROMOTABLE_EVENT_TYPES.has(event.event_type)) reasons.push('event_type_not_promotable');
   if (p.test_mode === true || p.source === 'test-command-loop') reasons.push('test_event');
   if (isRetracted) reasons.push('retracted');
