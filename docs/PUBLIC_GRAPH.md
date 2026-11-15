@@ -48,7 +48,18 @@ TRACABOT_JOIN_TRUSTED_SOURCES=
 
 Shared/verified-graph evidence is deliberately **flag-only**: DKG Verified Memory membership and writer-controlled `source` strings are not authenticated operator approval. The installed adapter exposes no trustworthy publisher-approval provenance. If a future adapter supplies it, the evidence must set that authenticated approval before it can authorize removal. Do not add `verified-memory` or `shared-working-memory` to the trusted layers expecting a weaker gate; the policy still requires authenticated approval.
 
-The 2026-11-15 audit of the installed DKG 10.0.23 daemon reported the configured graph as `accessPolicy: "public"`. That is the daemon's actual value, not a TRACaBot label. Shared graph content must be treated as public evidence; a graph name, namespace, literal issuer field, boolean or Verified Memory membership does not create a private audience.
+The historical `tracabot` graph is public and stays read-only context: existing records are not migrated, rewritten, or treated as authenticated. New community-evidence projections can use a separate private Context Graph created by the operator. That path requires a private access policy, exactly one allowlisted agent, an agent-scoped writer token, and an issuer DID matching that agent. Before writing, TRACaBot asks the daemon for the graph's access policy and allowlist and refuses anything else; it never falls back to the public graph. This is daemon-enforced membership plus a scoped writer, not a graph name, RDF flag, or Verified Memory membership. Legacy public records remain flag/context only and cannot authorize removal.
+
+Provisioning is operator work on the operator's own DKG node; no central key is shipped:
+
+```bash
+dkg context-graph create <curatorAddress>/tracabot-community-evidence \
+  -n "TRACaBot Permissioned Community Evidence" \
+  -d "Sanitized community evidence with explicit consent. No raw messages or personal data." \
+  --access-policy 1 --allowed-agent <curatorAddress>
+```
+
+Then set `TRACABOT_GRAPH_PROJECTION_GRAPH`, `TRACABOT_GRAPH_PROJECTION_ISSUER`, and `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN`. The token must be agent-scoped, not the node-operator token. Graph creation is local and free; on-chain registration, gas, TRAC, and Verifiable Memory are not required and are not authorized by this path. A self-hosted reader that has not been granted membership can connect to its own node but cannot read the private graph; that is a provisioning state, not a successful connection.
 
 `TRACABOT_JOIN_TRUSTED_SOURCES` narrows source strings within trusted layers, but is not a substitute for authenticated provenance. Local admin review evidence is scoped to the same chat. A local review must reference a genuine finding; reviewed subject/chat are resolved from that finding, never from the reviewer. Legacy subjectless review wrappers are rejected or recursively resolved to their underlying genuine finding, bounded and cycle-safe. Corrections and `review_overturned` records suppress older evidence, including when the review target references an underlying event that differs from the promoted record ID; ambiguous contradictory lineage is flag-only. Incomplete DKG result sets cannot authorize removal. The engine fails closed on graph timeout, missing identity key, incomplete DKG response, missing ban rights, or an admin lookup failure.
 

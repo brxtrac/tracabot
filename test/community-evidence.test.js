@@ -28,7 +28,10 @@ const CONFIG = {
   hostedGroupAllowlist: ['-1002'],
   graphProjection: true,
   dkgWrites: true,
-  graphProjectionBatch: 5
+  graphProjectionBatch: 5,
+  graphProjectionGraph: 'test/private-evidence',
+  graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+  graphProjectionAuthToken: 't'.repeat(32)
 };
 
 function makeStore() {
@@ -196,6 +199,12 @@ test('the DKG serializer filters private predicates and raw report content', asy
     async createKnowledgeAsset(contextGraph, name, options) {
       quads = options.quads;
       return { graph: `did:dkg:context-graph:${contextGraph}/_shared_memory`, triplesWritten: quads.length };
+    },
+    async listContextGraphs() {
+      return { contextGraphs: [{ id: CONFIG.graphProjectionGraph, accessPolicy: 'private', subscribed: true }] };
+    },
+    async listParticipants() {
+      return { allowedAgents: ['0x1111111111111111111111111111111111111111'] };
     }
   };
   const dkgConfig = {
@@ -204,9 +213,12 @@ test('the DKG serializer filters private predicates and raw report content', asy
     dkgWrites: true,
     dkgPublishVerified: false,
     agentDid: 'did:dkg:agent:test',
+    graphProjectionGraph: CONFIG.graphProjectionGraph,
+    graphProjectionIssuer: CONFIG.graphProjectionIssuer,
+    graphProjectionAuthToken: CONFIG.graphProjectionAuthToken,
     telegramTimeoutMs: 30000
   };
-  const dkg = new DkgClient(dkgConfig, { adapterClient: adapter });
+  const dkg = new DkgClient(dkgConfig, { adapterClient: adapter, projectionAdapterClient: adapter });
   const record = reportEvidenceRecord(report({
     content_text: 'reach me at reporter@example.com or @reporter; target is 777',
     target_user_id: '777'
@@ -331,4 +343,47 @@ test('a local human review is the only high-assurance local tier; two bans alone
   assert.equal(bansOnly.tier, 'supported_suspicion');
   assert.equal(bansOnly.humanVerified, 0);
   assert.equal(bansOnly.action, 'private_admin_review');
+});
+
+test('projection stays blocked without a configured private graph and never falls back', async () => {
+  const store = makeStore();
+  const record = reportEvidenceRecord(report(), { config: CONFIG });
+  assert.equal(enqueueCommunityEvidence({ store, record, config: { ...CONFIG, graphProjectionGraph: '' } }).reason, 'projection_graph_not_configured');
+  const writes = [];
+  const dkg = {
+    async verifyProjectionGraph() { return { ok: false, error: 'projection_graph_not_private' }; },
+    async writeEvent() { writes.push('unexpected'); return {}; }
+  };
+  const result = await projectCommunityEvidence({ store, dkg, config: CONFIG, now: Date.now() + 1000 });
+  assert.equal(result.disabled, true);
+  assert.equal(result.reason, 'projection_graph_unverified');
+  assert.equal(writes.length, 0);
+});
+
+test('projection delivery passes the private graph and never the legacy graph', async () => {
+  const store = makeStore();
+  const writes = [];
+  const dkg = {
+    async verifyProjectionGraph() { return { ok: true }; },
+    async writeEvent(event, options) { writes.push({ event, options }); return { eventId: event.id, graph: `did:dkg:context-graph:${options.graph}/_shared_memory` }; }
+  };
+  const record = reportEvidenceRecord(report(), { config: CONFIG });
+  assert.equal(enqueueCommunityEvidence({ store, record, config: CONFIG }).enqueued, true);
+  const result = await projectCommunityEvidence({ store, dkg, config: CONFIG, now: Date.now() + 1000 });
+  assert.equal(result.results[0].status, 'sent');
+  assert.equal(writes[0].options.graph, CONFIG.graphProjectionGraph);
+  assert.equal(writes[0].event.agentDid, CONFIG.graphProjectionIssuer);
+});
+
+test('test-scoped projections are marked for final-selector exclusion', async () => {
+  const store = makeStore();
+  const writes = [];
+  const dkg = {
+    async verifyProjectionGraph() { return { ok: true }; },
+    async writeEvent(event) { writes.push(event); return { eventId: event.id }; }
+  };
+  const record = reportEvidenceRecord(report(), { config: CONFIG });
+  enqueueCommunityEvidence({ store, record, config: CONFIG });
+  await projectCommunityEvidence({ store, dkg, config: { ...CONFIG, testMode: true }, now: Date.now() + 1000 });
+  assert.equal(writes[0].payload.test_mode, true);
 });

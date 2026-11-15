@@ -4717,8 +4717,10 @@ export class TelegramShieldBot {
         graphChecked = true;
         try {
           const result = await this.dkg.queryProtectionEvidence({ userId: subject.exact });
-          if (result?.ok) graphEvidence = result.evidence || [];
-          else graphError = result?.error || 'unavailable';
+          if (result?.ok) {
+            graphEvidence = result.evidence || [];
+            graphError = result.error || '';
+          } else graphError = result?.error || 'unavailable';
         } catch {
           graphError = 'unavailable';
         }
@@ -4858,6 +4860,9 @@ export class TelegramShieldBot {
       return;
     }
     const capabilities = await this.getGroupCapabilities(chatId).catch(() => null);
+    const projectionGraph = this.config.graphProjection === true && this.config.graphProjectionGraph
+      ? await this.dkg?.verifyProjectionGraph?.().catch(() => ({ ok: false, error: 'unavailable' }))
+      : null;
     await this.sendCleanCommandReply(message, [
       `Setup status for this group`,
       `Mode: ${capabilities?.mode || 'unknown'}${capabilities?.degraded ? ' (degraded)' : ''}`,
@@ -4865,7 +4870,7 @@ export class TelegramShieldBot {
       `Operator consent entry: ${operatorConsent ? 'present' : 'not present'}`,
       `Local consent setting: ${this.store.getCommunityShareConsent?.(chatId) === true ? 'on' : this.store.getCommunityShareConsent?.(chatId) === false ? 'off' : 'not set'}`,
       `Source sharing effective: ${this.banContextSharingAllowed(chatId) ? 'eligible' : 'off'}`,
-      `Graph projection: ${this.config.graphProjection === true ? 'configured on' : 'off'}`,
+      `Graph projection: ${this.config.graphProjection === true ? 'configured on' : 'off'}${projectionGraph ? ` (${projectionGraph.ok ? 'private graph verified' : 'private graph unavailable'})` : ''}`,
       '',
       'Use /setup consent on|off to set this group’s optional source-sharing preference when the operator allows it. Protection, reports and local review work with or without sharing.',
       'Admin actions require current live Telegram rights. A bot owner cannot bypass group administration.'

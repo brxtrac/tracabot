@@ -194,6 +194,24 @@ export function loadConfig(env = process.env) {
   if (!Number.isFinite(graphProjectionBatch) || graphProjectionBatch < 1 || graphProjectionBatch > 20) {
     throw new Error('TRACABOT_GRAPH_PROJECTION_BATCH must be a number from 1 to 20');
   }
+  const graphProjectionGraph = String(env.TRACABOT_GRAPH_PROJECTION_GRAPH || '').trim();
+  if (graphProjectionGraph && !CONTEXT_GRAPH_RE.test(graphProjectionGraph)) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_GRAPH must be one or two slash-separated segments, each 1-64 characters using letters, numbers, underscores, or hyphens');
+  }
+  if (graphProjectionGraph && graphProjectionGraph === contextGraph) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_GRAPH must differ from TRACABOT_CONTEXT_GRAPH');
+  }
+  const graphProjectionIssuer = String(env.TRACABOT_GRAPH_PROJECTION_ISSUER || '').trim();
+  if (graphProjectionIssuer && !/^did:dkg:agent:0x[0-9a-fA-F]{40}$/.test(graphProjectionIssuer)) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_ISSUER must be a did:dkg:agent:0x... address');
+  }
+  const graphProjectionAuthToken = String(env.TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN || '').trim();
+  if (graphProjectionAuthToken && graphProjectionAuthToken.length < 16) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN must be at least 16 characters');
+  }
+  if (graphProjection && (!graphProjectionGraph || !graphProjectionIssuer || !graphProjectionAuthToken)) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION=true requires TRACABOT_GRAPH_PROJECTION_GRAPH, TRACABOT_GRAPH_PROJECTION_ISSUER and TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN');
+  }
   const banContextMaxMessages = Number(env.TRACABOT_BAN_CONTEXT_MAX_MESSAGES || 20);
   const banContextMaxAgeMinutes = Number(env.TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES || 1440);
   const banContextMaxTextChars = Number(env.TRACABOT_BAN_CONTEXT_MAX_TEXT_CHARS || 1000);
@@ -534,6 +552,9 @@ export function loadConfig(env = process.env) {
     hostedGroupAllowlist,
     graphProjection,
     graphProjectionBatch,
+    graphProjectionGraph,
+    graphProjectionIssuer,
+    graphProjectionAuthToken,
     pendingReviewNotifications: parseBoolean(env.TRACABOT_PENDING_REVIEW_NOTIFICATIONS, true),
     pendingReviewNotificationIntervalHours,
     dailySafeTipIntervalHours: Number(env.TRACABOT_DAILY_SAFE_TIP_INTERVAL_HOURS ?? 0),

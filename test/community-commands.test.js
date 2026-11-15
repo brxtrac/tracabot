@@ -171,7 +171,13 @@ test('/setup requires a live group admin, an operator allowlist, and can revoke 
 });
 
 test('native ban enqueues only with explicit consent and a disabled projection leaves the outbox unused', async () => {
-  const { bot, store } = makeBot({ configOverrides: { shareConsentChats: ['-1001'], graphProjection: true } });
+  const { bot, store } = makeBot({ configOverrides: {
+    shareConsentChats: ['-1001'],
+    graphProjection: true,
+    graphProjectionGraph: 'test/private-evidence',
+    graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    graphProjectionAuthToken: 't'.repeat(32)
+  } });
   bot.getGroupCapabilities = async () => ({ mode: 'admin', degraded: false, coverage: { banCapture: 'live_chat_member' }, canObserveBanEvents: true });
   bot.nativeAdminActor = async () => ({ id: '42', username: 'admin' });
   const event = await bot.handleNativeAdminBan(

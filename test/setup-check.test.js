@@ -40,8 +40,20 @@ test('setup check requires a pseudonym key for DKG writes and blocks empty proje
     TRACABOT_GRAPH_PROJECTION: 'true',
     TRACABOT_SHARE_CONSENT_CHATS: ''
   }, { nodeVersion: '22.20.0' });
-  assert.equal(projection.ok, true);
+  assert.equal(projection.ok, false);
   assert.match(projection.warnings.join(' '), /projection stays blocked/);
+  assert.match(projection.errors.join(' '), /TRACABOT_GRAPH_PROJECTION_GRAPH/);
+  const configured = checkSetup({
+    ...GOOD,
+    TRACABOT_DKG_WRITES: 'true',
+    TRACABOT_DKG_PSEUDONYM_KEY: 'x'.repeat(32),
+    TRACABOT_GRAPH_PROJECTION: 'true',
+    TRACABOT_GRAPH_PROJECTION_GRAPH: '0x1111111111111111111111111111111111111111/private-evidence',
+    TRACABOT_GRAPH_PROJECTION_ISSUER: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN: 't'.repeat(32),
+    TRACABOT_SHARE_CONSENT_CHATS: '-100123'
+  }, { nodeVersion: '22.20.0' });
+  assert.equal(configured.ok, true);
 });
 
 test('setup check reports .env permissions without reading values into output', () => {

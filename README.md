@@ -93,7 +93,7 @@ The default context graph `tracabot` can be creator-hosted. Every instance can r
 
 Source sharing is affirmative, not opt-out. `TRACABOT_ARTIFACT_OPT_OUT_CHATS` still denies sharing, but absence from that list is not consent. New native-ban, report, and moderation projections require an explicit source-chat entry in `TRACABOT_SHARE_CONSENT_CHATS`, or an operator-hosted allowlist plus a current group admin’s `/setup consent on`. Consent is checked again at delivery. Existing graph records are not deleted or rewritten by a later opt-out.
 
-The installed daemon reported the configured graph as `accessPolicy: "public"` during the 2026-11-15 audit. Treat shared content as public evidence, not a private partition. The adapter also does not expose authenticated publisher-approval provenance, so graph records remain flag/context only and cannot authorize removal. A graph name, a literal `issuer` field, Verified Memory membership, or a boolean is not authentication.
+The historical `tracabot` graph is public and stays read-only context: existing records are not migrated, rewritten, or treated as authenticated. New community-evidence projections can use a separate private Context Graph. The operator must create it with a private access policy and exactly one allowlisted agent, then set `TRACABOT_GRAPH_PROJECTION_GRAPH` to that graph, `TRACABOT_GRAPH_PROJECTION_ISSUER` to the agent DID, and `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN` to that agent’s scoped token. Before writing, the bot asks the daemon for the graph’s access policy and allowlist and refuses anything other than a private graph with the exact issuer. A graph name, a literal `issuer` field, Verified Memory membership, or a boolean is still not authentication; only daemon-enforced membership plus the scoped writer is. Legacy graph records remain flag/context only and cannot authorize removal.
 
 Independent instances can opt in to send bounded observations/allegations to a creator-hosted API with `TRACABOT_SUBMIT_SHARED_EVIDENCE=true`, `TRACABOT_CREATOR_SUBMIT_URL`, and a community-scoped `TRACABOT_CREATOR_SUBMIT_TOKEN`. Submissions are queued locally, deduplicated by an idempotency key, and retried with bounded backoff. They carry no raw message text, screenshots, or reporter identity. Disabling the flag stops new submissions; it cannot unpublish records the creator already accepted. The creator API keeps them as untrusted working-memory observations until its own review/promotion policy applies. Do not treat every fork report as verified, and do not publish a live graph from tests.
 
@@ -502,6 +502,15 @@ TRACABOT_DKG_WRITES=false
 TRACABOT_DKG_PUBLISH_VERIFIED=false
 # Required only if you opt in to DKG writes:
 TRACABOT_DKG_PSEUDONYM_KEY=replace-with-at-least-32-random-bytes
+# Optional private community-evidence projection. Off by default. The graph must
+# be private with exactly the issuer agent on its allowlist. The writer token is
+# agent-scoped; never reuse the node-operator token or commit it.
+TRACABOT_GRAPH_PROJECTION=false
+TRACABOT_GRAPH_PROJECTION_GRAPH=
+TRACABOT_GRAPH_PROJECTION_ISSUER=
+TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN=
+TRACABOT_SHARE_CONSENT_CHATS=
+TRACABOT_HOSTED_GROUP_ALLOWLIST=
 TRACABOT_CHANNEL_MEMORY=true
 TRACABOT_CHANNEL_MEMORY_MIN_CONFIDENCE=80
 TRACABOT_CHANNEL_MEMORY_MAX_TEXT_CHARS=1000

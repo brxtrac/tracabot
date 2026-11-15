@@ -642,11 +642,12 @@ function sanitizedConversationTriples(draft = {}, review = {}) {
 }
 
 export class DkgClient {
-  constructor(config, { adapterClient = null, adapterLoader = loadOpenClawAdapter } = {}) {
+  constructor(config, { adapterClient = null, projectionAdapterClient = null, adapterLoader = loadOpenClawAdapter } = {}) {
     this.config = config;
     this.pseudonymKey = config.dkgPseudonymKey || `tracabot-context:${config.contextGraph}`;
     this.contextReady = false;
     this.adapterClient = adapterClient;
+    this.projectionAdapterClient = projectionAdapterClient;
     this.adapterLoader = adapterLoader;
     this.queryDisabledUntil = 0;
   }
@@ -660,6 +661,55 @@ export class DkgClient {
       timeoutMs: this.config.telegramTimeoutMs || 30000
     });
     return this.adapterClient;
+  }
+
+  /**
+   * The projection graph uses its own agent-scoped token. A node-operator token
+   * bypasses per-agent read/write authority, so it cannot prove which issuer
+   * wrote a record.
+   */
+  async projectionClient() {
+    if (this.projectionAdapterClient) return this.projectionAdapterClient;
+    if (!this.config.graphProjectionAuthToken) throw new Error('projection graph auth token is not configured');
+    const { DkgDaemonClient } = await this.adapterLoader(this.config);
+    this.projectionAdapterClient = new DkgDaemonClient({
+      baseUrl: this.config.dkgNodeUrl,
+      apiToken: this.config.graphProjectionAuthToken,
+      timeoutMs: this.config.telegramTimeoutMs || 30000
+    });
+    return this.projectionAdapterClient;
+  }
+
+  /**
+   * Verify, from the daemon's own graph metadata, that the projection graph is
+   * private with exactly one allowlisted agent: the configured issuer. No local
+   * RDF flag or config string can substitute for this check.
+   */
+  async verifyProjectionGraph() {
+    const graphId = String(this.config.graphProjectionGraph || '').trim();
+    const issuer = String(this.config.graphProjectionIssuer || '').trim();
+    if (!graphId || !issuer) return { ok: false, error: 'projection_graph_not_configured' };
+    const expectedAgent = issuer.replace(/^did:dkg:agent:/, '');
+    if (!/^0x[0-9a-fA-F]{40}$/.test(expectedAgent)) return { ok: false, error: 'invalid_projection_issuer' };
+    try {
+      const client = await this.projectionClient();
+      if (typeof client.listContextGraphs !== 'function' || typeof client.listParticipants !== 'function') {
+        return { ok: false, error: 'adapter_capability_unavailable' };
+      }
+      const list = await client.listContextGraphs();
+      const row = (list?.contextGraphs || []).find((graph) => graph?.id === graphId);
+      if (!row) return { ok: false, error: 'projection_graph_not_found' };
+      if (row.accessPolicy !== 'private') return { ok: false, error: 'projection_graph_not_private' };
+      if (row.subscribed !== true) return { ok: false, error: 'projection_graph_not_subscribed' };
+      const participants = await client.listParticipants(graphId);
+      const allowed = (participants?.allowedAgents || []).map((address) => String(address).toLowerCase());
+      if (allowed.length !== 1 || allowed[0] !== expectedAgent.toLowerCase()) {
+        return { ok: false, error: 'projection_allowlist_mismatch' };
+      }
+      return { ok: true, graphId, accessPolicy: 'private', issuer, agentAddress: expectedAgent };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   async runtimeStatus() {
@@ -728,7 +778,7 @@ export class DkgClient {
     this.contextReady = true;
   }
 
-  async writeEvent(event) {
+  async writeEvent(event, { graph = '' } = {}) {
     if (isLocalOnlyEventType(event?.event_type)) {
       return {
         mode: 'local-only',
@@ -739,6 +789,14 @@ export class DkgClient {
       };
     }
     if (sharingDenied(event)) throw new Error('DKG shared write blocked by explicit privacy denial');
+    const targetGraph = String(graph || event?.graph || '').trim() || this.config.contextGraph;
+    const communityEvidence = event?.event_type === 'community_evidence';
+    if (communityEvidence) {
+      if (!this.config.graphProjectionGraph || targetGraph !== this.config.graphProjectionGraph) {
+        throw new Error('community evidence writes require the configured private projection graph');
+      }
+      if (!this.config.graphProjectionAuthToken) throw new Error('projection graph auth token is not configured');
+    }
     if (this.config.dkgWrites === false) {
       return {
         mode: 'dkg-disabled',
@@ -751,12 +809,12 @@ export class DkgClient {
     if (Buffer.byteLength(this.config.dkgPseudonymKey || '', 'utf8') < 32) {
       throw new Error('TRACABOT_DKG_PSEUDONYM_KEY must be at least 32 bytes when DKG writes are enabled');
     }
-    await this.ensureContextGraph();
+    if (!communityEvidence) await this.ensureContextGraph();
     const triples = eventTriples(event, this.pseudonymKey);
-    const client = await this.client();
+    const client = communityEvidence ? await this.projectionClient() : await this.client();
     const subject = `${NS}event/${event.id}`;
     const assertionName = assertionNameForEvent(event);
-    const write = await this.writeThroughMemoryLifecycle(client, assertionName, triples);
+    const write = await this.writeThroughMemoryLifecycle(client, assertionName, triples, targetGraph);
     const output = JSON.stringify(write);
     const result = {
       mode: 'openclaw-dkg-adapter',
@@ -764,8 +822,8 @@ export class DkgClient {
       ...parseWriteOutput(output),
       ...write,
       shareOperation: write.shareOperationId || write.workspaceOperationId || '',
-      graph: write.graph || `did:dkg:context-graph:${this.config.contextGraph}/_shared_memory`,
-      ual: write.graph || `did:dkg:context-graph:${this.config.contextGraph}/_shared_memory`,
+      graph: write.graph || `did:dkg:context-graph:${targetGraph}/_shared_memory`,
+      ual: write.graph || `did:dkg:context-graph:${targetGraph}/_shared_memory`,
       subject,
       assertionName,
       eventId: event.id,
@@ -773,7 +831,7 @@ export class DkgClient {
     };
     if (write.swmDegraded || this.config.dkgPublishVerified === false || !shouldAutoPublishEvent({ ...event, config: this.config })) return result;
     try {
-      result.publish = await this.publishEvent(assertionName, subject);
+      result.publish = await this.publishEvent(assertionName, subject, targetGraph);
     } catch (error) {
       result.publish_error = error instanceof Error ? error.message : String(error);
     }
@@ -930,20 +988,20 @@ export class DkgClient {
     ]);
   }
 
-  async writeThroughMemoryLifecycle(client, name, triples) {
+  async writeThroughMemoryLifecycle(client, name, triples, contextGraph = this.config.contextGraph) {
     if (typeof client.createKnowledgeAsset !== 'function') {
-      return this.shareWithRetry(client, triples);
+      return this.shareWithRetry(client, triples, contextGraph);
     }
-    return this.knowledgeAssetWithRetry(client, name, triples);
+    return this.knowledgeAssetWithRetry(client, name, triples, contextGraph);
   }
 
-  async knowledgeAssetWithRetry(client, name, triples) {
+  async knowledgeAssetWithRetry(client, name, triples, contextGraph = this.config.contextGraph) {
     const attempts = [0, ...SHARE_RETRY_DELAYS_MS];
     let lastError;
     for (let index = 0; index < attempts.length; index += 1) {
       if (attempts[index] > 0) await sleep(attempts[index]);
       try {
-        const created = await client.createKnowledgeAsset(this.config.contextGraph, name, {
+        const created = await client.createKnowledgeAsset(contextGraph, name, {
           quads: triples,
           alsoShareSwm: true
         });
@@ -951,7 +1009,7 @@ export class DkgClient {
           assertionName: name,
           assertionUri: created?.assertionUri || created?.knowledgeAssetUri || '',
           shareOperationId: created?.shareOperationId || created?.workspaceOperationId || '',
-          graph: created?.graph || `did:dkg:context-graph:${this.config.contextGraph}/_shared_memory`,
+          graph: created?.graph || `did:dkg:context-graph:${contextGraph}/_shared_memory`,
           triplesWritten: created?.triplesWritten ?? created?.written ?? triples.length,
           knowledgeAsset: created
         };
@@ -959,7 +1017,7 @@ export class DkgClient {
         lastError = error;
         if (!isRetryableDkgError(error)) throw error;
         if (index === attempts.length - 1) {
-          if (isSharePrerequisiteUnavailable(error)) return this.knowledgeAssetWorkingMemoryFallback(client, name, triples, error);
+          if (isSharePrerequisiteUnavailable(error)) return this.knowledgeAssetWorkingMemoryFallback(client, name, triples, error, contextGraph);
           throw error;
         }
       }
@@ -967,8 +1025,8 @@ export class DkgClient {
     throw lastError;
   }
 
-  async knowledgeAssetWorkingMemoryFallback(client, name, triples, shareError) {
-    const created = await client.createKnowledgeAsset(this.config.contextGraph, name, {
+  async knowledgeAssetWorkingMemoryFallback(client, name, triples, shareError, contextGraph = this.config.contextGraph) {
+    const created = await client.createKnowledgeAsset(contextGraph, name, {
       quads: triples,
       alsoShareSwm: false
     });
@@ -976,7 +1034,7 @@ export class DkgClient {
       assertionName: name,
       assertionUri: created?.assertionUri || created?.knowledgeAssetUri || '',
       shareOperationId: '',
-      graph: created?.graph || `did:dkg:context-graph:${this.config.contextGraph}/_working_memory`,
+      graph: created?.graph || `did:dkg:context-graph:${contextGraph}/_working_memory`,
       triplesWritten: created?.triplesWritten ?? created?.written ?? triples.length,
       swmDegraded: true,
       shareError: shareError instanceof Error ? shareError.message : String(shareError || ''),
@@ -984,13 +1042,13 @@ export class DkgClient {
     };
   }
 
-  async shareWithRetry(client, triples) {
+  async shareWithRetry(client, triples, contextGraph = this.config.contextGraph) {
     const attempts = [0, ...SHARE_RETRY_DELAYS_MS];
     let lastError;
     for (let index = 0; index < attempts.length; index += 1) {
       if (attempts[index] > 0) await sleep(attempts[index]);
       try {
-        return await client.share(this.config.contextGraph, triples, { localOnly: false });
+        return await client.share(contextGraph, triples, { localOnly: false });
       } catch (error) {
         lastError = error;
         if (!isRetryableDkgError(error) || index === attempts.length - 1) throw error;
@@ -999,7 +1057,7 @@ export class DkgClient {
     throw lastError;
   }
 
-  async publishEvent(assertionName, subject) {
+  async publishEvent(assertionName, subject, contextGraph = this.config.contextGraph) {
     const client = await this.client();
     if (typeof client.knowledgeAssetPublish !== 'function') throw new Error('DKG adapter does not support named Knowledge Asset publication');
     const attempts = [0, ...SHARE_RETRY_DELAYS_MS];
@@ -1007,7 +1065,7 @@ export class DkgClient {
     for (let index = 0; index < attempts.length; index += 1) {
       if (attempts[index] > 0) await sleep(attempts[index]);
       try {
-        const publish = await client.knowledgeAssetPublish(this.config.contextGraph, assertionName);
+        const publish = await client.knowledgeAssetPublish(contextGraph, assertionName);
         return { mode: 'openclaw-dkg-adapter-context-graph', output: JSON.stringify(publish), subject, ...publish };
       } catch (error) {
         lastError = error;
@@ -1048,6 +1106,20 @@ export class DkgClient {
     return bindings;
   }
 
+  async queryProjectionBindingsStrict(sparql, options = {}) {
+    if (this.config.dkgReads === false) throw new Error('DKG reads disabled');
+    if (!this.config.graphProjectionGraph) throw new Error('projection graph is not configured');
+    const client = await this.projectionClient();
+    const response = await withTimeout(client.query(sparql, {
+      contextGraphId: this.config.graphProjectionGraph,
+      includeSharedMemory: true,
+      view: options.view || 'shared-working-memory'
+    }), this.config.dkgQueryTimeoutMs || 4000, 'DKG projection query');
+    const bindings = response?.result?.bindings || response?.bindings;
+    if (!Array.isArray(bindings)) throw new Error('DKG projection query returned an incomplete response');
+    return bindings;
+  }
+
   /**
    * Exact stable-identity evidence for automatic join protection.
    * No username or alias fallback: display names are nonunique and spoofable.
@@ -1058,7 +1130,7 @@ export class DkgClient {
     if (!normalizedUserId) return { ok: false, error: 'missing_stable_identity', evidence: [] };
     if (!this.config.dkgPseudonymKey) return { ok: false, error: 'pseudonym_key_not_configured', evidence: [] };
     const identity = pseudonym(this.pseudonymKey, 'telegram-user', normalizedUserId);
-    const sparql = `SELECT ?g ?s ?eventType ?claimLevel ?confidence ?adminVerified ?source ?provenance ?created ?communityToken ?targetEventId ?sourceEventId ?evidenceRootId ?targetIdentity ?actorIdentity ?evidenceFingerprint ?testMode WHERE { GRAPH ?g {
+    const sparql = `SELECT ?g ?s ?eventType ?claimLevel ?confidence ?adminVerified ?source ?provenance ?created ?communityToken ?targetEventId ?sourceEventId ?evidenceRootId ?targetIdentity ?actorIdentity ?evidenceFingerprint ?testMode ?creator ?observedAction ?inferredFinding ?expiresAt WHERE { GRAPH ?g {
       { ?s <${NS}actorIdentity> ${literal(identity)} . }
       UNION
       { ?s <${NS}targetIdentity> ${literal(identity)} . }
@@ -1077,18 +1149,38 @@ export class DkgClient {
       OPTIONAL { ?s <${NS}actorIdentity> ?actorIdentity . }
       OPTIONAL { ?s <${NS}evidenceFingerprint> ?evidenceFingerprint . }
       OPTIONAL { ?s <${NS}testMode> ?testMode . }
+      OPTIONAL { ?s <dcterms:creator> ?creator . }
+      OPTIONAL { ?s <${NS}observedAction> ?observedAction . }
+      OPTIONAL { ?s <${NS}inferredFinding> ?inferredFinding . }
+      OPTIONAL { ?s <${NS}expiresAt> ?expiresAt . }
     } } LIMIT 100`;
     try {
       const [vm, swm] = await Promise.all([
         this.queryBindingsStrict(sparql, { view: 'verifiable-memory' }),
         this.queryBindingsStrict(sparql, { view: 'shared-working-memory' })
       ]);
+      let projection = [];
+      let projectionError = '';
+      if (this.config.graphProjection === true && this.config.graphProjectionGraph) {
+        const verified = await this.verifyProjectionGraph();
+        if (!verified.ok) {
+          projectionError = verified.error || 'projection_unavailable';
+        } else {
+          try {
+            projection = await this.queryProjectionBindingsStrict(sparql);
+          } catch (error) {
+            projectionError = error instanceof Error ? error.message : String(error);
+          }
+        }
+      }
+      const expectedIssuer = String(this.config.graphProjectionIssuer || '');
       const byEvent = new Map();
-      for (const [bindings, trustLayer] of [[vm, 'verified-memory'], [swm, 'shared-working-memory']]) {
+      const load = (bindings, trustLayer, contextGraph, authenticated) => {
         for (const binding of bindings) {
-          if (!isProductionBindingForContext(binding, this.config.contextGraph)) continue;
+          if (!isProductionBindingForContext(binding, contextGraph)) continue;
           if (cleanValue(binding.testMode).toLowerCase() === 'true') continue;
           if (cleanValue(binding.source) === 'test-command-loop') continue;
+          if (authenticated && cleanValue(binding.creator) !== expectedIssuer) continue;
           const createdAt = Date.parse(cleanValue(binding.created || ''));
           if (Number.isFinite(createdAt) && createdAt > Date.now() + 5 * 60 * 1000) continue;
           const eventType = cleanValue(binding.eventType);
@@ -1114,11 +1206,15 @@ export class DkgClient {
               sourceEventId: '',
               evidenceRootIds: [],
               evidenceFingerprint: cleanValue(binding.evidenceFingerprint),
+              observedAction: cleanValue(binding.observedAction),
+              inferredFinding: cleanValue(binding.inferredFinding),
+              expiresAt: cleanValue(binding.expiresAt),
               trustLayer,
               exactActorMatch: true,
-              // The installed adapter exposes no authenticated publisher
-              // approval. Verified-memory membership alone is not authority.
-              publisherApprovalVerified: false,
+              issuerAuthenticated: authenticated,
+              // A private graph with a single verified allowlisted agent enforces
+              // the writer; an agent-scoped read token enforces the reader.
+              publisherApprovalVerified: authenticated,
               localApproval: false
             };
             byEvent.set(eventId, item);
@@ -1127,10 +1223,13 @@ export class DkgClient {
           const root = cleanValue(binding.evidenceRootId);
           if (root && !item.evidenceRootIds.includes(root)) item.evidenceRootIds.push(root);
         }
-      }
+      };
+      load(vm, 'verified-memory', this.config.contextGraph, false);
+      load(swm, 'shared-working-memory', this.config.contextGraph, false);
+      if (projection.length) load(projection, 'shared-working-memory', this.config.graphProjectionGraph, true);
       const evidence = [...byEvent.values()].sort((a, b) => Date.parse(b.created || '') - Date.parse(a.created || ''));
-      const complete = vm.length < 100 && swm.length < 100;
-      return { ok: true, evidence, complete, error: '' };
+      const complete = vm.length < 100 && swm.length < 100 && projection.length < 100;
+      return { ok: true, evidence, complete, projectionError, error: projectionError };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error), evidence: [], complete: false };
 

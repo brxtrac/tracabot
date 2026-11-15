@@ -313,17 +313,26 @@ for any actual local enforcement that exists separately.
   separate structured outbox is off by default and requires explicit source consent
   and operator enablement before any sanitized projection.
 
-## Optional graph projection (gated)
+## Optional graph projection (private graph)
 
 Reports remain local by default. A separate disabled-by-default path can project a
 sanitized structured record after automated curation:
 
 - `TRACABOT_GRAPH_PROJECTION=true` enables the outbox; it does not authorize any chat.
+- `TRACABOT_GRAPH_PROJECTION_GRAPH` must name a private Context Graph owned by the
+  operator, with the configured issuer as its only allowlisted agent. The historical
+  public `tracabot` graph is never used for new community evidence.
+- `TRACABOT_GRAPH_PROJECTION_ISSUER` and `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN` bind
+  writes to one agent-scoped DKG identity. The node-operator token is refused because
+  it bypasses per-agent read/write authority.
+- Before a drain, the bot asks the daemon for the graph's access policy and allowlist.
+  A public graph, missing graph, extra allowlisted writer, issuer mismatch, or missing
+  token stops projection and leaves local records intact. There is no fallback write.
 - The source group must be explicitly listed in `TRACABOT_SHARE_CONSENT_CHATS`, or be
   in `TRACABOT_HOSTED_GROUP_ALLOWLIST` and opted in by a current group admin with
   `/setup consent on`. Consent is rechecked immediately before delivery.
 - Private forwarded DMs have no community export consent and are not projected.
-- There is no historical backfill. The existing graph is not deleted or rewritten.
+- There is no historical backfill. The existing public graph is not deleted or rewritten.
 - The projection contains a stable claim ID/revision/state, typed exact subject or
   content-only marker, normalized indicators, bounded reasons, observed action vs
   inferred finding, verification method, audience/consent basis, confidence

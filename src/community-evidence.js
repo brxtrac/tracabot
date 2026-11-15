@@ -53,6 +53,10 @@ function bounded(value = '', max = 300) {
   return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
+function projectionIssuer(config = {}) {
+  return bounded(config.graphProjectionIssuer || config.agentDid || 'did:dkg:agent:tracabot', 160);
+}
+
 function boundedList(values = [], limit = 8, max = 160) {
   return [...new Set((Array.isArray(values) ? values : [])
     .map((value) => bounded(value, max))
@@ -203,7 +207,7 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
       inferred_finding: 'none'
     },
     authority: {
-      issuer: bounded(config.agentDid || 'did:dkg:agent:tracabot', 160),
+      issuer: projectionIssuer(config),
       instance_id: bounded(config.instanceId || '', 64),
       verification,
       admin_verified: false,
@@ -296,7 +300,7 @@ export function banEvidenceRecord(event = {}, { config = {}, now = Date.now(), e
       inferred_finding: 'none'
     },
     authority: {
-      issuer: bounded(config.agentDid || 'did:dkg:agent:tracabot', 160),
+      issuer: projectionIssuer(config),
       instance_id: bounded(payload.instance_id || config.instanceId || '', 64),
       verification: 'telegram_chat_member_actor',
       admin_verified: false,
@@ -443,7 +447,8 @@ export function sharingConsentFor(chatId = '', { config = {}, store = null } = {
 export function enqueueCommunityEvidence({ store, record, config = {}, now = Date.now() } = {}) {
   if (!store?.enqueueCommunityEvidence) return { enqueued: false, reason: 'store_unavailable' };
   if (config.graphProjection !== true || config.dkgWrites === false) return { enqueued: false, reason: 'graph_projection_disabled' };
-  const validation = validateGraphProjection(record, { expectedIssuer: config.agentDid || '' });
+  if (!config.graphProjectionGraph) return { enqueued: false, reason: 'projection_graph_not_configured' };
+  const validation = validateGraphProjection(record, { expectedIssuer: projectionIssuer(config) });
   if (!validation.ok) return { enqueued: false, reason: 'invalid_projection', errors: validation.errors };
   if (!sharingConsentFor(record.scope.community_id, { config, store })) return { enqueued: false, reason: 'consent_required' };
   const outboxId = `${record.claim_id}:r${record.revision}`;
@@ -451,7 +456,7 @@ export function enqueueCommunityEvidence({ store, record, config = {}, now = Dat
   return { enqueued: result.inserted, duplicate: result.inserted === false, reason: result.inserted ? '' : 'already_queued' };
 }
 
-function projectionEvent(record, now = Date.now()) {
+function projectionEvent(record, now = Date.now(), { testMode = false } = {}) {
   const subject = record.subject || {};
   const safePayload = {
     claim_id: record.claim_id,
@@ -485,6 +490,7 @@ function projectionEvent(record, now = Date.now()) {
     expires_at: record.freshness?.expires_at || '',
     corrects_claim_id: record.correction?.corrects_claim_id || '',
     revision_reason: record.correction?.reason || '',
+    test_mode: testMode === true,
     provenance: 'community_evidence_projection',
     publication_status: 'shared_memory',
     evidence_policy_version: record.schema_version,
@@ -517,7 +523,15 @@ export async function projectCommunityEvidence({
   if (config.graphProjection !== true || config.dkgWrites === false) {
     return { disabled: true, reason: 'graph_projection_disabled', processed: 0 };
   }
+  if (!config.graphProjectionGraph) return { disabled: true, reason: 'projection_graph_not_configured', processed: 0 };
   if (!dkg?.writeEvent) return { disabled: true, reason: 'dkg_unavailable', processed: 0 };
+  if (typeof dkg.verifyProjectionGraph === 'function') {
+    const verified = await dkg.verifyProjectionGraph();
+    if (!verified?.ok) {
+      return { disabled: true, reason: 'projection_graph_unverified', error: verified?.error || 'unavailable', processed: 0 };
+    }
+  }
+  const expectedIssuer = projectionIssuer(config);
   const rows = store.listCommunityEvidenceDue({ now, limit: Math.max(1, Math.min(20, Number(limit) || COMMUNITY_EVIDENCE_LIMITS.batch)) });
   const results = [];
   for (const row of rows) {
@@ -528,7 +542,7 @@ export async function projectCommunityEvidence({
       results.push({ outboxId, status: 'withheld' });
       continue;
     }
-    const validation = validateGraphProjection(record, { expectedIssuer: config.agentDid || '' });
+    const validation = validateGraphProjection(record, { expectedIssuer });
     if (!validation.ok) {
       store.failCommunityEvidence({ outboxId, error: `invalid projection: ${validation.errors.join('; ')}`, terminal: true, now });
       results.push({ outboxId, status: 'error', errors: validation.errors });
@@ -536,9 +550,9 @@ export async function projectCommunityEvidence({
     }
     const claimed = store.claimCommunityEvidence({ outboxId, now });
     if (!claimed) continue;
-    const event = projectionEvent(record, now);
+    const event = projectionEvent(record, now, { testMode: config.testMode === true });
     try {
-      const write = await dkg.writeEvent(event);
+      const write = await dkg.writeEvent(event, { graph: config.graphProjectionGraph });
       if (write?.skipped) {
         store.markCommunityEvidenceWithheld({ outboxId, reason: write.reason || 'skipped', now });
         results.push({ outboxId, status: 'withheld' });
@@ -746,7 +760,7 @@ export function formatCommunityCheck(view = {}) {
   const graphLabels = {
     unavailable: 'unavailable (unknown, not safe)',
     context_only_unauthenticated: 'context only; publisher approval not authenticated',
-    authenticated: 'authenticated issuer evidence',
+    authenticated: 'private graph evidence (single allowlisted issuer)',
     no_match: 'no matching record',
     not_checked: 'not checked'
   };
