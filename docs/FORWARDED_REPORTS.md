@@ -396,8 +396,12 @@ never reported as synced.
 
 `/check` is an exact-subject read: a current group admin (private reply) or
 configured owner in private chat. `/supplement <id> <note>` lets the original
-reporter or a configured owner attach a bounded local note and requeue
-assessment. Neither command grants publication or sanction authority.
+reporter or a configured owner attach a bounded local note. For a pending
+report, saving the note marks an eligible curation row (assessed, insufficient
+evidence, or a retryable error) due so reassessment can run. Deferred, missing,
+or already-final curation is not forced, and the receipt states whether
+reassessment was scheduled. Neither command grants publication or sanction
+authority.
 
 ## Known limitations
 
