@@ -203,4 +203,46 @@ Current integration seams are listed in the internal plan; the important ones ar
 
 Do not assume the wiki license, deployment, or repository details are current. Do not merge rejected branches, run the importer, start a second poller, publish evidence, change consent settings, deploy, or change repository visibility without the applicable authorization.
 
-Open decisions: public source and package release authorization (the current source license is GPL-3.0-or-later and the repository remains private; this document does not authorize publication); cross-host private-graph membership and credential rotation; issuer rotation; claim status and tombstone retention; Axiom UI seam; RepNet canonical mapping; named staffing, dates, budget, and support ownership.
+Open decisions: public source and package release authorization (the current source license is GPL-3.0-or-later and the repository remains private; this document does not authorize publication); curator key/agent token rotation; claim status and tombstone retention; Axiom UI seam; RepNet canonical mapping; named staffing, dates, budget, and support ownership.
+
+## 11. Public SWM curator-promotion deployment (2026-11-15)
+
+Commit `8edd593` on private `OpenDKG/tracabot` `main` (pushed non-force) switches
+community-evidence projection from a private allowlist requirement to an explicitly
+configured public Context Graph. Clean-tree checks: `npm test` 698 pass, 0 fail;
+`test:commands` exit 0; production audit 0 vulnerabilities; pack 82 files; syntax and
+`git diff --check` clean.
+
+Live target is the original public graph
+`0x6c6ad1453153ea0dc5e0c86524e1756aa279C1Ad/tracabot` with
+`did:dkg:agent:0x6c6ad1453153ea0dc5e0c86524e1756aa279C1Ad` as curator. The daemon
+reports `accessPolicy: public`, subscribed, and the curator metadata matches. The
+projection token is agent-scoped (the node-admin subscription route returns 403), not
+the node-operator token. The old private
+`<curator>/tracabot-community-evidence-v1` graph remains intact and unused; no old
+graph data was migrated and no old public records were rewritten.
+
+Public SWM is **not** curator-only. Promotion is application policy plus consumer
+filtering by curator author, `authorityClass=curator_promotion`, and the promoted
+record shape. An issuer string is not platform-verified approval and cannot authorize
+join removal. The 31 legacy `ban_executed` records remain historical context; the
+production selector ignores them and any test-scoped records.
+
+One synthetic public transport probe was written through the real outbox after tests:
+claim `claim_a14f3aba74600cd03d8f28b9`, content-only, `testMode=true`, revisions 1
+(active) and 3 (withdrawn), authored by the curator. MCP `dkg_query` with
+`view: "shared-working-memory"` returned both revisions with `curator_promotion`,
+`content_only`, and the configured issuer; the same query with
+`view: "working-memory"` returned no rows. Production trust selectors exclude
+`testMode=true`, so the probe is not a finding and is not counted as curator-attributed
+production context. Public writes are irreversible in practice: the probe is retained
+as withdrawn history rather than deleted. No live user report, ban, message, or raw
+private data was written.
+
+Deployment backup: `data/state-backups/tracabot-events-pre-public-graph-20261116T011646Z.sqlite`,
+`integrity_check=ok`, 24,467 events, sha256
+`d2cb4abb335955f1a5ed24d192a2555eddafd079c2b2d9d0c9b385a6b469f7e7`. The single bot was
+stopped, `.env` target switched atomically, and restarted once. `.env` is 0600;
+`shareConsentChats` and `hostedGroupAllowlist` remain empty, so live report/ban
+projection remains source-consent-gated and the live outbox is empty. Verifiable
+Memory, on-chain registration, gas, and TRAC are unused.
