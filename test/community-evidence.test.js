@@ -309,6 +309,15 @@ test('curation enqueues a group report only with explicit consent and never a pr
   }).accepted, true);
   await curateForwardedReports({ store: privateStore, dkg, config: { ...CONFIG, graphProjection: true }, now: now + 1000 });
   assert.equal(privateStore.communityEvidenceStats().pending || 0, 0);
+
+  const weakStore = makeStore();
+  assert.equal(weakStore.admitForwardedReport({
+    report: { ...base, reportId: 'fwd_weak_aaaaaaaaaa', fingerprint: 'e'.repeat(64), contentText: 'hello there', contentFingerprint: 'f'.repeat(64), assessment: { score: 0, contentScore: 0, indicators: [], attribution: { attributable: true }, priorEvidence: { lookup: 'available' } } },
+    limits: {},
+    now
+  }).accepted, true);
+  await curateForwardedReports({ store: weakStore, dkg, config: { ...CONFIG, graphProjection: true }, now: now + 1000 });
+  assert.equal(weakStore.communityEvidenceStats().pending || 0, 0);
 });
 
 test('reconciliation requires exact identity and never turns unauthenticated graph context into high assurance', () => {

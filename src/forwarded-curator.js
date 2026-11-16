@@ -184,7 +184,8 @@ export async function curateForwardedReports({
       });
       store.incrementMetric?.(`forwarded_curation_${decision.category}`);
       results.push({ reportId: row.report_id, status, category: decision.category });
-      if (row.source_chat_id && config?.graphProjection === true) {
+      if (row.source_chat_id && config?.graphProjection === true
+        && ['possible_impersonation', 'possible_scam_attempt', 'contradicted_or_withdrawn'].includes(decision.category)) {
         const curation = {
           status,
           category: decision.category,

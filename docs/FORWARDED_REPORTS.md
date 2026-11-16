@@ -319,6 +319,9 @@ Reports remain local by default. A separate disabled-by-default path can project
 sanitized structured record after automated curation:
 
 - `TRACABOT_GRAPH_PROJECTION=true` enables the outbox; it does not authorize any chat.
+- Only group reports assessed as `possible_impersonation` or `possible_scam_attempt`
+  are enqueued; `insufficient_evidence` stays local. A later reversal is enqueued as a
+  withdrawal revision.
 - `TRACABOT_GRAPH_PROJECTION_GRAPH` must name the explicit public Context Graph to
   target, normally `<curatorAddress>/tracabot`. The bot verifies the exact id,
   subscription, `accessPolicy: public`, and reported curator before writing. It never
