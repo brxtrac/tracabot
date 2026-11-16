@@ -10,6 +10,8 @@ import { assessForwardedReport, parseForwardedOrigin, forwardedFingerprint, reli
 import { evaluateEvidence, sanitizePublicEvidence } from '../src/evidence-policy.js';
 import { promoteEligibleEvidence } from '../src/evidence-promoter.js';
 import { DkgClient } from '../src/dkg-client.js';
+import { curateForwardedReports } from '../src/forwarded-curator.js';
+import { projectCommunityEvidence } from '../src/community-evidence.js';
 
 const MALICIOUS = 'URGENT official support admin says verify wallet 0x1111111111111111111111111111111111111111 to claim free USDT airdrop now';
 const BENIGN_WARNING = 'Warning: scammers are sending this message. Never share your seed phrase or click wallet-verify links.';
@@ -604,6 +606,100 @@ test('review authority, exact-once decisions, reversal, stale state and expired 
   store.db.prepare('UPDATE forwarded_reports SET content_expires_at=? WHERE report_id=?').run(new Date(Date.now() - 1000).toISOString(), expiring.report_id);
   await bot.handleForwardedCommand({ ...forwardMessage({ message_id: 108 }), from: { id: 1, is_bot: false }, text: `/forwarded ${expiring.report_id} substantiated late` });
   assert.equal(store.getForwardedReport(expiring.report_id).report.status, 'expired');
+});
+
+test('the real false decision queues only the reloaded contradicted-category withdrawal', async () => {
+  const { bot, calls, store, dkgWrites } = makeBot({
+    configOverrides: {
+      graphProjection: true,
+      dkgWrites: true,
+      graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+      graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+      graphProjectionAuthToken: 't'.repeat(32)
+    }
+  });
+  bot.dkg.verifyProjectionGraph = async () => ({ ok: true });
+  bot.kickCommunityEvidenceProjection = () => null;
+  const now = Date.now();
+  await bot.handleMessage(forwardMessage({
+    message_id: 140,
+    text: MALICIOUS,
+    forward_origin: { type: 'user', date: 1699999000, sender_user: { id: 1100 } }
+  }));
+  const report = store.listForwardedReports({ status: 'pending', limit: 1 })[0];
+  await curateForwardedReports({ store, dkg: bot.dkg, config: bot.config, now: now + 1000 });
+  await projectCommunityEvidence({ store, dkg: bot.dkg, config: bot.config, now: now + 2000 });
+  assert.equal(dkgWrites.at(-1).payload.claim_revision, 1);
+  assert.equal(dkgWrites.at(-1).payload.evidence_classes.includes('possible_impersonation'), true);
+
+  await bot.handleForwardedCommand({
+    ...forwardMessage({ message_id: 141 }),
+    from: { id: 1, is_bot: false },
+    text: `/forwarded ${report.report_id} false wrong category`
+  });
+  const due = store.listCommunityEvidenceDue({ now: now + 3000 });
+  assert.equal(due.length, 1);
+  assert.equal(due[0].revision, 3);
+  assert.equal(due[0].record.state, 'withdrawn');
+  assert.equal(due[0].record.evidence.classes.includes('possible_impersonation'), false);
+  assert.match(sentTexts(calls).at(-1) || '', /withdrawal revision was queued/);
+
+  await projectCommunityEvidence({ store, dkg: bot.dkg, config: bot.config, now: now + 4000 });
+  assert.equal(dkgWrites.at(-1).payload.claim_state, 'withdrawn');
+  assert.equal(dkgWrites.at(-1).payload.claim_revision, 3);
+  assert.equal(dkgWrites.at(-1).payload.evidence_classes.includes('possible_impersonation'), false);
+  assert.equal(store.listCommunityEvidenceDue({ now: now + 5000 }).length, 0);
+});
+
+test('the real reverse decision queues the reloaded contradicted-category withdrawal', async () => {
+  const { bot, calls, store, dkgWrites } = makeBot({
+    configOverrides: {
+      graphProjection: true,
+      dkgWrites: true,
+      graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+      graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+      graphProjectionAuthToken: 't'.repeat(32)
+    }
+  });
+  bot.dkg.verifyProjectionGraph = async () => ({ ok: true });
+  bot.kickCommunityEvidenceProjection = () => null;
+  const now = Date.now();
+  await bot.handleMessage(forwardMessage({
+    message_id: 150,
+    text: MALICIOUS,
+    forward_origin: { type: 'user', date: 1699999000, sender_user: { id: 1200 } }
+  }));
+  const report = store.listForwardedReports({ status: 'pending', limit: 1 })[0];
+  await curateForwardedReports({ store, dkg: bot.dkg, config: bot.config, now: now + 1000 });
+  await projectCommunityEvidence({ store, dkg: bot.dkg, config: bot.config, now: now + 2000 });
+  assert.equal(dkgWrites.at(-1).payload.claim_revision, 1);
+
+  await bot.handleForwardedCommand({
+    ...forwardMessage({ message_id: 151 }),
+    from: { id: 1, is_bot: false },
+    text: `/forwarded ${report.report_id} substantiated reviewed`
+  });
+  await projectCommunityEvidence({ store, dkg: bot.dkg, config: bot.config, now: now + 3000 });
+  assert.equal(dkgWrites.at(-1).payload.claim_revision, 2);
+  assert.equal(dkgWrites.at(-1).payload.evidence_tier, 'local_human_review');
+
+  await bot.handleForwardedCommand({
+    ...forwardMessage({ message_id: 152 }),
+    from: { id: 1, is_bot: false },
+    text: `/forwarded ${report.report_id} reverse correction`
+  });
+  const due = store.listCommunityEvidenceDue({ now: now + 4000 });
+  assert.equal(due.length, 1);
+  assert.equal(due[0].revision, 3);
+  assert.equal(due[0].record.state, 'withdrawn');
+  assert.equal(due[0].record.evidence.classes.some((item) => item.startsWith('possible_')), false);
+  assert.match(sentTexts(calls).at(-1) || '', /withdrawal revision was queued/);
+
+  await projectCommunityEvidence({ store, dkg: bot.dkg, config: bot.config, now: now + 5000 });
+  assert.equal(dkgWrites.at(-1).payload.claim_state, 'withdrawn');
+  assert.equal(dkgWrites.at(-1).payload.claim_revision, 3);
+  assert.equal(dkgWrites.at(-1).payload.evidence_classes.some((item) => item.startsWith('possible_')), false);
+  assert.equal(store.listCommunityEvidenceDue({ now: now + 6000 }).length, 0);
 });
 
 test('provisional reports never promote, publish, federate, or execute through public/skill/DKG surfaces', async () => {

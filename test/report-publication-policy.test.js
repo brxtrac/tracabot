@@ -385,6 +385,27 @@ test('a pending automated revision is withheld after a human review revision is 
   assert.equal(writes[0].event.payload.evidence_tier, 'local_human_review');
 });
 
+test('a stale pre-decision withdrawal is withheld at delivery', async () => {
+  const store = makeStore();
+  const now = Date.now();
+  const reportId = 'fwd_stalewithdraw001';
+  admit(store, { reportId, fingerprint: 'a'.repeat(64) }, now);
+  await curateForwardedReports({ store, dkg: fakeDkg(), config: CONFIG, now: now + 1000 });
+  await projectCommunityEvidence({ store, dkg: fakeDkg(), config: CONFIG, now: now + 2000 });
+  const before = store.getForwardedReport(reportId).report;
+  store.decideForwardedReport({ reportId, decision: 'false', reviewerId: '1', now: now + 3000 });
+  const stale = reportEvidenceRecord({ ...before, status: 'false_report' }, { config: CONFIG });
+  assert.equal(stale.evidence.classes.some((item) => item.startsWith('possible_')), true);
+  const queued = enqueueCommunityEvidence({ store, record: stale, report: { ...before, status: 'false_report' }, config: CONFIG });
+  assert.equal(queued.enqueued, true);
+
+  const writes = [];
+  const result = await projectCommunityEvidence({ store, dkg: fakeDkg(writes), config: CONFIG, now: now + 4000 });
+  assert.equal(result.results[0].status, 'withheld');
+  assert.equal(result.results[0].reason, 'withdrawal_category_mismatch');
+  assert.equal(writes.length, 0);
+});
+
 test('a pre-policy report stays local even when its source has explicit sharing consent', () => {
   const store = makeStore();
   const now = Date.now();
@@ -438,8 +459,9 @@ test('a sent report-scoped projection gets a revisioned withdrawal and never a w
   await projectCommunityEvidence({ store, dkg: fakeDkg(), config: CONFIG, now: now + 2000 });
   const sent = store.getForwardedReport('fwd_withdraw0000001').report;
   store.decideForwardedReport({ reportId: sent.report_id, decision: 'false', reviewerId: '1', reason: 'test withdrawal', now: now + 3000 });
-  const withdrawn = { ...sent, status: 'false_report' };
+  const withdrawn = store.getForwardedReport('fwd_withdraw0000001').report;
   const record = reportEvidenceRecord(withdrawn, { config: CONFIG });
+  assert.equal(record.evidence.classes.includes('possible_scam_attempt'), false);
   assert.equal(enqueueCommunityEvidence({ store, record, report: withdrawn, config: CONFIG }).enqueued, true);
   const writes = [];
   const result = await projectCommunityEvidence({ store, dkg: fakeDkg(writes), config: CONFIG, now: now + 4000 });

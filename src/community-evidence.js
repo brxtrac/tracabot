@@ -732,6 +732,16 @@ export async function projectCommunityEvidence({
         continue;
       }
       if (record.state === 'withdrawn') {
+        // A correction built from the pre-decision row can carry the old
+        // possible_* category. The stored row is authoritative; withhold such
+        // a stale withdrawal instead of publishing a contradictory label.
+        const currentCategory = String(report.curation?.category || '');
+        const expectedCategory = REPORT_PUBLICATION_CATEGORIES.includes(currentCategory) ? currentCategory : '';
+        if (reportRecordCategory(record) !== expectedCategory) {
+          store.markCommunityEvidenceWithheld({ outboxId, reason: 'withdrawal_category_mismatch', now });
+          results.push({ outboxId, status: 'withheld', reason: 'withdrawal_category_mismatch' });
+          continue;
+        }
         const prior = store.latestSentCommunityEvidenceForClaim?.(record.claim_id, outboxId) || null;
         const withdrawal = reportWithdrawalEligibility(report, { prior });
         if (!withdrawal.ok) {
@@ -890,7 +900,8 @@ export function reconcileCommunityEvidence({
       action: 'collect',
       graphStatus: 'not_checked',
       reasons: ['an exact stable subject is required; usernames and display names are not identity'],
-      independentRoots: 0,
+      distinctLocalContributions: 0,
+      distinctReporters: 0,
       localReports: 0,
       localBans: 0,
       graphItems: 0,
@@ -923,15 +934,23 @@ export function reconcileCommunityEvidence({
   const humanReports = activeReports.filter((report) => report.status === 'substantiated');
   const reviewed = humanReports.length > 0
     || authenticatedGraph.some((item) => item.claimLevel === 'confirmed_scam' || item.eventType === 'review_upheld');
-  const independentRoots = independentRootCount([
-    ...activeReports.map((report) => ({ report_id: report.report_id, claim_id: evidenceClaimId('telegram_report', report.report_id) })),
+  const knownReporters = new Set();
+  let unknownReporterReports = 0;
+  for (const report of activeReports) {
+    const submitter = String(report.submitter_id || '').trim();
+    if (submitter) knownReporters.add(submitter);
+    else unknownReporterReports += 1;
+  }
+  const distinctReporters = knownReporters.size;
+  // Repeated reports from one submitter are one local contribution. All
+  // reports with no submitter ID are one unknown contribution, never more.
+  const distinctLocalContributions = independentRootCount([
+    ...[...knownReporters].map((submitter) => ({ eventId: `reporter:${submitter}` })),
+    ...(unknownReporterReports ? [{ eventId: 'reporter:unknown' }] : []),
     ...activeBans.map((event) => ({ eventId: event.id, claim_id: evidenceClaimId('native_admin_ban', event.id) })),
     ...authenticatedGraph.map((item) => ({ eventId: item.eventId }))
   ]);
-  const distinctReporters = new Set(activeReports.map((report) => String(report.submitter_id || '')).filter(Boolean)).size;
-  // Repeated reports from one submitter, even with different message text, are
-  // one source. Do not label them as independent local signals.
-  const supportedSuspicion = !reviewed && independentRoots >= 2
+  const supportedSuspicion = !reviewed && distinctLocalContributions >= 2
     && (activeBans.length > 0 || distinctReporters >= 2);
   const tier = reviewed
     ? 'high_assurance_local'
@@ -958,7 +977,7 @@ export function reconcileCommunityEvidence({
             : 'no_match';
   const reasons = [];
   if (reviewed) reasons.push('an exact local human review substantiated this subject; the claim stays scoped to this community');
-  if (supportedSuspicion) reasons.push('multiple independent local signals support suspicion; this is not a confirmed scam and not a cross-community sanction');
+  if (supportedSuspicion) reasons.push('multiple distinct local contributions support suspicion; this is not a confirmed scam and not a cross-community sanction');
   if (activeReports.length) reasons.push(`${activeReports.length} active local report(s)`);
   if (activeBans.length) reasons.push(`${activeBans.length} observed native admin ban(s); the reason may be unknown and context is not cause`);
   if (curatorAttributedGraph.length) reasons.push('shared records are curator-attributed application context; public SWM does not enforce curator-only writes and authorship is not cryptographic approval');
@@ -977,7 +996,8 @@ export function reconcileCommunityEvidence({
     action,
     graphStatus,
     reasons,
-    independentRoots,
+    distinctLocalContributions,
+    distinctReporters,
     localReports: activeReports.length,
     localBans: activeBans.length,
     graphItems: graphItems.length,
@@ -1017,7 +1037,7 @@ export function formatCommunityCheck(view = {}) {
   return [
     `Check: ${subject}`,
     `Assessment: ${tierLabels[view.tier] || view.tier}`,
-    `Local: ${view.localReports || 0} active report(s), ${view.localBans || 0} observed ban(s), ${view.independentRoots || 0} independent root(s)`,
+    `Local: ${view.localReports || 0} active report(s), ${view.localBans || 0} observed ban(s), ${view.distinctReporters || 0} distinct reporter(s), ${view.distinctLocalContributions || 0} distinct local contribution(s)`,
     `Shared graph: ${graphLabels[view.graphStatus] || view.graphStatus || 'unknown'}`,
     `Action: ${view.action === 'review_and_consider_local_action' ? 'local admin review; no automatic sanction' : view.action === 'private_admin_review' ? 'private admin review suggested; no automatic sanction' : 'collect only; no automatic sanction'}`,
     ...(view.reasons?.length ? [`Reasons: ${view.reasons.join('; ')}`] : []),

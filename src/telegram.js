@@ -4598,8 +4598,12 @@ export class TelegramShieldBot {
       try { this.store.completeEffect?.(effectKey, { status: 'reversed', priorStatus: result.priorStatus }); } catch {}
       this.communityCheckCache.clear();
       this.communityCheckLastAt.clear();
-      await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: 'reversed' }, { config: this.config }), { ...report, status: 'reversed' });
-      await this.sendCleanCommandReply(message, `↩️ Reversed ${report.report_id}. Prior outcome ${result.priorStatus} no longer counts toward reporter reliability or corroboration. No global blacklist, sanction, or group notification was created; if a sanitized report-scoped revision was sent, a withdrawal revision was queued.`);
+      let correctedReport = null;
+      try { correctedReport = this.store.getForwardedReport?.(report.report_id)?.report || null; } catch {}
+      const enqueueResult = correctedReport
+        ? await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord(correctedReport, { config: this.config }), correctedReport)
+        : { enqueued: false, reason: 'report_reference_missing' };
+      await this.sendCleanCommandReply(message, `↩️ Reversed ${report.report_id}. Prior outcome ${result.priorStatus} no longer counts toward reporter reliability or corroboration. No global blacklist, sanction, or group notification was created. ${this.forwardedCorrectionDisposition(enqueueResult)}`);
       return;
     }
     const effectKey = `forwarded-review:${report.report_id}`;
@@ -4666,13 +4670,23 @@ export class TelegramShieldBot {
     try { this.store.completeEffect?.(effectKey, { status: result.status }); } catch {}
     this.communityCheckCache.clear();
     this.communityCheckLastAt.clear();
+    let correctionDisposition = '';
     if (['substantiated', 'false'].includes(action)) {
-      await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: result.status }, { config: this.config }), { ...report, status: result.status });
+      let storedReport = null;
+      try { storedReport = this.store.getForwardedReport?.(report.report_id)?.report || null; } catch {}
+      if (action === 'false') {
+        const enqueueResult = storedReport
+          ? await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord(storedReport, { config: this.config }), storedReport)
+          : { enqueued: false, reason: 'report_reference_missing' };
+        correctionDisposition = this.forwardedCorrectionDisposition(enqueueResult);
+      } else if (storedReport) {
+        await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord(storedReport, { config: this.config }), storedReport);
+      }
     }
     const labels = {
       substantiated: '✅ Marked substantiated for local review history. This is not a global blacklist or automatic sanction.',
       unsubstantiated: '◻️ Marked unsubstantiated. This is neutral and is not treated as dishonest reporting.',
-      false: '⚠️ Marked as a false report. The bounded reporter-reliability penalty applies; no global finding was created, and a previously sent sanitized report revision receives a withdrawal revision.'
+      false: `⚠️ Marked as a false report. The bounded reporter-reliability penalty applies; no global finding was created. ${correctionDisposition || 'No public withdrawal was queued.'}`
     };
     await this.sendCleanCommandReply(message, `${labels[action]} Report ${report.report_id}. Raw content remains private and expires on its retention schedule.`);
   }
@@ -4850,20 +4864,35 @@ export class TelegramShieldBot {
       return;
     }
     const pending = report.status === 'pending';
+    let scheduling = 'not_pending';
     if (pending) {
+      const now = Date.now();
+      scheduling = 'failed';
       try {
-        this.store.markForwardedReportForReassessment?.({ reportId: report.report_id, now: Date.now() });
-      } catch {}
+        const marked = Number(this.store.markForwardedReportForReassessment?.({ reportId: report.report_id, now }) || 0);
+        const after = this.store.getForwardedCuration?.(report.report_id) || null;
+        const dueNow = Boolean(after?.next_at) && Date.parse(after.next_at) <= now;
+        // Only claim a queue when a row is actually due; deferred or absent
+        // curation is stored but not rescheduled here.
+        scheduling = marked > 0 || dueNow ? 'queued' : 'not_scheduled';
+      } catch {
+        scheduling = 'failed';
+      }
+      let peersMarked = 0;
       if (report.target_user_id) {
         try {
-          this.store.markForwardedReportsForReassessment?.({ targetUserId: report.target_user_id, exceptReportId: report.report_id, now: Date.now() });
+          peersMarked = Number(this.store.markForwardedReportsForReassessment?.({ targetUserId: report.target_user_id, exceptReportId: report.report_id, now }) || 0);
         } catch {}
       }
-      this.kickForwardedCuration(true);
+      if (scheduling === 'queued' || peersMarked > 0) this.kickForwardedCuration(true);
     }
-    await this.sendCleanCommandReply(message, pending
-      ? `Thanks—your note was attached locally to ${report.report_id} and queued for reassessment. It is not a confirmed scam or a publish instruction.`
-      : `Thanks—your note was attached locally to ${report.report_id}. It already has a final local outcome, so automated reassessment does not run. It is not a confirmed scam or a publish instruction.`);
+    const schedulingText = {
+      queued: 'and scheduled for reassessment',
+      not_scheduled: '. This report is not currently scheduled for automated reassessment, so no reassessment was queued',
+      failed: ', but automated reassessment could not be scheduled',
+      not_pending: '. It already has a final local outcome, so automated reassessment does not run'
+    }[scheduling];
+    await this.sendCleanCommandReply(message, `Thanks—your note was attached locally to ${report.report_id}${schedulingText}. It is not a confirmed scam or a publish instruction.`);
   }
 
   async handleSetupCommand(message = {}) {
@@ -8566,6 +8595,22 @@ export class TelegramShieldBot {
       console.error(`community evidence enqueue failed: ${error instanceof Error ? error.message : String(error)}`);
       return { enqueued: false, reason: 'enqueue_failed' };
     }
+  }
+
+  forwardedCorrectionDisposition(result = {}) {
+    if (result?.enqueued === true) {
+      return 'A sanitized report-scoped withdrawal revision was queued; it has not necessarily been delivered to a graph.';
+    }
+    const reason = String(result?.reason || '');
+    if (reason === 'already_queued') return 'A matching sanitized report-scoped withdrawal revision was already queued; no duplicate was added.';
+    if (reason === 'no_sent_projection') return 'No sent sanitized report-scoped revision exists, so no withdrawal was needed.';
+    if (reason === 'legacy_report_policy') return 'This report predates the report-scoped publication policy, so it stays local-only and no public withdrawal was queued.';
+    if (reason === 'graph_projection_disabled' || reason === 'projection_graph_not_configured') {
+      return 'Public report-scoped projection is disabled or not configured, so no withdrawal was queued.';
+    }
+    if (reason === 'report_reference_missing') return 'The stored report reference could not be re-read, so no public withdrawal was queued.';
+    if (reason === 'enqueue_failed') return 'The local projection queue could not be updated, so no public withdrawal was queued.';
+    return 'No public withdrawal was queued; the local decision is unchanged.';
   }
 
   async handleNativeAdminBan(chatMemberUpdate, member, oldStatus, newStatus) {

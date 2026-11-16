@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TelegramShieldBot } from '../src/telegram.js';
 import { EventStore } from '../src/store.js';
+import { evidenceClaimId } from '../src/community-evidence.js';
 
 function makeBot({ configOverrides = {}, dkgEvidence = { ok: true, evidence: [] } } = {}) {
   const calls = [];
@@ -194,6 +195,182 @@ test('/supplement accepts the original reporter, stays local, and rejects anothe
   const stranger = { ...reporter, from: { id: 9001, username: 'stranger' } };
   await bot.handleSupplementCommand(stranger);
   assert.equal(store.all().filter((event) => event.event_type === 'forwarded_report_supplement').length, 1);
+});
+
+test('/supplement reports the actual reassessment scheduling state', async () => {
+  const { bot, calls, store } = makeBot();
+  bot.kickForwardedCuration = () => null;
+  const now = Date.now();
+  const admit = (reportId, submitterId) => store.admitForwardedReport({
+    report: {
+      reportId,
+      fingerprint: `${reportId}-fingerprint`.slice(0, 64).padEnd(64, 'x'),
+      submitterId,
+      targetUserId: '',
+      originType: 'hidden_user',
+      contentFingerprint: `${reportId}-content`.slice(0, 64).padEnd(64, 'y'),
+      contentText: 'suspicious text',
+      assessment: { score: 20, indicators: [] }
+    },
+    limits: {},
+    now
+  });
+
+  const deferred = admit('fwd_1000000000000001', '6101');
+  assert.equal(deferred.accepted, true);
+  store.saveForwardedCuration({
+    reportId: 'fwd_1000000000000001',
+    status: 'deferred',
+    category: 'insufficient_evidence',
+    rulesetVersion: 'test',
+    reasons: ['retries exhausted'],
+    evidenceRefs: { report_id: 'fwd_1000000000000001' },
+    attempts: 3,
+    nextAt: '',
+    assessedAt: new Date().toISOString()
+  });
+  await bot.handleSupplementCommand({
+    message_id: 30,
+    chat: { id: 6101, type: 'private' },
+    from: { id: 6101, username: 'deferred-reporter' },
+    text: '/supplement fwd_1000000000000001 deferred context'
+  });
+  assert.match(sentTexts(calls).at(-1), /not currently scheduled for automated reassessment/);
+  assert.doesNotMatch(sentTexts(calls).at(-1), /queued for reassessment/);
+  assert.equal(store.getForwardedCuration('fwd_1000000000000001').next_at, '');
+
+  assert.equal(admit('fwd_2000000000000002', '6102').accepted, true);
+  store.saveForwardedCuration({
+    reportId: 'fwd_2000000000000002',
+    status: 'assessed',
+    category: 'possible_scam_attempt',
+    rulesetVersion: 'test',
+    reasons: ['synthetic'],
+    evidenceRefs: { report_id: 'fwd_2000000000000002' },
+    attempts: 1,
+    nextAt: new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    assessedAt: new Date().toISOString()
+  });
+  await bot.handleSupplementCommand({
+    message_id: 31,
+    chat: { id: 6102, type: 'private' },
+    from: { id: 6102, username: 'scheduled-reporter' },
+    text: '/supplement fwd_2000000000000002 new context'
+  });
+  assert.match(sentTexts(calls).at(-1), /scheduled for reassessment/);
+  assert.ok(Date.parse(store.getForwardedCuration('fwd_2000000000000002').next_at) <= Date.now() + 1000);
+
+  assert.equal(admit('fwd_3000000000000003', '6103').accepted, true);
+  store.saveForwardedCuration({
+    reportId: 'fwd_3000000000000003',
+    status: 'assessed',
+    category: 'possible_scam_attempt',
+    rulesetVersion: 'test',
+    reasons: ['synthetic'],
+    evidenceRefs: { report_id: 'fwd_3000000000000003' },
+    attempts: 1,
+    nextAt: new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    assessedAt: new Date().toISOString()
+  });
+  const originalMark = store.markForwardedReportForReassessment;
+  store.markForwardedReportForReassessment = () => { throw new Error('synthetic scheduling failure'); };
+  try {
+    await bot.handleSupplementCommand({
+      message_id: 32,
+      chat: { id: 6103, type: 'private' },
+      from: { id: 6103, username: 'failed-reporter' },
+      text: '/supplement fwd_3000000000000003 failed context'
+    });
+  } finally {
+    store.markForwardedReportForReassessment = originalMark;
+  }
+  assert.match(sentTexts(calls).at(-1), /could not be scheduled/);
+  assert.doesNotMatch(sentTexts(calls).at(-1), /queued for reassessment|scheduled for reassessment/);
+  assert.equal(store.all().filter((event) => event.event_type === 'forwarded_report_supplement').length, 3);
+});
+
+test('false and reverse replies describe the actual withdrawal outcome', async () => {
+  const queueConfig = {
+    graphProjection: true,
+    dkgWrites: true,
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    graphProjectionAuthToken: 't'.repeat(32)
+  };
+  const seed = (store, reportId, policy = '') => store.admitForwardedReport({
+    report: {
+      reportId,
+      fingerprint: `${reportId}-f`.padEnd(64, 'a').slice(0, 64),
+      submitterId: '5001',
+      targetUserId: '777',
+      originType: 'user',
+      originRef: 'origin',
+      originDate: 1699999000,
+      contentFingerprint: `${reportId}-c`.padEnd(64, 'b').slice(0, 64),
+      contentText: 'official support verify wallet 0x1111111111111111111111111111111111111111',
+      contentTruncated: false,
+      sourceChatId: '-100999',
+      publicationPolicy: policy,
+      assessment: { score: 60, contentScore: 60, indicators: ['impersonation'], attribution: { attributable: true }, priorEvidence: { lookup: 'available' } }
+    },
+    limits: {},
+    now: Date.now()
+  });
+  const command = (bot, reportId, action) => bot.handleForwardedCommand({
+    message_id: 50,
+    chat: { id: 6201, type: 'private' },
+    from: { id: 1, is_bot: false },
+    text: `/forwarded ${reportId} ${action} test`
+  });
+  const markLegacySent = (store, reportId) => {
+    const now = Date.now();
+    const claimId = evidenceClaimId('telegram_report', reportId);
+    const outboxId = `${claimId}:r1`;
+    store.enqueueCommunityEvidence({ outboxId, record: { claim_id: claimId, revision: 1, state: 'active' }, publicationBasis: 'explicit', now });
+    store.claimCommunityEvidence({ outboxId, now });
+    store.completeCommunityEvidence({ outboxId, reference: 'legacy-sent', now });
+  };
+
+  const noSent = makeBot({ configOverrides: queueConfig });
+  noSent.bot.kickCommunityEvidenceProjection = () => null;
+  assert.equal(seed(noSent.store, 'fwd_4000000000000001', 'tracabot-report-publication-v1').accepted, true);
+  await command(noSent.bot, 'fwd_4000000000000001', 'false');
+  assert.match(sentTexts(noSent.calls).at(-1), /No sent sanitized report-scoped revision exists/);
+
+  const noSentReverse = makeBot({ configOverrides: queueConfig });
+  noSentReverse.bot.kickCommunityEvidenceProjection = () => null;
+  assert.equal(seed(noSentReverse.store, 'fwd_4000000000000002', 'tracabot-report-publication-v1').accepted, true);
+  noSentReverse.store.decideForwardedReport({ reportId: 'fwd_4000000000000002', decision: 'substantiated', reviewerId: '1', now: Date.now() });
+  await command(noSentReverse.bot, 'fwd_4000000000000002', 'reverse');
+  assert.match(sentTexts(noSentReverse.calls).at(-1), /No sent sanitized report-scoped revision exists/);
+
+  const legacy = makeBot({ configOverrides: queueConfig });
+  legacy.bot.kickCommunityEvidenceProjection = () => null;
+  assert.equal(seed(legacy.store, 'fwd_4000000000000003').accepted, true);
+  markLegacySent(legacy.store, 'fwd_4000000000000003');
+  await command(legacy.bot, 'fwd_4000000000000003', 'false');
+  assert.match(sentTexts(legacy.calls).at(-1), /predates the report-scoped publication policy/);
+  assert.equal(legacy.store.listCommunityEvidenceDue({ now: Date.now() + 60 * 1000 }).length, 0);
+
+  const legacyReverse = makeBot({ configOverrides: queueConfig });
+  legacyReverse.bot.kickCommunityEvidenceProjection = () => null;
+  assert.equal(seed(legacyReverse.store, 'fwd_4000000000000004').accepted, true);
+  markLegacySent(legacyReverse.store, 'fwd_4000000000000004');
+  legacyReverse.store.decideForwardedReport({ reportId: 'fwd_4000000000000004', decision: 'substantiated', reviewerId: '1', now: Date.now() });
+  await command(legacyReverse.bot, 'fwd_4000000000000004', 'reverse');
+  assert.match(sentTexts(legacyReverse.calls).at(-1), /predates the report-scoped publication policy/);
+  assert.equal(legacyReverse.store.listCommunityEvidenceDue({ now: Date.now() + 60 * 1000 }).length, 0);
+
+  const disabled = makeBot();
+  assert.equal(seed(disabled.store, 'fwd_4000000000000005', 'tracabot-report-publication-v1').accepted, true);
+  await command(disabled.bot, 'fwd_4000000000000005', 'false');
+  assert.match(sentTexts(disabled.calls).at(-1), /disabled or not configured, so no withdrawal was queued/);
+
+  const disabledReverse = makeBot();
+  assert.equal(seed(disabledReverse.store, 'fwd_4000000000000006', 'tracabot-report-publication-v1').accepted, true);
+  disabledReverse.store.decideForwardedReport({ reportId: 'fwd_4000000000000006', decision: 'substantiated', reviewerId: '1', now: Date.now() });
+  await command(disabledReverse.bot, 'fwd_4000000000000006', 'reverse');
+  assert.match(sentTexts(disabledReverse.calls).at(-1), /disabled or not configured, so no withdrawal was queued/);
 });
 
 test('/setup requires a live group admin, an operator allowlist, and can revoke consent', async () => {

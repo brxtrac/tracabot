@@ -392,9 +392,26 @@ test('repeated reports from one submitter are collected context, not independent
     history: []
   });
   assert.equal(sameReporter.localReports, 2);
-  assert.equal(sameReporter.independentRoots, 2);
+  assert.equal(sameReporter.distinctReporters, 1);
+  assert.equal(sameReporter.distinctLocalContributions, 1);
   assert.equal(sameReporter.tier, 'collected');
   assert.equal(sameReporter.action, 'collect');
+  assert.match(formatCommunityCheck(sameReporter), /1 distinct reporter\(s\), 1 distinct local contribution\(s\)/);
+  assert.doesNotMatch(formatCommunityCheck(sameReporter), /independent root/);
+
+  const unknownReporters = reconcileCommunityEvidence({
+    subject: { type: 'telegram_user', exact: '777' },
+    reports: [
+      report({ report_id: 'fwd_unknown00000001', submitter_id: '' }),
+      report({ report_id: 'fwd_unknown00000002', submitter_id: '', content_fingerprint: 'b'.repeat(64) })
+    ],
+    bans: [],
+    history: []
+  });
+  assert.equal(unknownReporters.localReports, 2);
+  assert.equal(unknownReporters.distinctReporters, 0);
+  assert.equal(unknownReporters.distinctLocalContributions, 1);
+  assert.equal(unknownReporters.tier, 'collected');
 });
 
 test('a local human review is the only high-assurance local tier; two bans alone stay review-only', () => {
