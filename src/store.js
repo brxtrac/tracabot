@@ -116,6 +116,7 @@ export class EventStore {
         content_text TEXT NOT NULL DEFAULT '',
         content_truncated INTEGER NOT NULL DEFAULT 0,
         source_chat_id TEXT NOT NULL DEFAULT '',
+        publication_policy TEXT NOT NULL DEFAULT '',
         assessment_json TEXT NOT NULL CHECK (json_valid(assessment_json)),
         status TEXT NOT NULL,
         reviewer_id TEXT NOT NULL DEFAULT '',
@@ -167,6 +168,8 @@ export class EventStore {
         revision INTEGER NOT NULL,
         state TEXT NOT NULL,
         scope_chat_id TEXT NOT NULL DEFAULT '',
+        publication_basis TEXT NOT NULL DEFAULT '',
+        source_report_id TEXT NOT NULL DEFAULT '',
         record_json TEXT NOT NULL CHECK (json_valid(record_json)),
         status TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
@@ -203,6 +206,10 @@ export class EventStore {
     if (!observedColumns.has('message_date')) this.db.exec('ALTER TABLE observed_messages ADD COLUMN message_date INTEGER');
     const forwardedColumns = new Set(this.db.prepare('PRAGMA table_info(forwarded_reports)').all().map((column) => column.name));
     if (!forwardedColumns.has('source_chat_id')) this.db.exec("ALTER TABLE forwarded_reports ADD COLUMN source_chat_id TEXT NOT NULL DEFAULT ''");
+    if (!forwardedColumns.has('publication_policy')) this.db.exec("ALTER TABLE forwarded_reports ADD COLUMN publication_policy TEXT NOT NULL DEFAULT ''");
+    const outboxColumns = new Set(this.db.prepare('PRAGMA table_info(community_evidence_outbox)').all().map((column) => column.name));
+    if (!outboxColumns.has('publication_basis')) this.db.exec("ALTER TABLE community_evidence_outbox ADD COLUMN publication_basis TEXT NOT NULL DEFAULT ''");
+    if (!outboxColumns.has('source_report_id')) this.db.exec("ALTER TABLE community_evidence_outbox ADD COLUMN source_report_id TEXT NOT NULL DEFAULT ''");
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS events_dedupe_key ON events(dedupe_key) WHERE dedupe_key IS NOT NULL;
       PRAGMA user_version = 2;
@@ -459,6 +466,7 @@ export class EventStore {
       content_text: row.content_text,
       content_truncated: row.content_truncated === 1,
       source_chat_id: row.source_chat_id || '',
+      publication_policy: row.publication_policy || '',
       assessment: row.assessment_json ? JSON.parse(row.assessment_json) : {},
       status: row.status,
       reviewer_id: row.reviewer_id,
@@ -798,9 +806,9 @@ export class EventStore {
       const inserted = this.db.prepare(`
         INSERT INTO forwarded_reports (
           report_id, fingerprint, submitter_id, target_user_id, origin_type, origin_ref, origin_date,
-          content_fingerprint, content_text, content_truncated, source_chat_id, assessment_json, status,
+          content_fingerprint, content_text, content_truncated, source_chat_id, publication_policy, assessment_json, status,
           created_at, content_expires_at, metadata_expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
       `).run(
         report.reportId,
         report.fingerprint,
@@ -813,6 +821,7 @@ export class EventStore {
         String(report.contentText || '').slice(0, settings.maxContentChars),
         report.contentTruncated === true ? 1 : 0,
         String(report.sourceChatId || ''),
+        String(report.publicationPolicy || ''),
         JSON.stringify(report.assessment || {}),
         nowIso,
         contentExpiresAt,
@@ -906,21 +915,23 @@ export class EventStore {
     return { ok: true, chatId: id, consent: consent === true };
   }
 
-  enqueueCommunityEvidence({ outboxId = '', record = {}, scopeChatId = '', now = Date.now() } = {}) {
+  enqueueCommunityEvidence({ outboxId = '', record = {}, scopeChatId = '', publicationBasis = '', sourceReportId = '', now = Date.now() } = {}) {
     const id = String(outboxId || '');
     if (!id) return { inserted: false, error: 'missing_outbox_id' };
     const nowIso = new Date(now).toISOString();
     const result = this.db.prepare(`
       INSERT OR IGNORE INTO community_evidence_outbox (
-        outbox_id, claim_id, revision, state, scope_chat_id, record_json, status,
-        attempts, next_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+        outbox_id, claim_id, revision, state, scope_chat_id, publication_basis, source_report_id,
+        record_json, status, attempts, next_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
     `).run(
       id,
       String(record.claim_id || ''),
       Number(record.revision || 1),
       String(record.state || 'active'),
       String(scopeChatId || ''),
+      String(publicationBasis || ''),
+      String(sourceReportId || ''),
       JSON.stringify(record),
       nowIso,
       nowIso,
@@ -937,6 +948,8 @@ export class EventStore {
       revision: Number(row.revision || 0),
       state: row.state,
       scope_chat_id: row.scope_chat_id,
+      publication_basis: row.publication_basis || '',
+      source_report_id: row.source_report_id || '',
       record: row.record_json ? JSON.parse(row.record_json) : {},
       status: row.status,
       attempts: Number(row.attempts || 0),
@@ -948,6 +961,22 @@ export class EventStore {
       sent_at: row.sent_at || '',
       withheld_at: row.withheld_at || ''
     };
+  }
+
+  latestCommunityEvidenceForClaim(claimId = '') {
+    if (!claimId) return null;
+    return this.communityEvidenceRow(this.db.prepare(
+      'SELECT * FROM community_evidence_outbox WHERE claim_id = ? ORDER BY revision DESC, created_at DESC LIMIT 1'
+    ).get(String(claimId)));
+  }
+
+  latestSentCommunityEvidenceForClaim(claimId = '', exceptOutboxId = '') {
+    if (!claimId) return null;
+    return this.communityEvidenceRow(this.db.prepare(`
+      SELECT * FROM community_evidence_outbox
+      WHERE claim_id = ? AND status = 'sent' AND outbox_id <> ?
+      ORDER BY revision DESC, sent_at DESC LIMIT 1
+    `).get(String(claimId), String(exceptOutboxId || '')));
   }
 
   listCommunityEvidenceDue({ now = Date.now(), limit = 5 } = {}) {

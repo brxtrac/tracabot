@@ -500,8 +500,8 @@ export function formatForwardedReceipt({
 } = {}) {
   if (mode === 'group') {
     return duplicate
-      ? 'Thanks—this report is already saved for automated assessment.'
-      : 'Thanks for flagging this—report saved for automated assessment.';
+      ? 'Thanks—this report is already saved for automated assessment. Raw content stays private; only a sanitized finding may be shared if evidence is sufficient.'
+      : 'Thanks for flagging this—report saved for automated assessment. Raw content stays private; only a sanitized finding may be shared if evidence is sufficient.';
   }
   const saved = duplicate
     ? `Thanks—this report is already saved as ${reportId}, so it wasn’t counted again.`
@@ -511,7 +511,7 @@ export function formatForwardedReceipt({
     : origin.originType === 'hidden_user'
       ? 'Telegram hid the sender, so this is a message report—not an identified account.'
       : 'This has no Telegram-verifiable individual sender, so this is a message report—not an identified account.';
-  return [saved, identity, 'I’ll assess it automatically as more evidence becomes available.'].filter(Boolean).join(' ');
+  return [saved, identity, 'Raw content and your identity stay private; I’ll assess it automatically and may share only a sanitized finding if evidence is sufficient.'].filter(Boolean).join(' ');
 }
 
 export function formatForwardedDenial(reason = '', retryAfterMs = 0) {

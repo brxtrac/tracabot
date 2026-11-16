@@ -163,7 +163,8 @@ Telegram blocks bot-initiated private messages. A banned user must open the bot'
 ## What is actually live
 
 - `GET /api/public/*` reads sanitized records from the local TRACaBot store. Records are visible only after they are marked for shared/public memory. With `TRACABOT_PUBLIC_READ_DKG=true`, campaign summaries are also queried from the configured DKG Shared Working Memory.
-- `POST /api/public/evidence` is an authenticated, community-scoped write endpoint. It stages an `observation` or `allegation` in local working memory. It never accepts a client-supplied `admin_verified`, `confirmed_scam`, confidence, or ban instruction.
+- `POST /api/public/evidence` is an authenticated, community-scoped write endpoint. It stages an `observation` or `allegation` in local working memory for curator assessment. It never grants direct graph publication and never accepts a client-supplied `admin_verified`, `confirmed_scam`, confidence, or ban instruction.
+- Telegram intake is separate: any user can report by private forward or group reply/mention, and report-scoped curated promotion does not require source-wide group consent. Automatic source-wide sharing of passive messages and native admin bans still requires the existing group consent.
 - `POST /api/public/join-requests` records a membership request for manual operator review. It does not create a context graph, mint a token, or grant write access.
 - `POST /api/creator/attestations` and the revoke route are authenticated creator-curator writes. `GET /api/creator/attestations/telegram/<id>` is an authenticated, signed, short-lived status read. They do not write to DKG.
 - Private `/appeal` and admins' `/appeals` flows are local-only. Overturn performs Telegram unban with retries; it cannot add a user and does not modify creator attestations.
@@ -268,6 +269,36 @@ TRACABOT_EVIDENCE_MIN_INDEPENDENT_COMMUNITIES=2
 ```
 
 Weak, model-only, retracted, missing-provenance, or explicitly denied records are not promoted to shared memory. `local_only: true` is a current local staging marker, not a permanent privacy prohibition: an otherwise eligible staged record can still be promoted when the evidence policy and sharing consent allow it. Explicit `consent_to_share: false` or `privacy_opt_out: true` is a permanent sharing gate for that record and blocks direct DKG writes even when a caller requests `writeDkg: true`. Enforcement records without a reliable source or target cannot be auto-promoted.
+
+## Report-scoped curated promotion
+
+An explicit user report can be admitted from any community, including a group
+that is not on the automatic source-sharing allowlist. That admission is not a
+source-wide sharing consent. It is a separate, versioned report-publication
+policy stored server-side on the report:
+
+- active reports admitted after the policy revision are eligible only when
+  automated curation returns `possible_impersonation` or
+  `possible_scam_attempt` with bounded deterministic indicators;
+- an exact Telegram user subject is published only from a verified user origin;
+  hidden/channel/anonymous/chat/missing origins stay content-only;
+- an explicit source-group privacy opt-out (`TRACABOT_ARTIFACT_OPT_OUT_CHATS` or
+  local `share_consent=false`) vetoes the report; absence from an allowlist is
+  not an opt-out;
+- the outbox rechecks the stored report, policy marker, status and opt-out at
+  delivery, not only at enqueue;
+- old rows have no marker and are never backfilled or retroactively
+  reclassified;
+- the record carries an opaque `report:<hash>` community reference, not the
+  source chat ID/title, and excludes raw text, reporter identity, screenshots,
+  filenames, credentials and URL paths/query strings;
+- a reversal/false decision withdraws a sent record or suppresses a pending
+  one; a category change becomes a superseding revision.
+
+Automated promotion does not require a human reviewer, but it never becomes
+human verification, a confirmed scam, a sanction, or a global blacklist entry.
+Public SWM admits other otherwise-valid authors, so consumers must still filter
+by curator author and the promoted record shape.
 
 ## Bounded write access
 

@@ -7,6 +7,7 @@ import { TelegramShieldBot } from '../src/telegram.js';
 import { EventStore } from '../src/store.js';
 import { analyzeMessage } from '../src/scam-analyzer.js';
 import { curateForwardedReports, curationDecision, FORWARDED_CURATION_LIMITS } from '../src/forwarded-curator.js';
+import { projectCommunityEvidence, REPORT_PUBLICATION_POLICY_VERSION } from '../src/community-evidence.js';
 
 const MALICIOUS = 'URGENT official support admin says verify wallet 0x1111111111111111111111111111111111111111 to claim free USDT airdrop now';
 const FOREX_PITCH = 'Hi, hope you’re doing well. I have an EA I’d like you to see for yourself. It’s designed to automate forex trading. I’m willing to share the investor password so you can check the account history. If you’re interested, just reply “YES” and I’ll send you the details.';
@@ -21,6 +22,7 @@ function makeBot({ botOwnerIds = [], configOverrides = {} } = {}) {
     async queryCampaignModerationRoots() { return { events: [] }; },
     async writeEvent(event) { dkgWrites.push(event); return { output: 'written', eventId: event.id }; },
     async ensureContextGraph() { return { ok: true }; },
+    async verifyProjectionGraph() { return { ok: true }; },
     async runtimeStatus() { return { ok: true }; }
   };
   const path = join(mkdtempSync(join(tmpdir(), 'tracabot-collection-')), 'events.sqlite');
@@ -89,9 +91,39 @@ test('group mention replying to a user message is saved through the same intake,
   assert.equal(reports[0].origin_type, 'group_reply_user');
   assert.equal(reports[0].assessment.confirmed, false);
   const receipts = sentTexts(calls);
-  assert.ok(receipts.includes('Thanks for flagging this—report saved for automated assessment.'));
+  assert.ok(receipts.includes('Thanks for flagging this—report saved for automated assessment. Raw content stays private; only a sanitized finding may be shared if evidence is sufficient.'));
   assert.doesNotMatch(receipts.join('\n'), /0x1111|URGENT|USDT|support admin|user 777/i);
   assert.equal(dkgWrites.length, 0);
+});
+
+test('a non-allowlisted group reply is admitted, curated and report-scoped projected without group share consent', async () => {
+  const graph = '0x1111111111111111111111111111111111111111/tracabot';
+  const { bot, store, dkgWrites } = makeBot({
+    configOverrides: {
+      graphProjection: true,
+      dkgWrites: true,
+      shareConsentChats: [],
+      hostedGroupAllowlist: [],
+      artifactOptOutChats: [],
+      graphProjectionGraph: graph,
+      graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+      graphProjectionAuthToken: 't'.repeat(32),
+      graphProjectionBatch: 5
+    }
+  });
+  await bot.handleMessage(mention({ reply_to_message: replyTo(`${MALICIOUS} UNLISTED_SOURCE_MARKER`), message_id: 101 }));
+  const saved = store.listForwardedReports({ status: 'pending', limit: 1 })[0];
+  assert.equal(saved.publication_policy, REPORT_PUBLICATION_POLICY_VERSION);
+  assert.equal(saved.source_chat_id, '-100555');
+  const now = Date.now();
+  await curateForwardedReports({ store, dkg: bot.dkg, config: bot.config, now: now + 1000 });
+  assert.match(store.getForwardedReport(saved.report_id).report.curation.category, /^possible_(?:scam_attempt|impersonation)$/);
+  const result = await projectCommunityEvidence({ store, dkg: bot.dkg, config: bot.config, now: now + 2000 });
+  assert.equal(result.results[0].status, 'sent');
+  assert.equal(dkgWrites.length, 1);
+  assert.equal(dkgWrites[0].payload.consent_basis, 'report_submission_policy');
+  assert.equal(JSON.stringify(dkgWrites[0]).includes('UNLISTED_SOURCE_MARKER'), false);
+  assert.equal(JSON.stringify(dkgWrites[0].payload).includes('-100555'), false);
 });
 
 test('a caption-only replied message is supported without downloading media', async () => {
@@ -287,7 +319,7 @@ test('an explicit content-only report never infers an accused from a named usern
   assert.equal(reports[0].target_user_id, '');
   assert.equal(reports[0].origin_type, 'group_mention_text');
   assert.match(reports[0].content_text, /verify my wallet/);
-  assert.ok(sentTexts(calls).includes('Thanks for flagging this—report saved for automated assessment.'));
+  assert.ok(sentTexts(calls).includes('Thanks for flagging this—report saved for automated assessment. Raw content stays private; only a sanitized finding may be shared if evidence is sufficient.'));
 });
 
 test('a report statement is collected while a safety question keeps the existing scan behavior', async () => {

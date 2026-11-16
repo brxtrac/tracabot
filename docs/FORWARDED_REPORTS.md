@@ -1,10 +1,11 @@
 # Provisional reports: intake, automated assessment, and optional review
 
-Status: deployed on `main` on 2026-11-15. The original private forwarded-DM
-intake was implemented in `feat/forwarded-dm-reporting-20261114` at `73780c4`
-and integrated as `d21591f`. The unified group-mention intake and bounded local
-automated curation were added in the current `main` revision. This is not a
-public or collective-knowledge release.
+Status: report intake deployed on `main` on 2026-11-15. Report-scoped curator
+publication is added in the 2026-11-16 revision. The original private
+forwarded-DM intake was implemented in `feat/forwarded-dm-reporting-20261114`
+at `73780c4` and integrated as `d21591f`. The unified group-mention intake and
+bounded local automated curation were added in the 2026-11-15 `main` revision.
+This is not a public collective-knowledge release or a confirmed-scammer list.
 
 ## What it does
 
@@ -13,9 +14,12 @@ A non-bot user can submit a suspicious message in two ways:
 1. forward a suspicious DM to the bot in a private chat; or
 2. reply to a suspicious message in a group and mention the bot.
 
-No command is required. A bare mention asks the user to reply instead of
-collecting group history. A supplied text report without a reply is stored as
-content-only and never infers an accused account from a named `@username`.
+No command is required. Either route works from a community that is not on the
+automatic source-sharing allowlist. Submission admission does not require a
+group admin, the bot owner, a curator, or manual operator review. A bare mention
+asks the user to reply instead of collecting group history. A supplied text
+report without a reply is stored as content-only and never infers an accused
+account from a named `@username`.
 
 For an accepted report the bot:
 
@@ -29,9 +33,11 @@ For an accepted report the bot:
 7. queues the report for bounded local automated curation.
 
 It does **not** confirm a scammer, add a global blacklist entry, ban, restrict,
-delete, notify the accused, download media, fetch links, write DKG, queue
-federation, publish a public record, expose a skill record, or grant
-creator/publication authority.
+delete, notify the accused, download media, fetch links, queue federation,
+expose a skill record, or grant creator/publication authority. Intake itself
+does not write DKG. A separate report-scoped curator path can project a
+sanitized derived finding only when the report-specific eligibility rules below
+are met.
 
 “Report saved” means the private local row exists. It is not a confirmed scam.
 
@@ -40,7 +46,7 @@ creator/publication authority.
 A normal private receipt is two or three short sentences:
 
 ```text
-Thanks for flagging this. Report saved as fwd_c2fda40808c31a75; this is a suspected report, not a confirmed scam. I’ll assess it automatically as more evidence becomes available.
+Thanks for flagging this. Report saved as fwd_c2fda40808c31a75; this is a suspected report, not a confirmed scam. Raw content and your identity stay private; I’ll assess it automatically and may share only a sanitized finding if evidence is sufficient.
 ```
 
 A hidden-sender report adds one identity sentence:
@@ -50,11 +56,11 @@ Telegram hid the sender, so this is a message report—not an identified account
 ```
 
 A duplicate returns the existing reference and says it was not counted again.
-A group receipt is intentionally shorter and never repeats the reported
-content, reporter history, or an accused verdict:
+A group receipt is short and never repeats the reported content, reporter
+history, or an accused verdict:
 
 ```text
-Thanks for flagging this—report saved for automated assessment.
+Thanks for flagging this—report saved for automated assessment. Raw content stays private; only a sanitized finding may be shared if evidence is sufficient.
 ```
 
 Receipts never include a score, factor inventory, reporter reliability, a
@@ -227,8 +233,10 @@ attempts do not create durable events or unbounded responses.
 - submitter numeric ID (private, for quotas/reliability);
 - target numeric ID only for a trusted user origin;
 - origin type and a hashed origin reference; the source group chat ID is retained
-  locally only to check explicit consent, and private-DM reports have no community
-  source scope;
+  locally only to check explicit consent/opt-out, and private-DM reports have no
+  community source scope;
+- a server-set report publication policy marker; rows admitted before the marker
+  existed keep an empty value and stay local-only;
 - bounded raw text/caption, expiring;
 - assessment JSON with codes/counts/bounded reasons, no raw content;
 - status, reviewer ID, bounded review reason, timestamps, retention times.
@@ -244,8 +252,9 @@ and invalidation time/reason. It never contains raw content, URLs, reporter
 names, or target display names.
 
 `community_evidence_outbox` contains only the sanitized structured projection and
-its claim/revision/state, scope chat, status, attempts, next-due time, error state and
-DKG reference. `community_settings` contains the local per-chat affirmative consent
+its claim/revision/state, an opaque scope reference, the admission basis, the local
+source report reference, status, attempts, next-due time, error state and DKG
+reference. `community_settings` contains the local per-chat affirmative consent
 flag. `forwarded_report_supplement` events contain the bounded reporter/owner note and
 stay local; they are never copied into a projection.
 
@@ -310,53 +319,80 @@ for any actual local enforcement that exists separately.
   them; federation is not queued; no raw text is logged.
 - Automated curation writes only the local curation table and metrics. It
   cannot write DKG, publish, sanction, notify, or change a human outcome. The
-  separate structured outbox is off by default and requires explicit source consent
-  and operator enablement before any sanitized projection.
+  separate structured outbox is off by default and requires operator enablement
+  before any sanitized projection. New report rows additionally require the
+  report-scoped policy and current eligibility; old rows are never backfilled.
 
-## Optional curator-promoted projection (public SWM)
+## Report-scoped curator projection (public SWM)
 
-Reports remain local by default. A separate disabled-by-default path can project a
-sanitized structured record after automated curation:
+Reports remain local by default. Two different policies must not be conflated:
 
-- `TRACABOT_GRAPH_PROJECTION=true` enables the outbox; it does not authorize any chat.
-- Only group reports assessed as `possible_impersonation` or `possible_scam_attempt`
-  are enqueued; `insufficient_evidence` stays local. A later reversal is enqueued as a
-  withdrawal revision.
-- `TRACABOT_GRAPH_PROJECTION_GRAPH` must name the explicit public Context Graph to
-  target, normally `<curatorAddress>/tracabot`. The bot verifies the exact id,
-  subscription, `accessPolicy: public`, and reported curator before writing. It never
-  falls back to another graph.
-- `TRACABOT_GRAPH_PROJECTION_ISSUER` and `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN` bind
-  writes to one agent-scoped DKG identity. The token must resolve to that curator and
-  must never be the node-operator token.
-- Public SWM is not curator-only. Other otherwise-valid authors can write to the same
-  graph, so promotion is application policy plus consumer filtering by curator author
-  and the promoted record shape. Presence and an `issuer` field are not approval.
-- Before a drain, the bot asks the daemon for graph metadata and writer identity. A
-  missing or renamed graph, non-public graph, curator mismatch, writer mismatch, or
-  missing token stops projection and leaves local records intact. There is no fallback
-  write, no Verified Memory publish, and no on-chain write.
-- The source group must be explicitly listed in `TRACABOT_SHARE_CONSENT_CHATS`, or be
-  in `TRACABOT_HOSTED_GROUP_ALLOWLIST` and opted in by a current group admin with
-  `/setup consent on`. Consent is rechecked immediately before delivery.
-- Private forwarded DMs have no community export consent and are not projected.
-- There is no historical backfill. Existing public graph records are not deleted,
-  rewritten, or retroactively approved.
-- The projection contains a stable claim ID/revision/state, curator issuer and
-  `curator_promotion` authority class, identity certainty, typed exact subject or
-  content-only marker, normalized indicators, bounded reasons, observed action vs
-  inferred finding, lineage roots, verification method, audience/consent basis,
-  confidence dimensions, coverage limits, expiry, correction reference, and content
-  digest. Raw text, reporter identity, usernames, chat titles, attachments, tokens and query
-  strings are rejected by the final serializer.
-- Automated categories remain `automated_local`; they never become human-verified or
-  `admin_verified`. A correction/unban appends a withdrawal revision. A failed write
-  stays visible locally and is never reported as synced.
+1. **Source-wide automatic sharing** applies to passive messages and native
+   admin bans. It requires the source group explicitly listed in
+   `TRACABOT_SHARE_CONSENT_CHATS`, or in `TRACABOT_HOSTED_GROUP_ALLOWLIST` with
+   a current-admin `/setup consent on`. This policy is unchanged.
+2. **Report-scoped publication** applies only to explicit reports admitted
+   after this revision. It does not require the source group to be enabled for
+   automatic sharing, and a single report cannot enable passive collection,
+   admin-ban sharing, group settings, private-record queries, or background
+   bulk publication. The bot stores a server-set publication-policy marker with
+   the report; no Telegram field, payload flag, `share_consent`,
+   `admin_verified`, or `published` field can create it.
 
-`/check` is an exact-subject read: a current group admin (private reply) or configured
-owner in private chat. `/supplement <id> <note>` lets the original reporter or a
-configured owner attach a bounded local note and requeue assessment. Neither command
-grants publication or sanction authority.
+`TRACABOT_GRAPH_PROJECTION=true` enables the outbox. It does not authorize any
+chat. `TRACABOT_GRAPH_PROJECTION_GRAPH` must name the explicit public Context
+Graph, and `TRACABOT_GRAPH_PROJECTION_ISSUER` plus
+`TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN` bind writes to one agent-scoped DKG
+identity. The bot verifies the exact id, subscription, `accessPolicy: public`,
+reported curator, and writer identity before a drain; it never falls back to
+another graph, Verified Memory, or an on-chain write. Public SWM is not
+curator-only: other otherwise-valid authors can write to the same graph, so
+promotion is application policy plus consumer filtering by curator author and
+the promoted record shape. Presence and an `issuer` field are not approval.
+
+Report-scoped active eligibility requires all of:
+
+- the current report-publication policy marker on the stored report;
+- the report still active;
+- automated category `possible_impersonation` or `possible_scam_attempt` with
+  bounded deterministic supporting indicators; `insufficient_evidence` stays
+  local;
+- exact subject only from a Telegram-verified user origin/replied user; hidden,
+  channel, anonymous-admin, chat, missing or conflicting origins produce a
+  content-only record and never an invented account;
+- no source-chat entry in `TRACABOT_ARTIFACT_OPT_OUT_CHATS` and no explicit
+  local `share_consent=false`. Absence from an allowlist is not an opt-out.
+
+Reports admitted before this revision have no marker and are never projected,
+even if the same source group later gains consent. There is no historical
+backfill or retroactive reinterpretation of the earlier “no external sharing”
+promise. An optional owner `/forwarded` review remains authenticated; a
+`substantiated` decision can publish a later human-review revision, while a
+`false`/`reverse` decision suppresses a pending projection or appends a
+revisioned withdrawal after a sent one. A category change from reassessment
+creates a superseding revision rather than rewriting history. Automated
+categories remain `automated_local`; they never become human-verified or
+`admin_verified`, and automation never creates a ban, sanction, or global
+confirmed-scammer label.
+
+The report-scoped projection contains a stable claim ID/revision/state, curator
+issuer and `curator_promotion` authority class, identity certainty, typed exact
+subject or content-only marker, normalized indicators, bounded reasons, observed
+action vs inferred finding, lineage roots, verification method,
+audience/consent basis, confidence dimensions, coverage limits, expiry,
+correction reference, and content digest. It never contains raw text, reporter
+identity, usernames, chat titles, source group IDs/titles, filenames,
+screenshots, credentials, tokens, or URL paths/query strings. The source
+community reference is opaque (`report:<hash>`), not the Telegram chat ID. A
+private forward has no known source group, so a source-group opt-out cannot be
+evaluated from a forward wrapper; the record is still report-scoped and never
+publishes raw DM text. A failed or withheld write stays visible locally and is
+never reported as synced.
+
+`/check` is an exact-subject read: a current group admin (private reply) or
+configured owner in private chat. `/supplement <id> <note>` lets the original
+reporter or a configured owner attach a bounded local note and requeue
+assessment. Neither command grants publication or sanction authority.
 
 ## Known limitations
 
@@ -373,7 +409,11 @@ grants publication or sanction authority.
 - Human review is optional and manual. There is no dashboard, assignment, SLA,
   or promise that a human will review a report. Automated assessment is a local
   suspicion aid with bounded refresh, not proof.
-- The queue is local. It does not create or consume collective knowledge.
+- A private forward carries no source community identifier, so an opt-out of an
+  unknown source group cannot be enforced on that wrapper. The publication
+  record is still report-scoped and excludes raw DM text.
+- The queue is local. Report-scoped publication is bounded and sanitized; it is
+  not a global verified-scammer database or an enforcement instruction.
 - Raw SQLite pages may persist in backups/WAL until normal maintenance.
 - Current clients send `forward_origin`; legacy `forward_from` fallback is
   compatibility only and conflicts are unattributable.
@@ -395,6 +435,10 @@ Focused suites:
   automated curation, impersonation specificity, batch bounds, error backoff,
   attempt cap, reversal/expiry invalidation, and no human-verification/global
   writes from automation.
+- `test/report-publication-policy.test.js` — non-allowlisted group and hidden
+  private report-scoped projection, source opt-out veto, delivery recheck,
+  legacy no-retroactivity, forged-record rejection, weak-report withholding,
+  and revisioned withdrawal.
 
 Fixtures are synthetic; no real victim, scammer, ban, live message, or graph
 write is used. Test counts are evidence snapshots; they do not prove a real

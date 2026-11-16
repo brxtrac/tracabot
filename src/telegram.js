@@ -49,6 +49,7 @@ import {
   projectCommunityEvidence,
   reconcileCommunityEvidence,
   reportEvidenceRecord,
+  REPORT_PUBLICATION_POLICY_VERSION,
   sharingConsentFor
 } from './community-evidence.js';
 import { resolveReviewTarget } from './review-target.js';
@@ -1788,7 +1789,7 @@ export class TelegramShieldBot {
       '',
       'Reports',
       '',
-      'Forward a suspicious DM here in a private chat, or reply to a suspicious message in a group and mention @' + (this.ownBotUsername() || 'tracethembot') + '. The report is saved locally and assessed automatically. It is not a confirmed scam, global blacklist, automatic ban, public post, or graph write. A forward or reply shows the attributed origin, not intent or that the message was unsolicited; hidden senders stay message-only. Raw content is kept up to 30 days and minimal report metadata up to 180 days, with no external sharing by default. Automated assessment is a local suspicion aid, not human verification; reports and hidden-sender cases are retained. Configurable operators may optionally review or correct the private queue with /forwarded, but intake and automated assessment do not require an operator or owner ID.',
+      'Forward a suspicious DM here in a private chat, or reply to a suspicious message in a group and mention @' + (this.ownBotUsername() || 'tracethembot') + '. Any community can report this way; the source group does not need to be enabled for automatic sharing. The report is saved locally and assessed automatically. It is not a confirmed scam, global blacklist, automatic ban, or ban instruction. A forward or reply shows the attributed origin, not intent or that the message was unsolicited; hidden senders stay message-only. Raw content is kept up to 30 days and minimal report metadata up to 180 days. Your raw report and reporter identity stay private. For new reports, the curator may publish only a sanitized derived finding when report-specific evidence is sufficient; reports admitted before this policy revision remain local-only. Automated assessment is a local suspicion aid, not human verification; reports and hidden-sender cases are retained. Configurable operators may optionally review or correct the private queue with /forwarded, but intake and automated assessment do not require an operator or owner ID.',
       '',
       'Commands',
       '',
@@ -4336,6 +4337,7 @@ export class TelegramShieldBot {
           contentText: content.text,
           contentTruncated: content.truncated,
           sourceChatId: message.chat?.type === 'private' || Number(message.chat?.id) > 0 ? '' : String(message.chat?.id || ''),
+          publicationPolicy: REPORT_PUBLICATION_POLICY_VERSION,
           assessment
         },
         limits: FORWARDED_REPORT_LIMITS,
@@ -4581,7 +4583,7 @@ export class TelegramShieldBot {
         // Row status is authoritative; audit failure must not fake a global result.
       }
       try { this.store.completeEffect?.(effectKey, { status: 'reversed', priorStatus: result.priorStatus }); } catch {}
-      await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: 'reversed' }, { config: this.config }));
+      await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: 'reversed' }, { config: this.config }), { ...report, status: 'reversed' });
       await this.sendCleanCommandReply(message, `↩️ Reversed ${report.report_id}. Prior outcome ${result.priorStatus} no longer counts toward reporter reliability or corroboration. No global or public record was changed.`);
       return;
     }
@@ -4648,7 +4650,7 @@ export class TelegramShieldBot {
     }
     try { this.store.completeEffect?.(effectKey, { status: result.status }); } catch {}
     if (['substantiated', 'false'].includes(action)) {
-      await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: result.status }, { config: this.config }));
+      await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: result.status }, { config: this.config }), { ...report, status: result.status });
     }
     const labels = {
       substantiated: '✅ Marked substantiated for local review history. This is not a global blacklist or automatic sanction.',
@@ -4840,7 +4842,7 @@ export class TelegramShieldBot {
     const args = this.commandText(message, 'setup').toLowerCase();
     if (args.startsWith('consent')) {
       if (!hosted && !operatorConsent) {
-        await this.sendCleanCommandReply(message, 'Hosted self-configuration is not enabled for this group. Ask the bot operator to review and allowlist it; this bot does not grant itself source-sharing permission.');
+        await this.sendCleanCommandReply(message, 'Hosted source-sharing self-configuration is not enabled for this group. You can still report suspicious messages by replying/tagging the bot or forwarding a DM; the curator reviews eligible evidence under the report-scoped policy. Ask the bot operator if this group should also be allowlisted for automatic source-wide sharing.');
         return;
       }
       const value = args.split(/\s+/)[1] || '';
@@ -4878,7 +4880,7 @@ export class TelegramShieldBot {
       `Source sharing effective: ${this.banContextSharingAllowed(chatId) ? 'eligible' : 'off'}`,
       `Graph projection: ${this.config.graphProjection === true ? 'configured on' : 'off'}${projectionGraph ? ` (${projectionGraph.ok ? 'public SWM graph verified' : 'public SWM graph unavailable'})` : ''}`,
       '',
-      'Use /setup consent on|off to set this group’s optional source-sharing preference when the operator allows it. Protection, reports and local review work with or without sharing.',
+      'Use /setup consent on|off to set this group’s optional source-sharing preference when the operator allows it. Protection, reports and local review work with or without sharing. Reports by reply/tag or private forward are accepted even when this group is not enabled for source-wide automatic sharing; the curator applies a separate report-scoped publication policy. Source-wide opt-out always vetoes report-scoped publication from this chat.',
       'Admin actions require current live Telegram rights. A bot owner cannot bypass group administration.'
     ].join('\n'));
   }
@@ -8506,9 +8508,9 @@ export class TelegramShieldBot {
       .catch((error) => console.error(`evidence promotion failed: ${error instanceof Error ? error.message : String(error)}`));
   }
 
-  enqueueCommunityEvidenceRecord(record) {
+  enqueueCommunityEvidenceRecord(record, report = null) {
     try {
-      const result = enqueueCommunityEvidence({ store: this.store, record, config: this.config });
+      const result = enqueueCommunityEvidence({ store: this.store, record, report: report || undefined, config: this.config });
       if (result.enqueued) this.kickCommunityEvidenceProjection();
       return result;
     } catch (error) {

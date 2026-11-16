@@ -127,7 +127,7 @@ test('user-origin private forward is accepted once and targets original author, 
   const receipt = sentTexts(calls).at(-1);
   assert.match(receipt, /^Thanks for flagging this\. Report saved as fwd_/);
   assert.match(receipt, /not a confirmed scam/);
-  assert.match(receipt, /assess it automatically as more evidence becomes available/);
+  assert.match(receipt, /may share only a sanitized finding if evidence is sufficient/);
   assert.doesNotMatch(receipt, /user ID 777|\/100|global blacklist|Corroboration|reporter|Retention:|operator reviewer/);
   assert.ok(receipt.length <= 350, `receipt was ${receipt.length} chars`);
   assert.equal(calls.filter((call) => call.method === 'sendMessage' && call.payload.chat_id !== 9001).length, 0);
@@ -172,7 +172,7 @@ test('hidden-user trading pitch is saved durably, content-only and not called fr
   assert.equal(saved.assessment.publication, 'none');
   const receipt = sentTexts(calls).at(-1) || '';
   assert.match(receipt, /Telegram hid the sender, so this is a message report—not an identified account/);
-  assert.match(receipt, /assess it automatically as more evidence becomes available/);
+  assert.match(receipt, /may share only a sanitized finding if evidence is sufficient/);
   assert.match(receipt, /not a confirmed scam/);
   assert.doesNotMatch(receipt, /FX Mentor|credential theft|confirmed fraud|trading solicitation|No reviewer|suspicious|insufficient evidence|\/100/);
   assert.ok(receipt.length <= 350, `receipt was ${receipt.length} chars`);
@@ -638,7 +638,7 @@ test('private help states retention and the current reviewer status without leak
   assert.match(help, /saved locally and assessed automatically/);
   assert.match(help, /not a confirmed scam, global blacklist/);
   assert.match(help, /Raw content is kept up to 30 days and minimal report metadata up to 180 days/);
-  assert.match(help, /no external sharing by default/);
+  assert.match(help, /curator may publish only a sanitized derived finding when report-specific evidence is sufficient/);
   assert.match(help, /intake and automated assessment do not require an operator or owner ID/);
   assert.doesNotMatch(help, /No operator reviewer|may not be reviewed|UNIQUE_HELP_MARKER|investor password|fwd_|5001|FX Mentor/);
   const configuredHelp = makeBot({ botOwnerIds: [1] }).bot.formatMenuHelp();

@@ -3,6 +3,8 @@ import { extractDomains, extractPatterns, extractWallets } from './dkg-client.js
 
 export const COMMUNITY_EVIDENCE_SCHEMA = 'tracabot-community-evidence-v2';
 export const COMMUNITY_EVIDENCE_AUDIENCE = 'shared-working-memory';
+export const REPORT_PUBLICATION_POLICY_VERSION = 'tracabot-report-publication-v1';
+export const REPORT_PUBLICATION_CATEGORIES = Object.freeze(['possible_impersonation', 'possible_scam_attempt']);
 export const COMMUNITY_EVIDENCE_LIMITS = Object.freeze({
   batch: 5,
   maxAttempts: 3,
@@ -173,11 +175,20 @@ function reportReasons(report = {}, assessment = {}, curation = {}) {
 /**
  * Build a local structured record for a provisional report. The record contains
  * no raw content unless an operator explicitly permits a sanitized excerpt.
+ * Reports admitted under the report publication policy use an opaque
+ * report-scoped audience instead of the source chat id or source consent.
  */
-export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(), excerptPermitted = false } = {}) {
+export function reportEvidenceRecord(report = {}, {
+  config = {},
+  now = Date.now(),
+  excerptPermitted = false,
+  revisionOverride = 0,
+  revisionReason = ''
+} = {}) {
   const assessment = report.assessment || {};
   const curation = report.curation || {};
   const target = numeric(report.target_user_id);
+  const reportSpecific = report.publication_policy === REPORT_PUBLICATION_POLICY_VERSION;
   const recordedAt = iso(report.created_at) || new Date(now).toISOString();
   const sourceTime = Number(report.origin_date) > 0
     ? new Date(Number(report.origin_date) * 1000).toISOString()
@@ -186,8 +197,14 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
     || new Date(Date.parse(recordedAt) + COMMUNITY_EVIDENCE_LIMITS.defaultTtlMs).toISOString();
   const verification = reportVerification(report);
   const state = reportState(report);
-  const revision = reportRevision(report);
+  const baseRevision = reportRevision(report);
+  const revision = Number.isInteger(revisionOverride) && revisionOverride > 0
+    ? Math.max(revisionOverride, baseRevision)
+    : baseRevision;
   const claimId = evidenceClaimId('telegram_report', report.report_id || report.fingerprint || report.content_fingerprint || '');
+  const communityRef = reportSpecific
+    ? `report:${sha256(`report-scope:${report.report_id || report.content_fingerprint || claimId}`).slice(0, 24)}`
+    : String(report.source_chat_id || '');
   const indicators = contentIndicators(report.content_text);
   return {
     schema_version: COMMUNITY_EVIDENCE_SCHEMA,
@@ -216,8 +233,8 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
         patterns: boundedList(indicators.patterns, 8, 64)
       },
       content_digest: String(report.content_fingerprint || '').slice(0, 64),
-      safe_excerpt: excerptPermitted ? safeEvidenceExcerpt(report.content_text) : '',
-      excerpt_permitted: excerptPermitted === true,
+      safe_excerpt: !reportSpecific && excerptPermitted ? safeEvidenceExcerpt(report.content_text) : '',
+      excerpt_permitted: !reportSpecific && excerptPermitted === true,
       observed_action: 'report_submitted',
       inferred_finding: 'none',
       root_ids: boundedList([claimId], 20, 96)
@@ -231,10 +248,10 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
       human_verified: verification === 'local_human_review'
     },
     scope: {
-      community_id: String(report.source_chat_id || ''),
-      policy_id: bounded(config.policyId || 'default', 64),
+      community_id: communityRef,
+      policy_id: reportSpecific ? REPORT_PUBLICATION_POLICY_VERSION : bounded(config.policyId || 'default', 64),
       audience: COMMUNITY_EVIDENCE_AUDIENCE,
-      consent: 'explicit',
+      consent: reportSpecific ? 'report_specific' : 'explicit',
       policy_version: COMMUNITY_EVIDENCE_SCHEMA
     },
     confidence: {
@@ -249,8 +266,10 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
       limitations: boundedList([
         report.content_truncated ? 'reported content was truncated' : '',
         assessment.attribution?.limitation || '',
-        assessment.priorEvidence?.lookup === 'unavailable' ? 'prior-evidence lookup unavailable; absence was not assumed' : ''
-      ], 5, 240)
+        assessment.priorEvidence?.lookup === 'unavailable' ? 'prior-evidence lookup unavailable; absence was not assumed' : '',
+        reportSpecific ? 'report-scoped publication; source-community consent was not used' : '',
+        reportSpecific && !report.source_chat_id ? 'the forward wrapper did not expose a source community, so source-group opt-out could not be evaluated' : ''
+      ], 6, 240)
     },
     freshness: {
       observed_at: sourceTime,
@@ -261,9 +280,11 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
       supersedes_revision: revision > 1 ? revision - 1 : 0,
       reason: state === 'withdrawn'
         ? 'local report correction or reversal'
-        : revision > 1
-          ? 'local human review substantiated the provisional report'
-          : ''
+        : revisionReason
+          ? bounded(revisionReason, 200)
+          : revision > 1
+            ? 'local human review substantiated the provisional report'
+            : ''
     }
   };
 }
@@ -432,7 +453,12 @@ export function validateGraphProjection(record = {}, { expectedIssuer = '' } = {
     errors.push('human_verified requires local_human_review');
   }
   if (record.scope?.audience !== COMMUNITY_EVIDENCE_AUDIENCE) errors.push('unsupported audience');
-  if (record.scope?.consent !== 'explicit') errors.push('explicit consent required');
+  if (!['explicit', 'report_specific'].includes(record.scope?.consent)) errors.push('explicit or report-scoped consent required');
+  if (record.scope?.consent === 'report_specific') {
+    if (record.scope?.policy_id !== REPORT_PUBLICATION_POLICY_VERSION) errors.push('report-specific consent requires the report publication policy');
+    if (!/^report:[a-f0-9]{24}$/.test(String(record.scope?.community_id || ''))) errors.push('report-specific scope must use an opaque reference');
+    if (record.evidence?.excerpt_permitted === true || record.evidence?.safe_excerpt) errors.push('report-specific projection cannot include an excerpt');
+  }
   if (!record.subject || !['telegram_user', 'domain', 'wallet', 'content'].includes(record.subject.type)) errors.push('invalid subject');
   if (!record.subject?.exact) errors.push('missing subject');
   if (!ALLOWED_CERTAINTY.has(record.subject?.identity_certainty)) errors.push('invalid identity_certainty');
@@ -468,15 +494,82 @@ export function sharingConsentFor(chatId = '', { config = {}, store = null } = {
   return false;
 }
 
-export function enqueueCommunityEvidence({ store, record, config = {}, now = Date.now() } = {}) {
+function reportSourceOptOut(report = {}, { config = {}, store = null } = {}) {
+  const source = String(report.source_chat_id || '');
+  if (!source) return '';
+  if ((config.artifactOptOutChats || []).map(String).includes(source)) return 'source_privacy_opt_out';
+  if (store?.getCommunityShareConsent?.(source) === false) return 'source_privacy_opt_out';
+  return '';
+}
+
+/**
+ * Report-scoped publication eligibility. This is independent of source-wide
+ * automatic sharing, but it never overrides an explicit source privacy opt-out.
+ * The report row, current policy marker and current status are required.
+ */
+export function reportPublicationEligibility(report = {}, { config = {}, store = null, category = '' } = {}) {
+  if (String(report.publication_policy || '') !== REPORT_PUBLICATION_POLICY_VERSION) {
+    return { ok: false, reason: 'legacy_report_policy' };
+  }
+  if (!['pending', 'substantiated'].includes(String(report.status || ''))) {
+    return { ok: false, reason: `report_${report.status || 'unknown'}` };
+  }
+  const currentCategory = String(category || report.curation?.category || '');
+  if (!REPORT_PUBLICATION_CATEGORIES.includes(currentCategory)) return { ok: false, reason: 'category_not_publishable' };
+  const optedOut = reportSourceOptOut(report, { config, store });
+  if (optedOut) return { ok: false, reason: optedOut };
+  return { ok: true, reason: 'eligible', category: currentCategory };
+}
+
+/**
+ * A withdrawal may be appended only for a report that already has a sent
+ * report-scoped projection. Local-only and legacy reports never gain a public
+ * record through a correction.
+ */
+export function reportWithdrawalEligibility(report = {}, { prior = null } = {}) {
+  if (String(report.publication_policy || '') !== REPORT_PUBLICATION_POLICY_VERSION) {
+    return { ok: false, reason: 'legacy_report_policy' };
+  }
+  if (!prior || prior.status !== 'sent') return { ok: false, reason: 'no_sent_projection' };
+  if (prior.publication_basis !== 'report_specific') return { ok: false, reason: 'not_report_scoped' };
+  if (!['reversed', 'false_report', 'expired'].includes(String(report.status || ''))) {
+    return { ok: false, reason: 'report_still_active' };
+  }
+  return { ok: true, reason: 'withdrawal' };
+}
+
+export function enqueueCommunityEvidence({ store, record, report = null, config = {}, now = Date.now() } = {}) {
   if (!store?.enqueueCommunityEvidence) return { enqueued: false, reason: 'store_unavailable' };
   if (config.graphProjection !== true || config.dkgWrites === false) return { enqueued: false, reason: 'graph_projection_disabled' };
   if (!config.graphProjectionGraph) return { enqueued: false, reason: 'projection_graph_not_configured' };
   const validation = validateGraphProjection(record, { expectedIssuer: projectionIssuer(config) });
   if (!validation.ok) return { enqueued: false, reason: 'invalid_projection', errors: validation.errors };
-  if (!sharingConsentFor(record.scope.community_id, { config, store })) return { enqueued: false, reason: 'consent_required' };
+  const reportSpecific = record.scope?.consent === 'report_specific';
+  if (reportSpecific) {
+    if (!report || typeof report !== 'object') return { enqueued: false, reason: 'stored_report_required' };
+    const storedClaimId = evidenceClaimId('telegram_report', report.report_id || report.fingerprint || report.content_fingerprint || '');
+    if (storedClaimId !== record.claim_id) return { enqueued: false, reason: 'report_reference_mismatch' };
+    if (record.state === 'withdrawn') {
+      const prior = store.latestCommunityEvidenceForClaim?.(record.claim_id) || null;
+      const withdrawal = reportWithdrawalEligibility(report, { prior });
+      if (!withdrawal.ok) return { enqueued: false, reason: withdrawal.reason };
+    } else {
+      const category = (record.evidence?.classes || []).find((item) => REPORT_PUBLICATION_CATEGORIES.includes(item)) || '';
+      const eligibility = reportPublicationEligibility(report, { config, store, category });
+      if (!eligibility.ok) return { enqueued: false, reason: eligibility.reason };
+    }
+  } else if (!sharingConsentFor(record.scope.community_id, { config, store })) {
+    return { enqueued: false, reason: 'consent_required' };
+  }
   const outboxId = `${record.claim_id}:r${record.revision}`;
-  const result = store.enqueueCommunityEvidence({ outboxId, record, scopeChatId: record.scope.community_id, now });
+  const result = store.enqueueCommunityEvidence({
+    outboxId,
+    record,
+    scopeChatId: String(report?.source_chat_id || (reportSpecific ? '' : record.scope.community_id)),
+    publicationBasis: reportSpecific ? 'report_specific' : 'explicit',
+    sourceReportId: reportSpecific ? String(report?.report_id || '') : '',
+    now
+  });
   return { enqueued: result.inserted, duplicate: result.inserted === false, reason: result.inserted ? '' : 'already_queued' };
 }
 
@@ -504,7 +597,7 @@ function projectionEvent(record, now = Date.now(), { testMode = false } = {}) {
     verification_method: record.authority?.verification || 'unknown',
     authority_scope: record.scope?.policy_id || '',
     audience: record.scope?.audience || '',
-    consent_basis: 'explicit_community_consent',
+    consent_basis: record.scope?.consent === 'report_specific' ? 'report_submission_policy' : 'explicit_community_consent',
     policy_id: record.scope?.policy_id || '',
     community_id: record.scope?.community_id || '',
     content_digest: record.evidence?.content_digest || '',
@@ -566,7 +659,35 @@ export async function projectCommunityEvidence({
   for (const row of rows) {
     const record = row.record;
     const outboxId = row.outbox_id;
-    if (!sharingConsentFor(record?.scope?.community_id, { config, store })) {
+    const reportSpecific = row.publication_basis === 'report_specific' || record?.scope?.consent === 'report_specific';
+    if (reportSpecific) {
+      const found = store.getForwardedReport?.(row.source_report_id) || { found: false, report: null };
+      const report = found.report;
+      if (!report) {
+        store.markCommunityEvidenceWithheld({ outboxId, reason: 'report_reference_missing', now });
+        results.push({ outboxId, status: 'withheld', reason: 'report_reference_missing' });
+        continue;
+      }
+      if (record.state === 'withdrawn') {
+        const prior = store.latestSentCommunityEvidenceForClaim?.(record.claim_id, outboxId) || null;
+        const withdrawal = reportWithdrawalEligibility(report, { prior });
+        if (!withdrawal.ok) {
+          store.markCommunityEvidenceWithheld({ outboxId, reason: withdrawal.reason, now });
+          results.push({ outboxId, status: 'withheld', reason: withdrawal.reason });
+          continue;
+        }
+      } else {
+        const category = String(report.curation?.category
+          || (record.evidence?.classes || []).find((item) => REPORT_PUBLICATION_CATEGORIES.includes(item))
+          || '');
+        const eligibility = reportPublicationEligibility(report, { config, store, category });
+        if (!eligibility.ok) {
+          store.markCommunityEvidenceWithheld({ outboxId, reason: eligibility.reason, now });
+          results.push({ outboxId, status: 'withheld', reason: eligibility.reason });
+          continue;
+        }
+      }
+    } else if (!sharingConsentFor(record?.scope?.community_id, { config, store })) {
       store.markCommunityEvidenceWithheld({ outboxId, reason: 'consent_revoked_or_missing', now });
       results.push({ outboxId, status: 'withheld' });
       continue;

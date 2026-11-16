@@ -52,7 +52,14 @@ intake, caption-only reports, the bare-mention prompt, spoof/substring/command/
 bot-loop rejection, cross-reporter dedupe, anonymous and channel no-target
 handling, owner-free automated curation, impersonation specificity, batch
 bounds, error backoff, attempt caps, reversal/expiry invalidation, and the
-absence of human-verification or global writes from automation.
+absence of human-verification or global writes from automation. It also covers
+a non-allowlisted group report flowing through curation to a mocked
+report-scoped projection without source-wide sharing.
+
+`node --test test/report-publication-policy.test.js` covers report-scoped
+eligibility, source opt-out veto, legacy no-retroactivity, opaque report scope,
+hidden content-only projection, forged-record rejection, delivery recheck, and
+revisioned withdrawal after a sent record.
 
 Fixtures are synthetic; no real victim, scammer, ban, live message, or graph
 write is used. The feature is deployed on `main`; these tests do not exercise a
@@ -65,10 +72,11 @@ node --test test/community-evidence.test.js test/community-commands.test.js test
 ```
 
 Covers the versioned local record, final serializer rejection of private fields and
-forged authority, explicit per-chat consent and revocation, opt-out precedence,
-disabled-by-default outbox, idempotent claim/revision, outage retry, withdrawal
-revisions, reconciliation tiers, unauthenticated graph context, exact-subject
-`/check`, reporter/owner `/supplement`, live-admin `/setup`, native-ban consent, and
+forged authority, explicit per-chat consent and revocation, report-scoped
+publication without source-wide activation, opt-out precedence, disabled-by-default
+outbox, idempotent claim/revision, outage retry, withdrawal revisions,
+reconciliation tiers, unauthenticated graph context, exact-subject `/check`,
+reporter/owner `/supplement`, live-admin `/setup`, native-ban consent, and
 setup-check token/permission parsing. All graph transport is mocked; no live graph
 write or report is submitted.
 

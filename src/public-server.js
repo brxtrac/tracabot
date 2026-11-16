@@ -673,8 +673,8 @@ export function createPublicServer({
           eventId: event.id,
           publicId: publicIdFor(event),
           publicationStatus: 'working_memory',
-          promotion: 'pending policy evaluation',
-          note: 'Observation staged. It is not a confirmed scam or a ban instruction.'
+          promotion: 'curator assessment',
+          note: 'Observation staged for curator assessment. It does not grant direct graph publication and is not a confirmed scam or a ban instruction.'
         });
       }
 

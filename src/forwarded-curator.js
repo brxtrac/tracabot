@@ -1,6 +1,11 @@
 import { analyzeMessage } from './scam-analyzer.js';
 import { assessForwardedReport, reliabilityFromOutcomes } from './forwarded-report.js';
-import { enqueueCommunityEvidence, reportEvidenceRecord } from './community-evidence.js';
+import {
+  enqueueCommunityEvidence,
+  reportEvidenceRecord,
+  REPORT_PUBLICATION_CATEGORIES,
+  REPORT_PUBLICATION_POLICY_VERSION
+} from './community-evidence.js';
 
 export const FORWARDED_CURATION_LIMITS = Object.freeze({
   intervalMs: 15 * 60 * 1000,
@@ -184,8 +189,7 @@ export async function curateForwardedReports({
       });
       store.incrementMetric?.(`forwarded_curation_${decision.category}`);
       results.push({ reportId: row.report_id, status, category: decision.category });
-      if (row.source_chat_id && config?.graphProjection === true
-        && ['possible_impersonation', 'possible_scam_attempt', 'contradicted_or_withdrawn'].includes(decision.category)) {
+      if (config?.graphProjection === true) {
         const curation = {
           status,
           category: decision.category,
@@ -193,12 +197,38 @@ export async function curateForwardedReports({
           reasons: decision.reasons.map(boundedReason),
           human_verified: false
         };
-        enqueueCommunityEvidence({
-          store,
-          config,
-          now,
-          record: reportEvidenceRecord({ ...row, curation }, { config, now })
-        });
+        const reportScoped = row.publication_policy === REPORT_PUBLICATION_POLICY_VERSION;
+        if (reportScoped) {
+          if (REPORT_PUBLICATION_CATEGORIES.includes(decision.category)) {
+            const record = reportEvidenceRecord({ ...row, curation }, { config, now });
+            const latest = store.latestCommunityEvidenceForClaim?.(record.claim_id) || null;
+            const priorCategory = (latest?.record?.evidence?.classes || []).find((item) => REPORT_PUBLICATION_CATEGORIES.includes(item)) || '';
+            const changed = latest?.status === 'sent' && priorCategory && priorCategory !== decision.category;
+            enqueueCommunityEvidence({
+              store,
+              config,
+              now,
+              report: row,
+              record: changed
+                ? reportEvidenceRecord({ ...row, curation }, {
+                  config,
+                  now,
+                  revisionOverride: Math.max(Number(latest.revision || 0) + 1, 2),
+                  revisionReason: 'automated reassessment changed the report category; a new revision supersedes the earlier context'
+                })
+                : record
+            });
+          }
+        } else if (row.source_chat_id
+          && ['possible_impersonation', 'possible_scam_attempt', 'contradicted_or_withdrawn'].includes(decision.category)) {
+          enqueueCommunityEvidence({
+            store,
+            config,
+            now,
+            report: row,
+            record: reportEvidenceRecord({ ...row, curation }, { config, now })
+          });
+        }
       }
     } catch (error) {
       const backoff = FORWARDED_CURATION_LIMITS.errorBackoffMs[Math.min(attempts - 1, FORWARDED_CURATION_LIMITS.errorBackoffMs.length - 1)];
