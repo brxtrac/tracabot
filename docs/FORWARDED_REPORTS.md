@@ -460,14 +460,17 @@ inside the single poller, so no duplicate curation worker or timer is added.
 `/forwarded` remains an optional owner-only override and fails closed when no
 owner is configured; intake and curation keep working.
 
-Deployed from code commit `19a2dd4` on 2026-11-15 after a consistent SQLite
+Deployed from code commit `aa9addd` on 2026-11-16 after a consistent SQLite
 backup, the full test suite, the command smoke test, and package/audit checks.
-The pre-deploy revision was `1135e5f`. The running process and source hashes
-were matched to the tested commit. The startup curation cycle processed the
-existing local provisional report and recorded `possible_scam_attempt` with
-`human_verified: 0`; no new live report was submitted. Service health, SQLite
-integrity, owner-free intake configuration, and unchanged curator timer state
-were verified.
+The pre-deploy revision was `a7b44ed`. The schema change is additive: the new
+`publication_policy`, `publication_basis`, and `source_report_id` columns are
+added with empty defaults, so a rollback leaves them unused. The one existing
+local report has an empty policy marker and remains local-only; the outbox is
+empty and no historical report was enqueued. The startup curation cycle ran
+without errors, the public SWM graph identity check passed read-only, and the
+bot identity remained `@tracethembot` (id `8788613669`). No new live report was
+submitted, no public graph write was performed for this deployment, and no
+owner ID was configured or needed.
 
 Deployment verification does not submit a synthetic or real report to the live
 inbox, does not message or accuse any user, and does not enable any ban worker

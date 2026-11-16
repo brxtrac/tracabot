@@ -246,3 +246,41 @@ stopped, `.env` target switched atomically, and restarted once. `.env` is 0600;
 `shareConsentChats` and `hostedGroupAllowlist` remain empty, so live report/ban
 projection remains source-consent-gated and the live outbox is empty. Verifiable
 Memory, on-chain registration, gas, and TRAC are unused.
+
+## 12. Any-community reports with report-scoped curator publication (2026-11-16)
+
+Code commit `aa9addd` on private `OpenDKG/tracabot` `main`, based on `a7b44ed`.
+It separates report submission admission from source-wide automatic sharing. A
+private forward or any-group reply/mention is admitted and curated without
+requiring the source group in `TRACABOT_SHARE_CONSENT_CHATS`; an eligible new
+report can project a sanitized derived finding under the server-set
+`tracabot-report-publication-v1` marker. Passive messages and native admin bans
+still require the existing source consent. Explicit source opt-outs still veto
+report-scoped publication, and old reports have no marker and remain local-only.
+
+Verification on the isolated tree: `npm test` 709 pass, 0 fail;
+`npm run test:commands` exit 0; production audit 0 vulnerabilities;
+`npm pack --dry-run` 82 files; syntax, diff, and docs-link checks clean.
+Verification on the integrated live checkout: `npm test` 719 pass, 0 fail,
+including the unrelated local importer test; command smoke exit 0.
+
+Pre-deploy backup:
+`data/state-backups/tracabot-events-pre-report-publication-20261116T021219Z.sqlite`,
+`integrity_check=ok`, 1 existing report, sha256
+`54d2504ad8117584aab9048c698b5098e5861edf78487eb3bc404b609b3ee520`, mode 0600.
+Rollback ref `a7b44ed`. The single bot was stopped, the tested commit
+fast-forwarded, and one poller restarted. Additive columns are
+`forwarded_reports.publication_policy` and
+`community_evidence_outbox.publication_basis/source_report_id`. The existing
+report `fwd_40873d329f455dfb` kept an empty policy marker, the outbox stayed
+empty, and no retrospective enqueue occurred. SQLite integrity remained `ok`;
+the public graph verification returned public/subscribed/curator-bound with
+`curatorOnlyWrites: false`; the bot identity is `@tracethembot`
+(id `8788613669`). `tracabot-curator.timer` stayed active and its service
+inactive. No live report, public graph write, ban, VM/on-chain spend, or raw
+private backfill was performed.
+
+Residual caveat: public SWM admits other otherwise-valid authors, so curator
+attribution is application policy plus consumer filtering, not a platform write
+lock. A private forward does not expose the source group, so a source-group
+opt-out cannot be evaluated from that wrapper.
