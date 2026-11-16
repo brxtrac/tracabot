@@ -313,31 +313,38 @@ for any actual local enforcement that exists separately.
   separate structured outbox is off by default and requires explicit source consent
   and operator enablement before any sanitized projection.
 
-## Optional graph projection (private graph)
+## Optional curator-promoted projection (public SWM)
 
 Reports remain local by default. A separate disabled-by-default path can project a
 sanitized structured record after automated curation:
 
 - `TRACABOT_GRAPH_PROJECTION=true` enables the outbox; it does not authorize any chat.
-- `TRACABOT_GRAPH_PROJECTION_GRAPH` must name a private Context Graph owned by the
-  operator, with the configured issuer as its only allowlisted agent. The historical
-  public `tracabot` graph is never used for new community evidence.
+- `TRACABOT_GRAPH_PROJECTION_GRAPH` must name the explicit public Context Graph to
+  target, normally `<curatorAddress>/tracabot`. The bot verifies the exact id,
+  subscription, `accessPolicy: public`, and reported curator before writing. It never
+  falls back to another graph.
 - `TRACABOT_GRAPH_PROJECTION_ISSUER` and `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN` bind
-  writes to one agent-scoped DKG identity. The node-operator token is refused because
-  it bypasses per-agent read/write authority.
-- Before a drain, the bot asks the daemon for the graph's access policy and allowlist.
-  A public graph, missing graph, extra allowlisted writer, issuer mismatch, or missing
-  token stops projection and leaves local records intact. There is no fallback write.
+  writes to one agent-scoped DKG identity. The token must resolve to that curator and
+  must never be the node-operator token.
+- Public SWM is not curator-only. Other otherwise-valid authors can write to the same
+  graph, so promotion is application policy plus consumer filtering by curator author
+  and the promoted record shape. Presence and an `issuer` field are not approval.
+- Before a drain, the bot asks the daemon for graph metadata and writer identity. A
+  missing or renamed graph, non-public graph, curator mismatch, writer mismatch, or
+  missing token stops projection and leaves local records intact. There is no fallback
+  write, no Verified Memory publish, and no on-chain write.
 - The source group must be explicitly listed in `TRACABOT_SHARE_CONSENT_CHATS`, or be
   in `TRACABOT_HOSTED_GROUP_ALLOWLIST` and opted in by a current group admin with
   `/setup consent on`. Consent is rechecked immediately before delivery.
 - Private forwarded DMs have no community export consent and are not projected.
-- There is no historical backfill. The existing public graph is not deleted or rewritten.
-- The projection contains a stable claim ID/revision/state, typed exact subject or
+- There is no historical backfill. Existing public graph records are not deleted,
+  rewritten, or retroactively approved.
+- The projection contains a stable claim ID/revision/state, curator issuer and
+  `curator_promotion` authority class, identity certainty, typed exact subject or
   content-only marker, normalized indicators, bounded reasons, observed action vs
-  inferred finding, verification method, audience/consent basis, confidence
-  dimensions, coverage limits, expiry, correction reference, and content digest. Raw
-  text, reporter identity, usernames, chat titles, attachments, tokens and query
+  inferred finding, lineage roots, verification method, audience/consent basis,
+  confidence dimensions, coverage limits, expiry, correction reference, and content
+  digest. Raw text, reporter identity, usernames, chat titles, attachments, tokens and query
   strings are rejected by the final serializer.
 - Automated categories remain `automated_local`; they never become human-verified or
   `admin_verified`. A correction/unban appends a withdrawal revision. A failed write

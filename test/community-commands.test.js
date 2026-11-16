@@ -11,7 +11,7 @@ function makeBot({ configOverrides = {}, dkgEvidence = { ok: true, evidence: [] 
   const dkgWrites = [];
   const dkg = {
     async queryProtectionEvidence() { return dkgEvidence; },
-    async writeEvent(event) { dkgWrites.push(event); return { eventId: event.id, graph: 'test-swm' }; }
+    async writeEvent(event, options = {}) { dkgWrites.push(event); return { eventId: event.id, graph: `did:dkg:context-graph:${options.graph || 'tracabot'}/_shared_memory` }; }
   };
   const store = new EventStore(join(mkdtempSync(join(tmpdir(), 'tracabot-community-commands-')), 'events.sqlite'));
   const bot = new TelegramShieldBot({
@@ -174,7 +174,7 @@ test('native ban enqueues only with explicit consent and a disabled projection l
   const { bot, store } = makeBot({ configOverrides: {
     shareConsentChats: ['-1001'],
     graphProjection: true,
-    graphProjectionGraph: 'test/private-evidence',
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
     graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     graphProjectionAuthToken: 't'.repeat(32)
   } });

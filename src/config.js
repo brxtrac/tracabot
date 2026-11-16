@@ -198,9 +198,6 @@ export function loadConfig(env = process.env) {
   if (graphProjectionGraph && !CONTEXT_GRAPH_RE.test(graphProjectionGraph)) {
     throw new Error('TRACABOT_GRAPH_PROJECTION_GRAPH must be one or two slash-separated segments, each 1-64 characters using letters, numbers, underscores, or hyphens');
   }
-  if (graphProjectionGraph && graphProjectionGraph === contextGraph) {
-    throw new Error('TRACABOT_GRAPH_PROJECTION_GRAPH must differ from TRACABOT_CONTEXT_GRAPH');
-  }
   const graphProjectionIssuer = String(env.TRACABOT_GRAPH_PROJECTION_ISSUER || '').trim();
   if (graphProjectionIssuer && !/^did:dkg:agent:0x[0-9a-fA-F]{40}$/.test(graphProjectionIssuer)) {
     throw new Error('TRACABOT_GRAPH_PROJECTION_ISSUER must be a did:dkg:agent:0x... address');
@@ -208,6 +205,10 @@ export function loadConfig(env = process.env) {
   const graphProjectionAuthToken = String(env.TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN || '').trim();
   if (graphProjectionAuthToken && graphProjectionAuthToken.length < 16) {
     throw new Error('TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN must be at least 16 characters');
+  }
+  const nodeOperatorToken = String(env.DKG_AUTH_TOKEN || readLocalDkgToken() || '').trim();
+  if (graphProjectionAuthToken && nodeOperatorToken && graphProjectionAuthToken === nodeOperatorToken) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN must be an agent-scoped token, never the node-operator token');
   }
   if (graphProjection && (!graphProjectionGraph || !graphProjectionIssuer || !graphProjectionAuthToken)) {
     throw new Error('TRACABOT_GRAPH_PROJECTION=true requires TRACABOT_GRAPH_PROJECTION_GRAPH, TRACABOT_GRAPH_PROJECTION_ISSUER and TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN');

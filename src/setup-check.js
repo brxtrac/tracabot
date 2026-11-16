@@ -62,10 +62,10 @@ export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versi
     if (!String(env.TRACABOT_SHARE_CONSENT_CHATS || '').trim()) {
       warnings.push('TRACABOT_GRAPH_PROJECTION is true but no explicit TRACABOT_SHARE_CONSENT_CHATS are configured; projection stays blocked.');
     }
-    if (!String(env.TRACABOT_GRAPH_PROJECTION_GRAPH || '').trim()) errors.push('TRACABOT_GRAPH_PROJECTION=true requires TRACABOT_GRAPH_PROJECTION_GRAPH pointing at a private graph.');
+    if (!String(env.TRACABOT_GRAPH_PROJECTION_GRAPH || '').trim()) errors.push('TRACABOT_GRAPH_PROJECTION=true requires TRACABOT_GRAPH_PROJECTION_GRAPH pointing at the public context graph.');
     if (!String(env.TRACABOT_GRAPH_PROJECTION_ISSUER || '').trim()) errors.push('TRACABOT_GRAPH_PROJECTION=true requires TRACABOT_GRAPH_PROJECTION_ISSUER for the authenticated writer.');
     if (!String(env.TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN || '').trim()) errors.push('TRACABOT_GRAPH_PROJECTION=true requires a scoped TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN; never reuse the node-operator token.');
-    warnings.push('Graph projection is enabled; the graph must be private with exactly the configured issuer on its allowlist. Verify it before starting.');
+    warnings.push('Graph projection is enabled; the target must be the configured public graph, and the writer token must resolve to the configured curator agent. Verify it before starting.');
   } else if (String(env.TRACABOT_GRAPH_PROJECTION_GRAPH || '').trim()) {
     warnings.push('A projection graph is configured but TRACABOT_GRAPH_PROJECTION is off; no new shared write will occur.');
   }

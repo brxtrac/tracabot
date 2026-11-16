@@ -383,30 +383,27 @@ TRACABOT_SHARE_CONSENT_CHATS=
 TRACABOT_GRAPH_PROJECTION=false
 ```
 
-Set `TRACABOT_AUTO_PROMOTE_EVIDENCE=false` for local-only enforcement records. `TRACABOT_DKG_WRITES=false` stops graph writes entirely. `TRACABOT_GRAPH_PROJECTION` is a separate, disabled-by-default structured report/ban outbox; enabling it does not backfill history and still requires explicit per-source consent. It writes only to the private graph named by `TRACABOT_GRAPH_PROJECTION_GRAPH`, never to the historical public graph.
+Set `TRACABOT_AUTO_PROMOTE_EVIDENCE=false` for local-only enforcement records. `TRACABOT_DKG_WRITES=false` stops graph writes entirely. `TRACABOT_GRAPH_PROJECTION` is a separate, disabled-by-default curator-promotion outbox; enabling it does not backfill history and still requires explicit per-source consent. It writes only to the public Context Graph/Shared Working Memory target named by `TRACABOT_GRAPH_PROJECTION_GRAPH`; it never falls back to another graph and never publishes to Verifiable Memory.
 
-Create the private graph on your own DKG node, with the curator agent as the only allowlisted writer:
+Use an existing public Context Graph subscribed on your own node, normally `<curatorAddress>/tracabot`:
 
 ```bash
-dkg context-graph create <curatorAddress>/tracabot-community-evidence \
-  -n "TRACaBot Permissioned Community Evidence" \
-  -d "Sanitized community evidence with explicit consent. No raw messages or personal data." \
-  --access-policy 1 --allowed-agent <curatorAddress>
-dkg context-graph agents <curatorAddress>/tracabot-community-evidence
+dkg context-graph list
+dkg context-graph agents <curatorAddress>/tracabot
 ```
 
-Then provision an agent-scoped bearer token for that same curator agent on your node and place it only in the runtime `.env`:
+Then provision an agent-scoped bearer token for the curator agent that should promote records and place it only in the runtime `.env`:
 
 ```env
 TRACABOT_GRAPH_PROJECTION=true
-TRACABOT_GRAPH_PROJECTION_GRAPH=<curatorAddress>/tracabot-community-evidence
+TRACABOT_GRAPH_PROJECTION_GRAPH=<curatorAddress>/tracabot
 TRACABOT_GRAPH_PROJECTION_ISSUER=did:dkg:agent:<curatorAddress>
 TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN=<agent-scoped token, never the node-operator token>
 TRACABOT_SHARE_CONSENT_CHATS=
 TRACABOT_HOSTED_GROUP_ALLOWLIST=
 ```
 
-The bot verifies the daemon-reported access policy and allowlist before every outbox drain. A public graph, a renamed graph, an extra allowlisted writer, a missing token, or an issuer mismatch stops projection and leaves the local record intact. Creating a graph is free and local; on-chain registration, gas, TRAC and Verifiable Memory are not required for this path. Do not register or publish this graph on-chain without separate authorization.
+The bot verifies the exact graph id exists, is subscribed, reports `accessPolicy: public`, names the configured curator when metadata is present, and that the write token resolves to that curator before every outbox drain. A missing or renamed graph, a non-public graph, a curator mismatch, a missing token, a node-operator token, or an unexpected write author stops projection and leaves the local record intact. Public SWM is not curator-only: promotion is an application policy and consumers must filter by curator author plus promoted record shape. Creating a graph is free and local; on-chain registration, gas, TRAC, and Verifiable Memory are not required for this path. Do not register or publish the graph on-chain without separate authorization.
 
 ---
 

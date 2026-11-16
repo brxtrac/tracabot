@@ -486,6 +486,9 @@ function eventTriples(event, pseudonymKey = '') {
     addProjection('claimId', projection.claim_id);
     addProjection('claimRevision', projection.claim_revision);
     addProjection('claimState', projection.claim_state);
+    addProjection('authorityClass', projection.authority_class);
+    addProjection('curatorIssuer', projection.curator_issuer);
+    addProjection('identityCertainty', projection.identity_certainty);
     addProjection('evidenceSourceType', projection.source_type);
     addProjection('sourceObservedAt', projection.source_observed_at);
     addProjection('evidenceRecordedAt', projection.recorded_at);
@@ -493,6 +496,7 @@ function eventTriples(event, pseudonymKey = '') {
     addProjection('evidenceSubjectAttributable', projection.subject_attributable === true ? 'true' : 'false');
     if (projection.subject_type !== 'telegram_user') addProjection('evidenceSubjectValue', projection.subject_exact);
     for (const evidenceClass of boundedList(projection.evidence_classes || [])) addProjection('evidenceClass', evidenceClass);
+    for (const rootId of boundedList(projection.root_ids || [])) addProjection('evidenceRootId', rootId);
     addProjection('evidenceTier', projection.evidence_tier);
     addProjection('observedAction', projection.observed_action);
     addProjection('inferredFinding', projection.inferred_finding);
@@ -681,9 +685,13 @@ export class DkgClient {
   }
 
   /**
-   * Verify, from the daemon's own graph metadata, that the projection graph is
-   * private with exactly one allowlisted agent: the configured issuer. No local
-   * RDF flag or config string can substitute for this check.
+   * Verify that the configured projection target is the expected public
+   * Shared Working Memory graph on this node, that it is subscribed, and that
+   * the write token resolves to the configured curator agent.
+   *
+   * The installed public policy does NOT make SWM curator-only, so this check
+   * binds target identity and writer identity; it does not prove that every
+   * record already present in the graph was curator approved.
    */
   async verifyProjectionGraph() {
     const graphId = String(this.config.graphProjectionGraph || '').trim();
@@ -691,22 +699,50 @@ export class DkgClient {
     if (!graphId || !issuer) return { ok: false, error: 'projection_graph_not_configured' };
     const expectedAgent = issuer.replace(/^did:dkg:agent:/, '');
     if (!/^0x[0-9a-fA-F]{40}$/.test(expectedAgent)) return { ok: false, error: 'invalid_projection_issuer' };
+    const nodeToken = String(this.config.dkgAuthToken || '').trim();
+    if (!this.config.graphProjectionAuthToken) return { ok: false, error: 'projection_token_not_configured' };
+    if (nodeToken && this.config.graphProjectionAuthToken === nodeToken) {
+      return { ok: false, error: 'projection_token_is_node_operator_token' };
+    }
     try {
       const client = await this.projectionClient();
-      if (typeof client.listContextGraphs !== 'function' || typeof client.listParticipants !== 'function') {
+      if (typeof client.listContextGraphs !== 'function' || typeof client.getAgentIdentity !== 'function') {
         return { ok: false, error: 'adapter_capability_unavailable' };
+      }
+      const identity = await client.getAgentIdentity();
+      if (!identity?.ok) return { ok: false, error: `projection_writer_identity_unavailable: ${identity?.error || 'unknown'}` };
+      if (String(identity.identity?.agentDid || '').toLowerCase() !== issuer.toLowerCase()) {
+        return { ok: false, error: 'projection_writer_identity_mismatch' };
+      }
+      // The installed daemon exposes a node-admin-only subscription route. A
+      // node-level token succeeds there; an agent-scoped token is refused. Use
+      // it only as a positive signal: an unknown/absent route does not pass a
+      // node token.
+      if (typeof client.get === 'function') {
+        try {
+          await client.get('/api/context-graph/subscriptions');
+          return { ok: false, error: 'projection_token_is_node_operator_token' };
+        } catch {
+          // Expected for an agent-scoped token.
+        }
       }
       const list = await client.listContextGraphs();
       const row = (list?.contextGraphs || []).find((graph) => graph?.id === graphId);
       if (!row) return { ok: false, error: 'projection_graph_not_found' };
-      if (row.accessPolicy !== 'private') return { ok: false, error: 'projection_graph_not_private' };
+      if (row.accessPolicy !== 'public') return { ok: false, error: 'projection_graph_not_public' };
       if (row.subscribed !== true) return { ok: false, error: 'projection_graph_not_subscribed' };
-      const participants = await client.listParticipants(graphId);
-      const allowed = (participants?.allowedAgents || []).map((address) => String(address).toLowerCase());
-      if (allowed.length !== 1 || allowed[0] !== expectedAgent.toLowerCase()) {
-        return { ok: false, error: 'projection_allowlist_mismatch' };
+      if (row.curator && String(row.curator).toLowerCase() !== issuer.toLowerCase()) {
+        return { ok: false, error: 'projection_graph_curator_mismatch' };
       }
-      return { ok: true, graphId, accessPolicy: 'private', issuer, agentAddress: expectedAgent };
+      return {
+        ok: true,
+        graphId,
+        accessPolicy: 'public',
+        issuer,
+        agentAddress: expectedAgent,
+        curatorWriterBound: true,
+        curatorOnlyWrites: false
+      };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -793,7 +829,7 @@ export class DkgClient {
     const communityEvidence = event?.event_type === 'community_evidence';
     if (communityEvidence) {
       if (!this.config.graphProjectionGraph || targetGraph !== this.config.graphProjectionGraph) {
-        throw new Error('community evidence writes require the configured private projection graph');
+        throw new Error('community evidence writes require the configured public projection graph');
       }
       if (!this.config.graphProjectionAuthToken) throw new Error('projection graph auth token is not configured');
     }
@@ -1130,11 +1166,16 @@ export class DkgClient {
     if (!normalizedUserId) return { ok: false, error: 'missing_stable_identity', evidence: [] };
     if (!this.config.dkgPseudonymKey) return { ok: false, error: 'pseudonym_key_not_configured', evidence: [] };
     const identity = pseudonym(this.pseudonymKey, 'telegram-user', normalizedUserId);
-    const sparql = `SELECT ?g ?s ?eventType ?claimLevel ?confidence ?adminVerified ?source ?provenance ?created ?communityToken ?targetEventId ?sourceEventId ?evidenceRootId ?targetIdentity ?actorIdentity ?evidenceFingerprint ?testMode ?creator ?observedAction ?inferredFinding ?expiresAt WHERE { GRAPH ?g {
+    const sparql = `SELECT ?g ?s ?eventType ?claimId ?claimRevision ?claimState ?authorityClass ?curatorIssuer ?claimLevel ?confidence ?adminVerified ?source ?provenance ?created ?communityToken ?targetEventId ?sourceEventId ?evidenceRootId ?targetIdentity ?actorIdentity ?evidenceFingerprint ?testMode ?creator ?observedAction ?inferredFinding ?expiresAt WHERE { GRAPH ?g {
       { ?s <${NS}actorIdentity> ${literal(identity)} . }
       UNION
       { ?s <${NS}targetIdentity> ${literal(identity)} . }
       OPTIONAL { ?s <${NS}eventType> ?eventType . }
+      OPTIONAL { ?s <${NS}claimId> ?claimId . }
+      OPTIONAL { ?s <${NS}claimRevision> ?claimRevision . }
+      OPTIONAL { ?s <${NS}claimState> ?claimState . }
+      OPTIONAL { ?s <${NS}authorityClass> ?authorityClass . }
+      OPTIONAL { ?s <${NS}curatorIssuer> ?curatorIssuer . }
       OPTIONAL { ?s <${NS}claimLevel> ?claimLevel . }
       OPTIONAL { ?s <${NS}confidence> ?confidence . }
       OPTIONAL { ?s <${NS}adminVerified> ?adminVerified . }
@@ -1175,12 +1216,17 @@ export class DkgClient {
       }
       const expectedIssuer = String(this.config.graphProjectionIssuer || '');
       const byEvent = new Map();
-      const load = (bindings, trustLayer, contextGraph, authenticated) => {
+      const load = (bindings, trustLayer, contextGraph, { curatorBound = false } = {}) => {
         for (const binding of bindings) {
           if (!isProductionBindingForContext(binding, contextGraph)) continue;
           if (cleanValue(binding.testMode).toLowerCase() === 'true') continue;
           if (cleanValue(binding.source) === 'test-command-loop') continue;
-          if (authenticated && cleanValue(binding.creator) !== expectedIssuer) continue;
+          if (curatorBound) {
+            if (cleanValue(binding.creator) !== expectedIssuer) continue;
+            if (cleanValue(binding.curatorIssuer) !== expectedIssuer) continue;
+            if (cleanValue(binding.authorityClass) !== 'curator_promotion') continue;
+            if (!cleanValue(binding.claimId)) continue;
+          }
           const createdAt = Date.parse(cleanValue(binding.created || ''));
           if (Number.isFinite(createdAt) && createdAt > Date.now() + 5 * 60 * 1000) continue;
           const eventType = cleanValue(binding.eventType);
@@ -1195,6 +1241,10 @@ export class DkgClient {
             item = {
               eventId,
               eventType,
+              claimId: cleanValue(binding.claimId),
+              claimRevision: numeric(binding.claimRevision || '0'),
+              claimState: cleanValue(binding.claimState),
+              authorityClass: cleanValue(binding.authorityClass),
               claimLevel: cleanValue(binding.claimLevel),
               confidence: numeric(binding.confidence || '0'),
               adminVerified: cleanValue(binding.adminVerified).toLowerCase() === 'true',
@@ -1211,24 +1261,34 @@ export class DkgClient {
               expiresAt: cleanValue(binding.expiresAt),
               trustLayer,
               exactActorMatch: true,
-              issuerAuthenticated: authenticated,
-              // A private graph with a single verified allowlisted agent enforces
-              // the writer; an agent-scoped read token enforces the reader.
-              publisherApprovalVerified: authenticated,
+              // An author string bound to the curator agent is application-level
+              // attribution, not graph-enforced approval. Public SWM admits other
+              // otherwise-valid writers, so approval stays false.
+              issuerAuthenticated: curatorBound,
+              curatorAttributed: curatorBound,
+              publisherApprovalVerified: false,
               localApproval: false
             };
             byEvent.set(eventId, item);
+          }
+          if (curatorBound) {
+            item.curatorAttributed = true;
+            item.issuerAuthenticated = true;
+            item.authorityClass = cleanValue(binding.authorityClass) || item.authorityClass;
+            item.claimId = cleanValue(binding.claimId) || item.claimId;
+            item.claimRevision = numeric(binding.claimRevision || '0') || item.claimRevision;
+            item.claimState = cleanValue(binding.claimState) || item.claimState;
           }
           if (!item.sourceEventId && cleanValue(binding.sourceEventId)) item.sourceEventId = cleanValue(binding.sourceEventId);
           const root = cleanValue(binding.evidenceRootId);
           if (root && !item.evidenceRootIds.includes(root)) item.evidenceRootIds.push(root);
         }
       };
-      load(vm, 'verified-memory', this.config.contextGraph, false);
-      load(swm, 'shared-working-memory', this.config.contextGraph, false);
-      if (projection.length) load(projection, 'shared-working-memory', this.config.graphProjectionGraph, true);
+      load(vm, 'verified-memory', this.config.contextGraph);
+      load(swm, 'shared-working-memory', this.config.contextGraph);
+      if (projection.length) load(projection, 'shared-working-memory', this.config.graphProjectionGraph, { curatorBound: true });
       const evidence = [...byEvent.values()].sort((a, b) => Date.parse(b.created || '') - Date.parse(a.created || ''));
-      const complete = vm.length < 100 && swm.length < 100 && projection.length < 100;
+      const complete = vm.length < 100 && swm.length < 100 && projection.length < 100 && !projectionError;
       return { ok: true, evidence, complete, projectionError, error: projectionError };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error), evidence: [], complete: false };

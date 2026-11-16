@@ -1486,51 +1486,66 @@ test('stats count only production events from the configured DKG graph', async (
   assert.equal(stats.sources[0].eventId, 'real-ban');
 });
 
-test('verifies the private projection graph from daemon metadata', async () => {
+test('verifies the public projection target and bound curator writer from daemon metadata', async () => {
   const config = {
     contextGraph: 'tracabot',
-    graphProjectionGraph: '0x1111111111111111111111111111111111111111/private-evidence',
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
     graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     graphProjectionAuthToken: 't'.repeat(32)
   };
-  const row = { id: config.graphProjectionGraph, accessPolicy: 'private', subscribed: true };
-  const make = (graphRow, allowedAgents) => new DkgClient(config, {
+  const row = { id: config.graphProjectionGraph, accessPolicy: 'public', subscribed: true, curator: config.graphProjectionIssuer };
+  const make = (graphRow, identity = config.graphProjectionIssuer, nodeAdminGet = false) => new DkgClient(config, {
     projectionAdapterClient: {
-      async listContextGraphs() { return { contextGraphs: [graphRow] }; },
-      async listParticipants() { return { allowedAgents }; }
+      async getAgentIdentity() { return { ok: true, identity: { agentDid: identity } }; },
+      async get() { if (nodeAdminGet) return {}; throw new Error('403 node-admin required'); },
+      async listContextGraphs() { return { contextGraphs: [graphRow] }; }
     }
   });
-  const ok = await make(row, ['0x1111111111111111111111111111111111111111']).verifyProjectionGraph();
+  const ok = await make(row).verifyProjectionGraph();
   assert.equal(ok.ok, true);
-  assert.equal(ok.accessPolicy, 'private');
-  const publicGraph = await make({ ...row, accessPolicy: 'public' }, ['0x1111111111111111111111111111111111111111']).verifyProjectionGraph();
-  assert.equal(publicGraph.ok, false);
-  assert.equal(publicGraph.error, 'projection_graph_not_private');
-  const extraWriter = await make(row, ['0x1111111111111111111111111111111111111111', '0x2222222222222222222222222222222222222222']).verifyProjectionGraph();
-  assert.equal(extraWriter.ok, false);
-  assert.equal(extraWriter.error, 'projection_allowlist_mismatch');
+  assert.equal(ok.accessPolicy, 'public');
+  assert.equal(ok.curatorOnlyWrites, false);
+  const privateGraph = await make({ ...row, accessPolicy: 'private' }).verifyProjectionGraph();
+  assert.equal(privateGraph.ok, false);
+  assert.equal(privateGraph.error, 'projection_graph_not_public');
+  const missing = await make({ ...row, id: '0x2222222222222222222222222222222222222222/tracabot' }).verifyProjectionGraph();
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, 'projection_graph_not_found');
+  const curatorMismatch = await make({ ...row, curator: 'did:dkg:agent:0x2222222222222222222222222222222222222222' }).verifyProjectionGraph();
+  assert.equal(curatorMismatch.ok, false);
+  assert.equal(curatorMismatch.error, 'projection_graph_curator_mismatch');
+  const writerMismatch = await make(row, 'did:dkg:agent:0x2222222222222222222222222222222222222222').verifyProjectionGraph();
+  assert.equal(writerMismatch.ok, false);
+  assert.equal(writerMismatch.error, 'projection_writer_identity_mismatch');
+  const adminCapable = await make(row, config.graphProjectionIssuer, true).verifyProjectionGraph();
+  assert.equal(adminCapable.ok, false);
+  assert.equal(adminCapable.error, 'projection_token_is_node_operator_token');
+  const nodeToken = await new DkgClient({ ...config, dkgAuthToken: config.graphProjectionAuthToken }, {
+    projectionAdapterClient: { async getAgentIdentity() { return { ok: true, identity: { agentDid: config.graphProjectionIssuer } }; }, async listContextGraphs() { return { contextGraphs: [row] }; } }
+  }).verifyProjectionGraph();
+  assert.equal(nodeToken.error, 'projection_token_is_node_operator_token');
 });
 
-test('community evidence writes target only the configured projection graph', async () => {
+test('community evidence writes target only the configured public projection graph', async () => {
   const calls = [];
   const legacy = {
     async createContextGraph() { calls.push('legacy-create'); },
     async createKnowledgeAsset(graph) { calls.push(`legacy:${graph}`); return {}; }
   };
   const projection = {
-    async listContextGraphs() { return { contextGraphs: [{ id: 'projection/private', accessPolicy: 'private', subscribed: true }] }; },
-    async listParticipants() { return { allowedAgents: ['0x1111111111111111111111111111111111111111'] }; },
+    async getAgentIdentity() { return { ok: true, identity: { agentDid: 'did:dkg:agent:0x1111111111111111111111111111111111111111' } }; },
+    async listContextGraphs() { return { contextGraphs: [{ id: '0x1111111111111111111111111111111111111111/tracabot', accessPolicy: 'public', subscribed: true, curator: 'did:dkg:agent:0x1111111111111111111111111111111111111111' }] }; },
     async createKnowledgeAsset(graph, name, options) {
       calls.push(`projection:${graph}`);
       return { graph: `did:dkg:context-graph:${graph}/_shared_memory`, triplesWritten: options.quads.length };
     }
   };
   const dkg = new DkgClient({
-    contextGraph: 'tracabot',
+    contextGraph: '0x1111111111111111111111111111111111111111/tracabot',
     dkgPseudonymKey: 'p'.repeat(32),
     dkgWrites: true,
     dkgPublishVerified: false,
-    graphProjectionGraph: 'projection/private',
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
     graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     graphProjectionAuthToken: 't'.repeat(32),
     telegramTimeoutMs: 30000
@@ -1542,18 +1557,72 @@ test('community evidence writes target only the configured projection graph', as
     agentDid: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     payload: { claim_id: `claim_${'a'.repeat(24)}`, claim_revision: 1, publication_status: 'shared_memory' }
   };
-  const result = await dkg.writeEvent(event, { graph: 'projection/private' });
-  assert.equal(result.graph, 'did:dkg:context-graph:projection/private/_shared_memory');
-  assert.deepEqual(calls, ['projection:projection/private']);
-  await assert.rejects(() => dkg.writeEvent(event), /private projection graph/);
-  await assert.rejects(() => dkg.writeEvent(event, { graph: 'tracabot' }), /private projection graph/);
+  const result = await dkg.writeEvent(event, { graph: '0x1111111111111111111111111111111111111111/tracabot' });
+  assert.equal(result.graph, 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory');
+  assert.deepEqual(calls, ['projection:0x1111111111111111111111111111111111111111/tracabot']);
+  await assert.rejects(() => dkg.writeEvent(event, { graph: 'tracabot' }), /public projection graph/);
 });
 
-test('projection graph reads authenticate only the configured single issuer', async () => {
+test('projection reads are scoped to the explicit public SWM target', async () => {
+  let seen = null;
+  const projection = {
+    async query(sparql, options) {
+      seen = { sparql, options };
+      return { result: { bindings: [{ s: 'https://tracabot.org/ontology#event/x' }] } };
+    }
+  };
+  const dkg = new DkgClient({
+    contextGraph: 'tracabot',
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    graphProjectionAuthToken: 't'.repeat(32),
+    dkgReads: true
+  }, { projectionAdapterClient: projection });
+  const rows = await dkg.queryProjectionBindingsStrict('SELECT * WHERE { ?s ?p ?o }');
+  assert.equal(rows.length, 1);
+  assert.equal(seen.options.contextGraphId, '0x1111111111111111111111111111111111111111/tracabot');
+  assert.equal(seen.options.view, 'shared-working-memory');
+  assert.equal(seen.options.includeSharedMemory, true);
+});
+
+test('same-graph public SWM records are upgraded to curator-attributed only by the promoted shape', async () => {
+  const config = {
+    contextGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjection: true,
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    graphProjectionAuthToken: 't'.repeat(32),
+    dkgPseudonymKey: TEST_PSEUDONYM_KEY
+  };
+  const dkg = new DkgClient(config, {});
+  dkg.verifyProjectionGraph = async () => ({ ok: true });
+  const row = {
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
+    s: 'https://tracabot.org/ontology#event/community-evidence-1',
+    eventType: 'community_evidence',
+    claimId: `claim_${'a'.repeat(24)}`,
+    claimRevision: '1',
+    claimState: 'active',
+    authorityClass: 'curator_promotion',
+    curatorIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    creator: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777'),
+    observedAction: 'report_submitted'
+  };
+  dkg.queryBindingsStrict = async () => [row];
+  dkg.queryProjectionBindingsStrict = async () => [row];
+  const result = await dkg.queryProtectionEvidence({ userId: '777' });
+  assert.equal(result.evidence.length, 1);
+  assert.equal(result.evidence[0].curatorAttributed, true);
+  assert.equal(result.evidence[0].publisherApprovalVerified, false);
+  assert.equal(result.complete, true);
+});
+
+test('projection graph reads authenticate only the configured curator and promoted shape', async () => {
   const config = {
     contextGraph: 'tracabot',
     graphProjection: true,
-    graphProjectionGraph: 'projection/private',
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
     graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     graphProjectionAuthToken: 't'.repeat(32),
     dkgPseudonymKey: TEST_PSEUDONYM_KEY
@@ -1562,23 +1631,49 @@ test('projection graph reads authenticate only the configured single issuer', as
   dkg.verifyProjectionGraph = async () => ({ ok: true });
   dkg.queryBindingsStrict = async () => [];
   dkg.queryProjectionBindingsStrict = async () => [{
-    g: 'did:dkg:context-graph:projection/private/_shared_memory',
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
     s: 'https://tracabot.org/ontology#event/community-evidence-1',
     eventType: 'community_evidence',
+    claimId: `claim_${'a'.repeat(24)}`,
+    claimRevision: '1',
+    claimState: 'active',
+    authorityClass: 'curator_promotion',
+    curatorIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     creator: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777'),
     observedAction: 'report_submitted'
   }, {
-    g: 'did:dkg:context-graph:projection/private/_shared_memory',
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
     s: 'https://tracabot.org/ontology#event/community-evidence-test',
     eventType: 'community_evidence',
+    claimId: `claim_${'b'.repeat(24)}`,
+    authorityClass: 'curator_promotion',
+    curatorIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     creator: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777'),
     testMode: 'true'
+  }, {
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
+    s: 'https://tracabot.org/ontology#event/community-evidence-other',
+    eventType: 'community_evidence',
+    claimId: `claim_${'c'.repeat(24)}`,
+    authorityClass: 'curator_promotion',
+    curatorIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    creator: 'did:dkg:agent:0x2222222222222222222222222222222222222222',
+    targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777')
+  }, {
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
+    s: 'https://tracabot.org/ontology#event/legacy-ban',
+    eventType: 'ban_executed',
+    creator: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777'),
+    confidence: '90'
   }];
   const result = await dkg.queryProtectionEvidence({ userId: '777' });
   assert.equal(result.ok, true);
   assert.equal(result.evidence.length, 1);
   assert.equal(result.evidence[0].issuerAuthenticated, true);
-  assert.equal(result.evidence[0].publisherApprovalVerified, true);
+  assert.equal(result.evidence[0].curatorAttributed, true);
+  assert.equal(result.evidence[0].authorityClass, 'curator_promotion');
+  assert.equal(result.evidence[0].publisherApprovalVerified, false);
 });

@@ -362,7 +362,7 @@ test('loadConfig defaults graph projection off and requires explicit chat consen
   const configured = loadConfig({
     TRACABOT_GRAPH_PROJECTION: 'true',
     TRACABOT_GRAPH_PROJECTION_BATCH: '8',
-    TRACABOT_GRAPH_PROJECTION_GRAPH: '0x1111111111111111111111111111111111111111/private-evidence',
+    TRACABOT_GRAPH_PROJECTION_GRAPH: '0x1111111111111111111111111111111111111111/tracabot',
     TRACABOT_GRAPH_PROJECTION_ISSUER: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
     TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN: 't'.repeat(32),
     TRACABOT_SHARE_CONSENT_CHATS: '-100123, -100456',
@@ -370,13 +370,23 @@ test('loadConfig defaults graph projection off and requires explicit chat consen
   });
   assert.equal(configured.graphProjection, true);
   assert.equal(configured.graphProjectionBatch, 8);
-  assert.equal(configured.graphProjectionGraph, '0x1111111111111111111111111111111111111111/private-evidence');
+  assert.equal(configured.graphProjectionGraph, '0x1111111111111111111111111111111111111111/tracabot');
   assert.equal(configured.graphProjectionIssuer, 'did:dkg:agent:0x1111111111111111111111111111111111111111');
   assert.deepEqual(configured.shareConsentChats, ['-100123', '-100456']);
   assert.deepEqual(configured.hostedGroupAllowlist, ['-100789']);
   assert.throws(() => loadConfig({ TRACABOT_GRAPH_PROJECTION_BATCH: '0' }), /TRACABOT_GRAPH_PROJECTION_BATCH/);
   assert.throws(() => loadConfig({ TRACABOT_SHARE_CONSENT_CHATS: '-100123, not-a-chat' }), /TRACABOT_SHARE_CONSENT_CHATS/);
-  assert.throws(() => loadConfig({ TRACABOT_GRAPH_PROJECTION_GRAPH: 'tracabot' }), /must differ from TRACABOT_CONTEXT_GRAPH/);
+  assert.equal(loadConfig({
+    TRACABOT_CONTEXT_GRAPH: '0x1111111111111111111111111111111111111111/tracabot',
+    TRACABOT_GRAPH_PROJECTION_GRAPH: '0x1111111111111111111111111111111111111111/tracabot'
+  }).graphProjectionGraph, '0x1111111111111111111111111111111111111111/tracabot');
   assert.throws(() => loadConfig({ TRACABOT_GRAPH_PROJECTION_ISSUER: 'did:dkg:agent:nope' }), /TRACABOT_GRAPH_PROJECTION_ISSUER/);
   assert.throws(() => loadConfig({ TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN: 'short' }), /TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN/);
+  assert.throws(() => loadConfig({
+    TRACABOT_GRAPH_PROJECTION: 'true',
+    TRACABOT_GRAPH_PROJECTION_GRAPH: '0x1111111111111111111111111111111111111111/tracabot',
+    TRACABOT_GRAPH_PROJECTION_ISSUER: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN: 'n'.repeat(32),
+    DKG_AUTH_TOKEN: 'n'.repeat(32)
+  }), /node-operator token/);
 });

@@ -46,20 +46,41 @@ TRACABOT_JOIN_TRUSTED_LAYERS=local
 TRACABOT_JOIN_TRUSTED_SOURCES=
 ```
 
-Shared/verified-graph evidence is deliberately **flag-only**: DKG Verified Memory membership and writer-controlled `source` strings are not authenticated operator approval. The installed adapter exposes no trustworthy publisher-approval provenance. If a future adapter supplies it, the evidence must set that authenticated approval before it can authorize removal. Do not add `verified-memory` or `shared-working-memory` to the trusted layers expecting a weaker gate; the policy still requires authenticated approval. A private projection graph proves writer admission and issuer identity for `/check` context only; it does not authorize join removal.
+Shared/verified-graph evidence is deliberately **flag-only**: DKG Verified Memory membership and writer-controlled `source` strings are not authenticated operator approval. The installed adapter exposes no trustworthy publisher-approval provenance. If a future adapter supplies it, the evidence must set that authenticated approval before it can authorize removal. Do not add `verified-memory` or `shared-working-memory` to the trusted layers expecting a weaker gate; the policy still requires authenticated approval. Curator promotion into public SWM is application-level attribution for audit and `/check` context only; it does not authorize join removal.
 
-The historical `tracabot` graph is public and stays read-only context: existing records are not migrated, rewritten, or treated as authenticated. New community-evidence projections can use a separate private Context Graph created by the operator. That path requires a private access policy, exactly one allowlisted agent, an agent-scoped writer token, and an issuer DID matching that agent. Before writing, TRACaBot asks the daemon for the graph's access policy and allowlist and refuses anything else; it never falls back to the public graph. This is daemon-enforced membership plus a scoped writer, not a graph name, RDF flag, or Verified Memory membership. Legacy public records remain flag/context only and cannot authorize removal.
+The original `tracabot` graph is public and stays queryable as Shared Working Memory. Existing pre-promotion records are historical context: they are not migrated, rewritten, or treated as authenticated. New community-evidence projections target that public graph by default through `TRACABOT_GRAPH_PROJECTION_GRAPH=<curatorAddress>/tracabot`, `TRACABOT_GRAPH_PROJECTION_ISSUER=did:dkg:agent:<curatorAddress>`, and an agent-scoped `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN`. Before each outbox drain, TRACaBot verifies the exact graph id exists, is subscribed, reports `accessPolicy: public`, reports the configured curator when metadata is present, and that the token resolves to that curator. It never falls back to another graph. Public SWM does not enforce curator-only writes: promotion is application policy plus consumer filtering by curator author and promoted record shape. Other otherwise-valid authors remain untrusted context. Legacy public records remain historical context and cannot authorize removal.
 
-Provisioning is operator work on the operator's own DKG node; no central key is shipped:
+Provisioning is operator work on the operator's own DKG node; no central key is shipped. Confirm the public graph is subscribed and obtain an agent-scoped token for the curator agent:
 
 ```bash
-dkg context-graph create <curatorAddress>/tracabot-community-evidence \
-  -n "TRACaBot Permissioned Community Evidence" \
-  -d "Sanitized community evidence with explicit consent. No raw messages or personal data." \
-  --access-policy 1 --allowed-agent <curatorAddress>
+dkg context-graph list
+dkg context-graph agents <curatorAddress>/tracabot
 ```
 
-Then set `TRACABOT_GRAPH_PROJECTION_GRAPH`, `TRACABOT_GRAPH_PROJECTION_ISSUER`, and `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN`. The token must be agent-scoped, not the node-operator token. Graph creation is local and free; on-chain registration, gas, TRAC, and Verifiable Memory are not required and are not authorized by this path. A self-hosted reader that has not been granted membership can connect to its own node but cannot read the private graph; that is a provisioning state, not a successful connection.
+Then set `TRACABOT_GRAPH_PROJECTION_GRAPH`, `TRACABOT_GRAPH_PROJECTION_ISSUER`, and `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN`. The token must be agent-scoped, not the node-operator token. On-chain registration, gas, TRAC, and Verifiable Memory are not required and are not authorized by this path. A reader on another host needs its own DKG node and subscription; cross-host public query is not a guarantee of this application.
+
+### MCP query and audit path
+
+Use the installed DKG MCP server, not a bespoke endpoint. `dkg_list_context_graphs` shows graphs visible to this node. `dkg_query` takes `projectId` (the target context graph id), `view: "shared-working-memory"`, and SPARQL; `contextGraphId` and `view` are authoritative, and local `GRAPH ?g` patterns are constrained to that graph. A Working Memory view never returns the public projection.
+
+```text
+dkg_query({
+  projectId: "0x6c6ad1453153ea0dc5e0c86524e1756aa279C1Ad/tracabot",
+  view: "shared-working-memory",
+  sparql: `SELECT ?s ?claim ?revision ?state ?action ?issuer ?created WHERE { GRAPH ?g {
+    ?s <https://tracabot.org/ontology#eventType> "community_evidence" ;
+       <https://tracabot.org/ontology#claimId> ?claim ;
+       <https://tracabot.org/ontology#claimRevision> ?revision ;
+       <https://tracabot.org/ontology#claimState> ?state ;
+       <https://tracabot.org/ontology#authorityClass> "curator_promotion" ;
+       <https://tracabot.org/ontology#curatorIssuer> ?issuer ;
+       <https://tracabot.org/ontology#observedAction> ?action ;
+       <http://purl.org/dc/terms/created> ?created .
+  } } ORDER BY DESC(?created) LIMIT 50`
+})
+```
+
+Filter by curator with `<https://tracabot.org/ontology#curatorIssuer> "did:dkg:agent:0x..."`, and find corrections with `<https://tracabot.org/ontology#correctsClaimId>`. Presence is not approval. Public SWM admits other otherwise-valid writers, so an issuer string alone is not proof; filter by the curator author plus the promoted record shape and treat all other records, including legacy `ban_executed` records, as untrusted historical context. No query result authorizes an automatic sanction.
 
 `TRACABOT_JOIN_TRUSTED_SOURCES` narrows source strings within trusted layers, but is not a substitute for authenticated provenance. Local admin review evidence is scoped to the same chat. A local review must reference a genuine finding; reviewed subject/chat are resolved from that finding, never from the reviewer. Legacy subjectless review wrappers are rejected or recursively resolved to their underlying genuine finding, bounded and cycle-safe. Corrections and `review_overturned` records suppress older evidence, including when the review target references an underlying event that differs from the promoted record ID; ambiguous contradictory lineage is flag-only. Incomplete DKG result sets cannot authorize removal. The engine fails closed on graph timeout, missing identity key, incomplete DKG response, missing ban rights, or an admin lookup failure.
 

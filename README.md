@@ -93,7 +93,32 @@ The default context graph `tracabot` can be creator-hosted. Every instance can r
 
 Source sharing is affirmative, not opt-out. `TRACABOT_ARTIFACT_OPT_OUT_CHATS` still denies sharing, but absence from that list is not consent. New native-ban, report, and moderation projections require an explicit source-chat entry in `TRACABOT_SHARE_CONSENT_CHATS`, or an operator-hosted allowlist plus a current group admin’s `/setup consent on`. Consent is checked again at delivery. Existing graph records are not deleted or rewritten by a later opt-out.
 
-The historical `tracabot` graph is public and stays read-only context: existing records are not migrated, rewritten, or treated as authenticated. New community-evidence projections can use a separate private Context Graph. The operator must create it with a private access policy and exactly one allowlisted agent, then set `TRACABOT_GRAPH_PROJECTION_GRAPH` to that graph, `TRACABOT_GRAPH_PROJECTION_ISSUER` to the agent DID, and `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN` to that agent’s scoped token. Before writing, the bot asks the daemon for the graph’s access policy and allowlist and refuses anything other than a private graph with the exact issuer. A graph name, a literal `issuer` field, Verified Memory membership, or a boolean is still not authentication; only daemon-enforced membership plus the scoped writer is. Legacy graph records remain flag/context only and cannot authorize removal.
+The original `tracabot` Context Graph is public and remains queryable as Shared Working Memory. Existing pre-promotion records are historical context: they are not migrated, rewritten, or treated as authenticated. New community-evidence projections target that same public graph by default through an explicit target, `TRACABOT_GRAPH_PROJECTION_GRAPH=<curatorAddress>/tracabot`, with `TRACABOT_GRAPH_PROJECTION_ISSUER=did:dkg:agent:<curatorAddress>` and an agent-scoped `TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN`. Before writing, the bot verifies the exact graph id exists, is subscribed, reports `accessPolicy: public`, reports the configured curator when metadata is present, and that the write token resolves to that curator. It never falls back to another graph. Public SWM does **not** enforce curator-only writes: curator promotion is application policy plus consumer-side provenance filtering, not a platform write lock. A graph name, a literal `issuer` field, Verified Memory membership, or a boolean is still not authentication. Legacy and third-party records remain flag/context only and cannot authorize removal.
+
+### Querying promoted records through MCP
+
+The installed DKG MCP server (`@origintrail-official/dkg-mcp`, version matching DKG 10.0.23) exposes `dkg_list_context_graphs` and `dkg_query`. `dkg_query` takes `projectId` (the context graph id), `view: "shared-working-memory"`, and raw SPARQL; known prefixes are auto-prepended. The resolved graph id and view are authoritative, so a `GRAPH ?g` pattern is constrained to that graph. This is a read path through the operator's own DKG node: another host needs its own node/subscription to see the same public SWM data, and a private local Working Memory is never returned by an SWM view.
+
+Example audit query for curator-promoted records:
+
+```text
+dkg_query({
+  projectId: "0x6c6ad1453153ea0dc5e0c86524e1756aa279C1Ad/tracabot",
+  view: "shared-working-memory",
+  sparql: `SELECT ?s ?claim ?revision ?state ?action ?issuer ?created WHERE { GRAPH ?g {
+    ?s <https://tracabot.org/ontology#eventType> "community_evidence" ;
+       <https://tracabot.org/ontology#claimId> ?claim ;
+       <https://tracabot.org/ontology#claimRevision> ?revision ;
+       <https://tracabot.org/ontology#claimState> ?state ;
+       <https://tracabot.org/ontology#authorityClass> "curator_promotion" ;
+       <https://tracabot.org/ontology#curatorIssuer> ?issuer ;
+       <https://tracabot.org/ontology#observedAction> ?action ;
+       <http://purl.org/dc/terms/created> ?created .
+  } } ORDER BY DESC(?created) LIMIT 50`
+})
+```
+
+Add `?s <https://tracabot.org/ontology#curatorIssuer> "did:dkg:agent:0x..."` to filter one issuer, or `?s <https://tracabot.org/ontology#correctsClaimId> ?corrected` to find withdrawals/corrections. A record's presence, even from the expected author string, is application-level curator attribution and not platform approval. Public SWM admits other otherwise-valid writers; consumers must filter by the curator author plus the promoted record shape and treat everything else as untrusted context. Neither presence nor an `issuer` field authorizes a ban.
 
 Independent instances can opt in to send bounded observations/allegations to a creator-hosted API with `TRACABOT_SUBMIT_SHARED_EVIDENCE=true`, `TRACABOT_CREATOR_SUBMIT_URL`, and a community-scoped `TRACABOT_CREATOR_SUBMIT_TOKEN`. Submissions are queued locally, deduplicated by an idempotency key, and retried with bounded backoff. They carry no raw message text, screenshots, or reporter identity. Disabling the flag stops new submissions; it cannot unpublish records the creator already accepted. The creator API keeps them as untrusted working-memory observations until its own review/promotion policy applies. Do not treat every fork report as verified, and do not publish a live graph from tests.
 
@@ -204,7 +229,7 @@ Automated curation is a bounded local job, not human review. It runs without any
 
 Optional operator overrides remain available in private chat for accountability: `/forwarded` lists provisional reports, and a configured owner may record a local substantiated/unsubstantiated/false decision or reverse one. Review is not required to queue or assess a report, and a random DM sender cannot choose its reviewer. A local “substantiated” decision is still not global publication authority.
 
-A report stays local by default. Structured graph projection is a separate, disabled-by-default feature: the operator must enable `TRACABOT_GRAPH_PROJECTION`, and each source group must be explicitly consented in `TRACABOT_SHARE_CONSENT_CHATS` or, for hosted groups, allowlisted and opted in by a current group admin. Private forwarded DMs have no community export consent and are never projected in this slice. No historical report is backfilled. Projection is rechecked at delivery and never includes raw text, reporter identity, usernames, chat titles, attachments, or an unauthenticated “admin verified” claim. A projection failure stays visible locally and is never reported as “synced”.
+A report stays local by default. Structured graph projection is a separate, disabled-by-default feature: the operator must enable `TRACABOT_GRAPH_PROJECTION`, point it at the public SWM target, and explicitly consent each source group in `TRACABOT_SHARE_CONSENT_CHATS` or, for hosted groups, allowlist it and opt in through a current group admin. Private forwarded DMs have no community export consent and are never projected in this slice. No historical report is backfilled. Projection is rechecked at delivery and never includes raw text, reporter identity, usernames, chat titles, attachments, or an unauthenticated “admin verified” claim. A projection failure stays visible locally and is never reported as “synced”.
 
 Assessment uses deterministic content indicators (including a bounded forex/EA solicitation check), whether a trusted Telegram user origin exists, prior reviewed exact-identity evidence (with lookup-outage shown separately from no match), reviewed corroboration without claiming independence, and a bounded reporter history derived only from prior authorized final human outcomes. New reporters are neutral. Pending, unsubstantiated, expired, reversed, duplicate, and self reports do not inflate trust. Automation never trains reporter reliability from its own guesses.
 
@@ -502,9 +527,9 @@ TRACABOT_DKG_WRITES=false
 TRACABOT_DKG_PUBLISH_VERIFIED=false
 # Required only if you opt in to DKG writes:
 TRACABOT_DKG_PSEUDONYM_KEY=replace-with-at-least-32-random-bytes
-# Optional private community-evidence projection. Off by default. The graph must
-# be private with exactly the issuer agent on its allowlist. The writer token is
-# agent-scoped; never reuse the node-operator token or commit it.
+# Optional curator-promoted community evidence. Off by default. The target is a
+# public Context Graph's Shared Working Memory; the writer token must resolve to
+# the configured curator DID. Never reuse the node-operator token or commit it.
 TRACABOT_GRAPH_PROJECTION=false
 TRACABOT_GRAPH_PROJECTION_GRAPH=
 TRACABOT_GRAPH_PROJECTION_ISSUER=

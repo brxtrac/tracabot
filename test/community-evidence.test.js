@@ -29,7 +29,7 @@ const CONFIG = {
   graphProjection: true,
   dkgWrites: true,
   graphProjectionBatch: 5,
-  graphProjectionGraph: 'test/private-evidence',
+  graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
   graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
   graphProjectionAuthToken: 't'.repeat(32)
 };
@@ -85,8 +85,10 @@ test('report record is data-minimized and passes the final projection validator'
   assert.equal(record.schema_version, COMMUNITY_EVIDENCE_SCHEMA);
   assert.equal(record.subject.type, 'telegram_user');
   assert.equal(record.subject.exact, '777');
+  assert.equal(record.subject.identity_certainty, 'exact_stable_id');
   assert.equal(record.evidence.observed_action, 'report_submitted');
   assert.equal(record.evidence.inferred_finding, 'none');
+  assert.equal(record.authority.authority_class, 'curator_promotion');
   assert.equal(record.authority.admin_verified, false);
   assert.equal(record.authority.human_verified, false);
   assert.equal(record.evidence.safe_excerpt, '');
@@ -96,12 +98,14 @@ test('report record is data-minimized and passes the final projection validator'
   assert.equal(serialized.includes('reporter'), false);
 });
 
-test('validator rejects forged authority, unsupported audience, private fields and unsafe excerpts', () => {
+test('validator rejects forged authority, unknown fields, unsupported audience, private fields and unsafe excerpts', () => {
   const base = reportEvidenceRecord(report(), { config: CONFIG });
   assert.equal(validateGraphProjection({ ...base, authority: { ...base.authority, admin_verified: true } }).ok, false);
+  assert.equal(validateGraphProjection({ ...base, authority: { ...base.authority, authority_class: 'admin_verified' } }).ok, false);
   assert.equal(validateGraphProjection({ ...base, authority: { ...base.authority, issuer: 'did:dkg:agent:forged' } }, { expectedIssuer: CONFIG.agentDid }).ok, false);
   assert.equal(validateGraphProjection({ ...base, scope: { ...base.scope, audience: 'public' } }).ok, false);
   assert.equal(validateGraphProjection({ ...base, reporter_id: '42' }).ok, false);
+  assert.equal(validateGraphProjection({ ...base, forged_admin: true }).ok, false);
   assert.equal(validateGraphProjection({ ...base, evidence: { ...base.evidence, excerpt_permitted: true, safe_excerpt: 'email a@b.com' } }).ok, false);
   assert.equal(validateGraphProjection({ ...base, scope: { ...base.scope, consent: 'none' } }).ok, false);
 });
@@ -174,7 +178,10 @@ test('projection is disabled by default and still blocks missing consent when en
 test('enabled outbox writes a sanitized event, is idempotent, and reports a durable state', async () => {
   const store = makeStore();
   const writes = [];
-  const dkg = { async writeEvent(event) { writes.push(event); return { eventId: event.id, graph: 'shared-memory-test' }; } };
+  const dkg = {
+    async verifyProjectionGraph() { return { ok: true }; },
+    async writeEvent(event, options = {}) { writes.push(event); return { eventId: event.id, graph: `did:dkg:context-graph:${options.graph || CONFIG.graphProjectionGraph}/_shared_memory` }; }
+  };
   const record = reportEvidenceRecord(report(), { config: CONFIG });
   assert.equal(enqueueCommunityEvidence({ store, record, config: CONFIG }).enqueued, true);
   assert.equal(enqueueCommunityEvidence({ store, record, config: CONFIG }).duplicate, true);
@@ -200,11 +207,11 @@ test('the DKG serializer filters private predicates and raw report content', asy
       quads = options.quads;
       return { graph: `did:dkg:context-graph:${contextGraph}/_shared_memory`, triplesWritten: quads.length };
     },
-    async listContextGraphs() {
-      return { contextGraphs: [{ id: CONFIG.graphProjectionGraph, accessPolicy: 'private', subscribed: true }] };
+    async getAgentIdentity() {
+      return { ok: true, identity: { agentDid: CONFIG.graphProjectionIssuer } };
     },
-    async listParticipants() {
-      return { allowedAgents: ['0x1111111111111111111111111111111111111111'] };
+    async listContextGraphs() {
+      return { contextGraphs: [{ id: CONFIG.graphProjectionGraph, accessPolicy: 'public', subscribed: true, curator: CONFIG.graphProjectionIssuer }] };
     }
   };
   const dkgConfig = {
@@ -234,13 +241,18 @@ test('the DKG serializer filters private predicates and raw report content', asy
   assert.equal(values.some((value) => value.includes('reporter@example.com') || value.includes('@reporter')), false);
   assert.equal(values.some((value) => value.includes('"777"')), false);
   assert.equal(predicates.some((predicate) => predicate.endsWith('claimId')), true);
+  assert.equal(predicates.some((predicate) => predicate.endsWith('authorityClass')), true);
+  assert.equal(predicates.some((predicate) => predicate.endsWith('curatorIssuer')), true);
   assert.equal(predicates.some((predicate) => predicate.endsWith('evidenceTier')), true);
 });
 
 test('delivery rechecks consent and withholds without calling the graph', async () => {
   const store = makeStore();
   let writes = 0;
-  const dkg = { async writeEvent() { writes += 1; return {}; } };
+  const dkg = {
+    async verifyProjectionGraph() { return { ok: true }; },
+    async writeEvent() { writes += 1; return {}; }
+  };
   const record = reportEvidenceRecord(report({ source_chat_id: '-1002' }), { config: CONFIG });
   store.setCommunityShareConsent({ chatId: '-1002', consent: true, updatedBy: '1' });
   assert.equal(enqueueCommunityEvidence({ store, record, config: { ...CONFIG, hostedGroupAllowlist: ['-1002'] } }).enqueued, true);
@@ -254,7 +266,10 @@ test('delivery rechecks consent and withholds without calling the graph', async 
 test('graph outage keeps local data and schedules a bounded retry', async () => {
   const store = makeStore();
   let calls = 0;
-  const dkg = { async writeEvent() { calls += 1; throw new Error('graph timeout'); } };
+  const dkg = {
+    async verifyProjectionGraph() { return { ok: true }; },
+    async writeEvent() { calls += 1; throw new Error('graph timeout'); }
+  };
   const record = reportEvidenceRecord(report(), { config: CONFIG });
   enqueueCommunityEvidence({ store, record, config: CONFIG });
   const first = await projectCommunityEvidence({ store, dkg, config: CONFIG, now: Date.now() + 1000 });
@@ -301,14 +316,16 @@ test('reconciliation requires exact identity and never turns unauthenticated gra
     subject: { type: 'telegram_user', exact: '777' },
     reports: [report({ report_id: 'fwd_a', submitter_id: '1' }), report({ report_id: 'fwd_b', submitter_id: '2', target_user_id: '777' })],
     bans: [banEvent()],
-    graphEvidence: [{ eventId: 'graph-1', exactActorMatch: true, claimLevel: 'confirmed_scam', publisherApprovalVerified: false }],
+    graphEvidence: [{ eventId: 'graph-1', exactActorMatch: true, claimLevel: 'confirmed_scam', publisherApprovalVerified: false, curatorAttributed: true }],
     history: []
   });
   assert.equal(local.tier, 'supported_suspicion');
   assert.equal(local.action, 'private_admin_review');
-  assert.equal(local.graphStatus, 'context_only_unauthenticated');
+  assert.equal(local.graphStatus, 'curator_attributed_context');
+  assert.equal(local.curatorAttributedGraphItems, 1);
   assert.equal(local.humanVerified, 0);
   assert.equal(formatCommunityCheck(local).includes('not confirmed'), true);
+  assert.equal(formatCommunityCheck(local).includes('not curator-only'), true);
 
   const username = reconcileCommunityEvidence({ subject: { type: 'username', exact: '@x' } });
   assert.equal(username.tier, 'unknown');
@@ -345,22 +362,23 @@ test('a local human review is the only high-assurance local tier; two bans alone
   assert.equal(bansOnly.action, 'private_admin_review');
 });
 
-test('projection stays blocked without a configured private graph and never falls back', async () => {
+test('projection stays blocked without a configured public graph and never falls back', async () => {
   const store = makeStore();
   const record = reportEvidenceRecord(report(), { config: CONFIG });
   assert.equal(enqueueCommunityEvidence({ store, record, config: { ...CONFIG, graphProjectionGraph: '' } }).reason, 'projection_graph_not_configured');
   const writes = [];
   const dkg = {
-    async verifyProjectionGraph() { return { ok: false, error: 'projection_graph_not_private' }; },
+    async verifyProjectionGraph() { return { ok: false, error: 'projection_graph_not_public' }; },
     async writeEvent() { writes.push('unexpected'); return {}; }
   };
   const result = await projectCommunityEvidence({ store, dkg, config: CONFIG, now: Date.now() + 1000 });
   assert.equal(result.disabled, true);
   assert.equal(result.reason, 'projection_graph_unverified');
+  assert.equal(result.error, 'projection_graph_not_public');
   assert.equal(writes.length, 0);
 });
 
-test('projection delivery passes the private graph and never the legacy graph', async () => {
+test('projection delivery passes the configured public graph and never the legacy context graph', async () => {
   const store = makeStore();
   const writes = [];
   const dkg = {
@@ -373,6 +391,22 @@ test('projection delivery passes the private graph and never the legacy graph', 
   assert.equal(result.results[0].status, 'sent');
   assert.equal(writes[0].options.graph, CONFIG.graphProjectionGraph);
   assert.equal(writes[0].event.agentDid, CONFIG.graphProjectionIssuer);
+  assert.equal(writes[0].event.payload.authority_class, 'curator_promotion');
+  assert.equal(writes[0].event.payload.curator_issuer, CONFIG.graphProjectionIssuer);
+});
+
+test('a degraded working-memory fallback is never reported as shared synced', async () => {
+  const store = makeStore();
+  const dkg = {
+    async verifyProjectionGraph() { return { ok: true }; },
+    async writeEvent(event) { return { eventId: event.id, swmDegraded: true, graph: `did:dkg:context-graph:${CONFIG.graphProjectionGraph}/_working_memory` }; }
+  };
+  const record = reportEvidenceRecord(report(), { config: CONFIG });
+  enqueueCommunityEvidence({ store, record, config: CONFIG });
+  const result = await projectCommunityEvidence({ store, dkg, config: CONFIG, now: Date.now() + 1000 });
+  assert.equal(result.results[0].status, 'error');
+  assert.equal(store.communityEvidenceStats().sent || 0, 0);
+  assert.equal(store.communityEvidenceStats().error, 1);
 });
 
 test('test-scoped projections are marked for final-selector exclusion', async () => {

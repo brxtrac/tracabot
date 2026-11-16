@@ -1867,11 +1867,15 @@ export class TelegramShieldBot {
   }
 
   async formatOwnerHealth() {
-    const [dkgOk, dkgRuntime, bot] = await Promise.all([
+    const [dkgOk, dkgRuntime, bot, projection] = await Promise.all([
       this.dkgReachable(),
       this.dkg.runtimeStatus(),
-      this.call('getMe', {}).catch(() => null)
+      this.call('getMe', {}).catch(() => null),
+      this.config.graphProjection === true && this.config.graphProjectionGraph
+        ? this.dkg?.verifyProjectionGraph?.().catch(() => ({ ok: false, error: 'unavailable' }))
+        : Promise.resolve(null)
     ]);
+    const projectionStats = this.store.communityEvidenceStats?.() || {};
     const pending = this.pendingReviewItems();
     const tiers = pending.reduce((counts, event) => {
       const tier = this.reviewEscalationTier(event);
@@ -1896,6 +1900,8 @@ export class TelegramShieldBot {
       `• Oldest pending: ${oldest ? humanDuration(Math.round(oldest / 1000)) : 'none'}`,
       `• Confirmed bans: ${metrics.confirmed_scam_bans || 0}`,
       `• DKG writes/failures: ${metrics.dkg_write_count || 0}/${metrics.dkg_write_failures || 0}`,
+      `• Graph projection: ${projection ? (projection.ok ? `✅ public SWM target (${projection.graphId})` : `❌ unavailable (${projection.error || 'unknown'})`) : '⚪ off'}`,
+      `• Projection outbox: ${projectionStats.pending || 0} pending, ${projectionStats.sent || 0} sent, ${projectionStats.withheld || 0} withheld, ${projectionStats.error || 0} error, ${projectionStats.error_terminal || 0} terminal`,
       `• Message deletes: ${metrics.messages_deleted || 0}/${metrics.message_delete_attempts || 0} (${metrics.message_delete_failures || 0} failed)`,
       `• Store: SQLite WAL`
     ].join('\n');
@@ -4870,7 +4876,7 @@ export class TelegramShieldBot {
       `Operator consent entry: ${operatorConsent ? 'present' : 'not present'}`,
       `Local consent setting: ${this.store.getCommunityShareConsent?.(chatId) === true ? 'on' : this.store.getCommunityShareConsent?.(chatId) === false ? 'off' : 'not set'}`,
       `Source sharing effective: ${this.banContextSharingAllowed(chatId) ? 'eligible' : 'off'}`,
-      `Graph projection: ${this.config.graphProjection === true ? 'configured on' : 'off'}${projectionGraph ? ` (${projectionGraph.ok ? 'private graph verified' : 'private graph unavailable'})` : ''}`,
+      `Graph projection: ${this.config.graphProjection === true ? 'configured on' : 'off'}${projectionGraph ? ` (${projectionGraph.ok ? 'public SWM graph verified' : 'public SWM graph unavailable'})` : ''}`,
       '',
       'Use /setup consent on|off to set this group’s optional source-sharing preference when the operator allows it. Protection, reports and local review work with or without sharing.',
       'Admin actions require current live Telegram rights. A bot owner cannot bypass group administration.'

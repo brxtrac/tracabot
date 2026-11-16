@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extractDomains, extractPatterns, extractWallets } from './dkg-client.js';
 
-export const COMMUNITY_EVIDENCE_SCHEMA = 'tracabot-community-evidence-v1';
+export const COMMUNITY_EVIDENCE_SCHEMA = 'tracabot-community-evidence-v2';
 export const COMMUNITY_EVIDENCE_AUDIENCE = 'shared-working-memory';
 export const COMMUNITY_EVIDENCE_LIMITS = Object.freeze({
   batch: 5,
@@ -44,6 +44,21 @@ const ALLOWED_SOURCE_TYPES = new Set([
   'local_human_review'
 ]);
 const ALLOWED_STATES = new Set(['active', 'withdrawn', 'corrected']);
+const ALLOWED_AUTHORITY_CLASSES = new Set(['curator_promotion']);
+const ALLOWED_CERTAINTY = new Set(['exact_stable_id', 'content_only']);
+const ALLOWED_KEYS = new Set([
+  'schema_version', 'claim_id', 'revision', 'state', 'origin', 'platform',
+  'source_type', 'source_time', 'recorded_at', 'subject', 'type', 'exact',
+  'attributable', 'identity_certainty', 'evidence', 'classes', 'reasons',
+  'indicators', 'domains', 'wallets', 'patterns', 'content_digest',
+  'safe_excerpt', 'excerpt_permitted', 'observed_action', 'inferred_finding',
+  'root_ids', 'authority', 'issuer', 'authority_class', 'instance_id',
+  'verification', 'admin_verified', 'human_verified', 'scope', 'community_id',
+  'policy_id', 'audience', 'consent', 'policy_version', 'confidence', 'content',
+  'independence', 'authentication', 'source_authenticity', 'coverage',
+  'partial', 'prior_evidence_lookup', 'limitations', 'freshness', 'observed_at',
+  'expires_at', 'correction', 'corrects_claim_id', 'supersedes_revision', 'reason'
+]);
 
 function sha256(value = '') {
   return createHash('sha256').update(String(value)).digest('hex');
@@ -186,8 +201,8 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
       recorded_at: recordedAt
     },
     subject: target
-      ? { type: 'telegram_user', exact: target, attributable: true }
-      : { type: 'content', exact: `content:${String(report.content_fingerprint || '').slice(0, 24)}`, attributable: false },
+      ? { type: 'telegram_user', exact: target, attributable: true, identity_certainty: 'exact_stable_id' }
+      : { type: 'content', exact: `content:${String(report.content_fingerprint || '').slice(0, 24)}`, attributable: false, identity_certainty: 'content_only' },
     evidence: {
       classes: boundedList([
         'content_report',
@@ -204,10 +219,12 @@ export function reportEvidenceRecord(report = {}, { config = {}, now = Date.now(
       safe_excerpt: excerptPermitted ? safeEvidenceExcerpt(report.content_text) : '',
       excerpt_permitted: excerptPermitted === true,
       observed_action: 'report_submitted',
-      inferred_finding: 'none'
+      inferred_finding: 'none',
+      root_ids: boundedList([claimId], 20, 96)
     },
     authority: {
       issuer: projectionIssuer(config),
+      authority_class: 'curator_promotion',
       instance_id: bounded(config.instanceId || '', 64),
       verification,
       admin_verified: false,
@@ -283,8 +300,8 @@ export function banEvidenceRecord(event = {}, { config = {}, now = Date.now(), e
       recorded_at: recordedAt
     },
     subject: target
-      ? { type: 'telegram_user', exact: target, attributable: true }
-      : { type: 'content', exact: `content:${sha256(event.id || '')}`, attributable: false },
+      ? { type: 'telegram_user', exact: target, attributable: true, identity_certainty: 'exact_stable_id' }
+      : { type: 'content', exact: `content:${sha256(event.id || '')}`, attributable: false, identity_certainty: 'content_only' },
     evidence: {
       classes: boundedList([banReasonClass(banContext), 'native_admin_enforcement'], 6),
       reasons,
@@ -297,10 +314,12 @@ export function banEvidenceRecord(event = {}, { config = {}, now = Date.now(), e
       safe_excerpt: '',
       excerpt_permitted: false,
       observed_action: 'ban',
-      inferred_finding: 'none'
+      inferred_finding: 'none',
+      root_ids: boundedList([claimId, event.id], 20, 96)
     },
     authority: {
       issuer: projectionIssuer(config),
+      authority_class: 'curator_promotion',
       instance_id: bounded(payload.instance_id || config.instanceId || '', 64),
       verification: 'telegram_chat_member_actor',
       admin_verified: false,
@@ -386,14 +405,15 @@ function scanForbidden(value, path, errors) {
   if (typeof value !== 'object') return;
   for (const [key, item] of Object.entries(value)) {
     if (FORBIDDEN_KEYS.has(String(key).toLowerCase())) errors.push(`forbidden field ${path}.${key}`);
+    if (!ALLOWED_KEYS.has(String(key))) errors.push(`unknown field ${path}.${key}`);
     scanForbidden(item, `${path}.${key}`, errors);
   }
 }
 
 /**
  * Final serializer boundary. No projection may bypass this check before a graph
- * write. It rejects private fields, unsupported audiences, missing consent, unsafe
- * excerpts and forged authority booleans.
+ * write. It rejects private/unknown fields, unsupported audiences, missing
+ * consent, unsafe excerpts and forged authority booleans.
  */
 export function validateGraphProjection(record = {}, { expectedIssuer = '' } = {}) {
   const errors = [];
@@ -404,6 +424,7 @@ export function validateGraphProjection(record = {}, { expectedIssuer = '' } = {
   if (!ALLOWED_STATES.has(record.state)) errors.push('invalid claim state');
   if (!ALLOWED_SOURCE_TYPES.has(record.origin?.source_type)) errors.push('invalid source_type');
   if (!ALLOWED_VERIFICATION.has(record.authority?.verification)) errors.push('invalid verification method');
+  if (!ALLOWED_AUTHORITY_CLASSES.has(record.authority?.authority_class)) errors.push('invalid authority_class');
   if (!record.authority?.issuer) errors.push('missing issuer binding');
   if (expectedIssuer && record.authority?.issuer !== expectedIssuer) errors.push('issuer does not match the configured operator identity');
   if (record.authority?.admin_verified === true) errors.push('graph projection cannot assert admin_verified');
@@ -414,8 +435,11 @@ export function validateGraphProjection(record = {}, { expectedIssuer = '' } = {
   if (record.scope?.consent !== 'explicit') errors.push('explicit consent required');
   if (!record.subject || !['telegram_user', 'domain', 'wallet', 'content'].includes(record.subject.type)) errors.push('invalid subject');
   if (!record.subject?.exact) errors.push('missing subject');
+  if (!ALLOWED_CERTAINTY.has(record.subject?.identity_certainty)) errors.push('invalid identity_certainty');
   if (record.subject?.type === 'telegram_user' && !numeric(record.subject.exact)) errors.push('invalid telegram subject');
   if (record.subject?.type === 'content' && record.subject.attributable !== false) errors.push('content subject cannot be attributable');
+  if ((record.subject?.type === 'telegram_user') !== (record.subject?.identity_certainty === 'exact_stable_id')) errors.push('identity_certainty does not match subject type');
+  if (!Array.isArray(record.evidence?.root_ids) || record.evidence.root_ids.length > 20) errors.push('invalid evidence.root_ids');
   if (record.evidence?.excerpt_permitted === true) {
     if (!record.evidence?.safe_excerpt) errors.push('excerpt_permitted requires safe_excerpt');
     if (String(record.evidence.safe_excerpt).length > COMMUNITY_EVIDENCE_LIMITS.maxExcerptChars) errors.push('excerpt too long');
@@ -462,6 +486,9 @@ function projectionEvent(record, now = Date.now(), { testMode = false } = {}) {
     claim_id: record.claim_id,
     claim_revision: record.revision,
     claim_state: record.state,
+    authority_class: record.authority?.authority_class || '',
+    curator_issuer: record.authority?.issuer || '',
+    identity_certainty: record.subject?.identity_certainty || '',
     source_type: record.origin?.source_type || '',
     source_observed_at: record.origin?.source_time || '',
     recorded_at: record.origin?.recorded_at || '',
@@ -469,10 +496,11 @@ function projectionEvent(record, now = Date.now(), { testMode = false } = {}) {
     subject_exact: subject.type === 'telegram_user' ? '' : (subject.exact || ''),
     subject_attributable: subject.attributable === true,
     evidence_classes: record.evidence?.classes || [],
-    evidence_tier: record.authority?.human_verified === true ? 'local_human_review' : 'automated_local',
+    evidence_tier: record.authority?.human_verified === true ? 'local_human_review' : 'curator_promotion',
     reasons: record.evidence?.reasons || [],
     observed_action: record.evidence?.observed_action || '',
     inferred_finding: record.evidence?.inferred_finding || 'none',
+    root_ids: record.evidence?.root_ids || [],
     verification_method: record.authority?.verification || 'unknown',
     authority_scope: record.scope?.policy_id || '',
     audience: record.scope?.audience || '',
@@ -525,11 +553,12 @@ export async function projectCommunityEvidence({
   }
   if (!config.graphProjectionGraph) return { disabled: true, reason: 'projection_graph_not_configured', processed: 0 };
   if (!dkg?.writeEvent) return { disabled: true, reason: 'dkg_unavailable', processed: 0 };
-  if (typeof dkg.verifyProjectionGraph === 'function') {
-    const verified = await dkg.verifyProjectionGraph();
-    if (!verified?.ok) {
-      return { disabled: true, reason: 'projection_graph_unverified', error: verified?.error || 'unavailable', processed: 0 };
-    }
+  if (typeof dkg.verifyProjectionGraph !== 'function') {
+    return { disabled: true, reason: 'projection_graph_unverified', error: 'verification_unavailable', processed: 0 };
+  }
+  const verified = await dkg.verifyProjectionGraph();
+  if (!verified?.ok) {
+    return { disabled: true, reason: 'projection_graph_unverified', error: verified?.error || 'unavailable', processed: 0 };
   }
   const expectedIssuer = projectionIssuer(config);
   const rows = store.listCommunityEvidenceDue({ now, limit: Math.max(1, Math.min(20, Number(limit) || COMMUNITY_EVIDENCE_LIMITS.batch)) });
@@ -557,6 +586,17 @@ export async function projectCommunityEvidence({
         store.markCommunityEvidenceWithheld({ outboxId, reason: write.reason || 'skipped', now });
         results.push({ outboxId, status: 'withheld' });
         continue;
+      }
+      if (write?.swmDegraded) {
+        throw new Error('shared-working-memory unavailable; local working-memory write only');
+      }
+      const expectedIssuer = String(config.graphProjectionIssuer || '');
+      if (write?.authorAddress && String(write.authorAddress).toLowerCase() !== expectedIssuer.replace(/^did:dkg:agent:/, '').toLowerCase()) {
+        throw new Error('projection write author does not match the configured curator issuer');
+      }
+      const reportedGraph = String(write?.graph || '');
+      if (reportedGraph && !reportedGraph.startsWith(`did:dkg:context-graph:${config.graphProjectionGraph}`)) {
+        throw new Error('projection write returned an unexpected graph');
       }
       store.completeCommunityEvidence({
         outboxId,
@@ -677,6 +717,7 @@ export function reconcileCommunityEvidence({
   });
   const graphItems = (graphEvidence || []).filter((item) => item?.exactActorMatch === true);
   const authenticatedGraph = graphItems.filter((item) => item.publisherApprovalVerified === true && item.issuerAuthenticated === true);
+  const curatorAttributedGraph = graphItems.filter((item) => item.curatorAttributed === true && item.publisherApprovalVerified !== true);
   const humanReports = activeReports.filter((report) => report.status === 'substantiated');
   const reviewed = humanReports.length > 0
     || authenticatedGraph.some((item) => item.claimLevel === 'confirmed_scam' || item.eventType === 'review_upheld');
@@ -706,16 +747,19 @@ export function reconcileCommunityEvidence({
     : graphError
       ? 'unavailable'
       : authenticatedGraph.length
-        ? 'authenticated'
-        : graphItems.length
-          ? 'context_only_unauthenticated'
-          : 'no_match';
+        ? 'authenticated_private_issuer'
+        : curatorAttributedGraph.length
+          ? 'curator_attributed_context'
+          : graphItems.length
+            ? 'context_only_unattributed'
+            : 'no_match';
   const reasons = [];
   if (reviewed) reasons.push('an exact local human review substantiated this subject; the claim stays scoped to this community');
   if (supportedSuspicion) reasons.push('multiple independent local signals support suspicion; this is not a confirmed scam and not a cross-community sanction');
   if (activeReports.length) reasons.push(`${activeReports.length} active local report(s)`);
   if (activeBans.length) reasons.push(`${activeBans.length} observed native admin ban(s); the reason may be unknown and context is not cause`);
-  if (graphItems.length && !authenticatedGraph.length) reasons.push('shared graph records are context only: publisher approval is not authenticated');
+  if (curatorAttributedGraph.length) reasons.push('shared records are curator-attributed application context; public SWM does not enforce curator-only writes and authorship is not cryptographic approval');
+  if (graphItems.length && !authenticatedGraph.length && !curatorAttributedGraph.length) reasons.push('shared graph records are context only: no curator attribution and no authenticated publisher approval');
   if (graphError) reasons.push('graph lookup was unavailable; absence of a match was not assumed');
   if (graphChecked === false) reasons.push('shared graph was not queried for this subject type');
   if (!reasons.length) reasons.push('no exact active local or authenticated shared evidence was found; unknown is not safe');
@@ -735,12 +779,14 @@ export function reconcileCommunityEvidence({
     localBans: activeBans.length,
     graphItems: graphItems.length,
     authenticatedGraphItems: authenticatedGraph.length,
+    curatorAttributedGraphItems: curatorAttributedGraph.length,
     humanVerified: reviewed ? 1 : 0,
     expiresAt: expiryCandidates[0] || '',
     limitations: [
       'no automatic sanction is created by this view',
       'two reports, two bans, copied text, reporter volume or an LLM score are not proof',
-      'a username or display name is never treated as identity'
+      'a username or display name is never treated as identity',
+      'public Shared Working Memory admits other otherwise-valid writers; curator identity is application-level attribution, not a platform write lock'
     ]
   };
 }
@@ -759,8 +805,9 @@ export function formatCommunityCheck(view = {}) {
   };
   const graphLabels = {
     unavailable: 'unavailable (unknown, not safe)',
-    context_only_unauthenticated: 'context only; publisher approval not authenticated',
-    authenticated: 'private graph evidence (single allowlisted issuer)',
+    context_only_unattributed: 'context only; no curator attribution or publisher approval',
+    curator_attributed_context: 'curator-attributed application context; public SWM is not curator-only',
+    authenticated_private_issuer: 'private issuer-bound evidence (not a public-graph claim)',
     no_match: 'no matching record',
     not_checked: 'not checked'
   };
