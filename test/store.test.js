@@ -59,6 +59,32 @@ test('persists polling offsets and completed update claims', () => {
   assert.equal(store.claimUpdate('bot', update), 'completed');
 });
 
+test('does not persist raw Telegram update bodies, redacts old rows, and prunes stale update state', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'tracabot-')), 'events.sqlite');
+  const store = new EventStore(path);
+  const update = {
+    update_id: 11,
+    message: { chat: { id: 9001, type: 'private' }, from: { id: 5001 }, text: 'PRIVATE_UPDATE_MARKER' }
+  };
+  assert.equal(store.claimUpdate('bot', update), 'claimed');
+  const row = store.db.prepare('SELECT body FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get('bot', 11);
+  assert.equal(row.body, '{}');
+  assert.equal(JSON.stringify(store.db.prepare('SELECT * FROM telegram_updates').all()).includes('PRIVATE_UPDATE_MARKER'), false);
+
+  store.completeUpdate('bot', 11, 12);
+  assert.equal(store.pruneTelegramUpdates({ now: Date.now() + 8 * 24 * 60 * 60 * 1000 }), 1);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM telegram_updates').get().n, 0);
+
+  store.db.prepare("INSERT INTO telegram_updates (bot_key, update_id, status, attempts, body, updated_at) VALUES ('bot', 12, 'completed', 1, ?, ?)")
+    .run(JSON.stringify(update), new Date().toISOString());
+  store.db.exec('PRAGMA user_version = 2');
+  store.db.close();
+  const reopened = new EventStore(path);
+  const redacted = reopened.db.prepare('SELECT body FROM telegram_updates WHERE bot_key = ? AND update_id = 12').get('bot');
+  assert.equal(redacted.body, '{}');
+  assert.equal(reopened.db.prepare('PRAGMA user_version').get().user_version, 3);
+});
+
 test('deduplicates completed operational effects', () => {
   const store = new EventStore(join(mkdtempSync(join(tmpdir(), 'tracabot-')), 'events.sqlite'));
   assert.deepEqual(store.beginEffect('ban:1', 'ban', { userId: 1 }), { completed: false, inProgress: false });
@@ -117,7 +143,7 @@ test('migrates pre-dedupe SQLite event schema', () => {
   legacy.exec(`CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, event_type TEXT, timestamp TEXT, body TEXT NOT NULL);`);
   legacy.close();
   const store = new EventStore(path);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 3);
   assert.ok(store.db.prepare('PRAGMA table_info(events)').all().some((column) => column.name === 'dedupe_key'));
   assert.equal(store.append({ id: 'migrated', timestamp: new Date().toISOString() }, { dedupeKey: 'once' }).inserted, true);
 });

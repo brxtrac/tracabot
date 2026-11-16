@@ -32,6 +32,7 @@ export class EventStore {
     this.eventsCache = null;
     this.eventsDataVersion = null;
     this.lastContextPruneAt = 0;
+    this.lastTelegramUpdatePruneAt = 0;
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -191,9 +192,12 @@ export class EventStore {
     this.importLegacy();
     this.maybePruneExpiredContext({ force: true });
     this.pruneForwardedReports();
+    this.pruneTelegramUpdates();
+    this.lastTelegramUpdatePruneAt = Date.now();
   }
 
   migrateSchema() {
+    const schemaVersion = Number(this.db.prepare('PRAGMA user_version').get()?.user_version || 0);
     const eventColumns = new Set(this.db.prepare('PRAGMA table_info(events)').all().map((column) => column.name));
     if (!eventColumns.has('dedupe_key')) this.db.exec('ALTER TABLE events ADD COLUMN dedupe_key TEXT');
     if (!eventColumns.has('source_update_id')) this.db.exec('ALTER TABLE events ADD COLUMN source_update_id INTEGER');
@@ -210,9 +214,12 @@ export class EventStore {
     const outboxColumns = new Set(this.db.prepare('PRAGMA table_info(community_evidence_outbox)').all().map((column) => column.name));
     if (!outboxColumns.has('publication_basis')) this.db.exec("ALTER TABLE community_evidence_outbox ADD COLUMN publication_basis TEXT NOT NULL DEFAULT ''");
     if (!outboxColumns.has('source_report_id')) this.db.exec("ALTER TABLE community_evidence_outbox ADD COLUMN source_report_id TEXT NOT NULL DEFAULT ''");
+    // Older rows kept the full Telegram update (including private message text).
+    // The body was never read back; redact it once and keep only update state.
+    if (schemaVersion < 3) this.db.exec("UPDATE telegram_updates SET body = '{}' WHERE body <> '{}'");
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS events_dedupe_key ON events(dedupe_key) WHERE dedupe_key IS NOT NULL;
-      PRAGMA user_version = 2;
+      PRAGMA user_version = 3;
     `);
   }
 
@@ -285,6 +292,10 @@ export class EventStore {
 
   claimUpdate(botKey, update) {
     const now = new Date().toISOString();
+    if (Date.now() - this.lastTelegramUpdatePruneAt > 60 * 60 * 1000) {
+      this.lastTelegramUpdatePruneAt = Date.now();
+      try { this.pruneTelegramUpdates(); } catch {}
+    }
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.db.prepare('SELECT status FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get(botKey, update.update_id);
@@ -299,9 +310,9 @@ export class EventStore {
       }
       this.db.prepare(`
         INSERT INTO telegram_updates (bot_key, update_id, status, attempts, body, updated_at)
-        VALUES (?, ?, 'processing', 1, ?, ?)
-        ON CONFLICT(bot_key, update_id) DO UPDATE SET status='processing', attempts=attempts+1, body=excluded.body, error=NULL, updated_at=excluded.updated_at
-      `).run(botKey, update.update_id, JSON.stringify(update), now);
+        VALUES (?, ?, 'processing', 1, '{}', ?)
+        ON CONFLICT(bot_key, update_id) DO UPDATE SET status='processing', attempts=attempts+1, body='{}', error=NULL, updated_at=excluded.updated_at
+      `).run(botKey, update.update_id, now);
       this.db.exec('COMMIT');
       return 'claimed';
     } catch (error) {
@@ -330,6 +341,12 @@ export class EventStore {
   failUpdate(botKey, updateId, error) {
     this.db.prepare("UPDATE telegram_updates SET status='failed', error=?, updated_at=? WHERE bot_key=? AND update_id=? AND status='processing'")
       .run(String(error || '').slice(0, 500), new Date().toISOString(), botKey, updateId);
+  }
+
+  pruneTelegramUpdates({ now = Date.now(), maxAgeMs = 7 * 24 * 60 * 60 * 1000 } = {}) {
+    const result = this.db.prepare('DELETE FROM telegram_updates WHERE updated_at < ?')
+      .run(new Date(now - maxAgeMs).toISOString());
+    return Number(result.changes || 0);
   }
 
   enqueueBanCandidate(message) {
@@ -568,6 +585,15 @@ export class EventStore {
     return rows.map((row) => this.forwardReportRow(row));
   }
 
+  markForwardedReportForReassessment({ reportId = '', now = Date.now() } = {}) {
+    if (!reportId) return 0;
+    return Number(this.db.prepare(`
+      UPDATE forwarded_report_curations
+      SET next_at = ?, attempts = MIN(attempts, 2)
+      WHERE report_id = ? AND status IN ('assessed', 'insufficient_evidence', 'error')
+    `).run(new Date(now).toISOString(), String(reportId)).changes || 0);
+  }
+
   markForwardedReportsForReassessment({ targetUserId = '', exceptReportId = '', now = Date.now(), limit = 10 } = {}) {
     if (!targetUserId) return 0;
     const nowIso = new Date(now).toISOString();
@@ -622,13 +648,22 @@ export class EventStore {
         .run(new Date(now - 24 * 60 * 60 * 1000).toISOString());
       const outbox = this.db.prepare("DELETE FROM community_evidence_outbox WHERE status IN ('sent', 'withheld', 'error_terminal') AND created_at < ?")
         .run(new Date(now - 180 * 24 * 60 * 60 * 1000).toISOString());
+      const reportEvents = this.db.prepare(`
+        DELETE FROM events
+        WHERE event_type IN ('forwarded_report_submitted', 'forwarded_report_reviewed',
+          'forwarded_report_review_reversed', 'forwarded_report_supplement')
+          AND json_extract(body, '$.payload.report_id') IS NOT NULL
+          AND json_extract(body, '$.payload.report_id') NOT IN (SELECT report_id FROM forwarded_reports)
+      `).run();
+      if (Number(reportEvents.changes || 0) > 0) this.eventsCache = null;
       return {
         expired: Number(expired.changes || 0),
         redacted: Number(redacted.changes || 0),
         invalidatedCurations: Number(invalidated.changes || 0),
         removed: Number(removed.changes || 0),
         admissionsRemoved: Number(admissions.changes || 0),
-        outboxRemoved: Number(outbox.changes || 0)
+        outboxRemoved: Number(outbox.changes || 0),
+        reportEventsRemoved: Number(reportEvents.changes || 0)
       };
     };
     if (inTransaction) return run();
@@ -991,10 +1026,13 @@ export class EventStore {
   }
 
   claimCommunityEvidence({ outboxId = '', now = Date.now() } = {}) {
+    const nowIso = new Date(now).toISOString();
+    const staleIso = new Date(now - 10 * 60 * 1000).toISOString();
     const result = this.db.prepare(`
       UPDATE community_evidence_outbox SET status='sending', updated_at=?
-      WHERE outbox_id=? AND status IN ('pending', 'error')
-    `).run(new Date(now).toISOString(), String(outboxId));
+      WHERE outbox_id=? AND (status IN ('pending', 'error')
+        OR (status='sending' AND updated_at <= ?))
+    `).run(nowIso, String(outboxId), staleIso);
     return Number(result.changes || 0) === 1;
   }
 

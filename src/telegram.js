@@ -387,7 +387,14 @@ async function telegram(token, method, payload, timeoutMs = 30000, signal) {
     if (!body.ok && response.status >= 500) {
       throw new TelegramOutcomeUnknownError(`Telegram ${method} outcome unknown: ${body.description || response.statusText}`);
     }
-    if (!body.ok) throw new Error(`Telegram ${method} failed: ${body.description || response.statusText}`);
+    if (!body.ok) {
+      const error = new Error(`Telegram ${method} failed: ${body.description || response.statusText}`);
+      const retryAfter = Number(body.parameters?.retry_after || 0);
+      if (response.status === 429 && retryAfter > 0) {
+        error.telegramRetryAfterMs = Math.min(60 * 60 * 1000, retryAfter * 1000);
+      }
+      throw error;
+    }
     return body.result;
   } finally {
     clearTimeout(timeout);
@@ -405,6 +412,7 @@ class TelegramOutcomeUnknownError extends Error {
 function pollingFailureKind(error) {
   let current = error;
   while (current) {
+    if (current.telegramRetryAfterMs) return 'rate_limit';
     if (current.name === 'AbortError' || current.code === 'ABORT_ERR' || current.code === 'ETIMEDOUT') return 'timeout';
     current = current.cause;
   }
@@ -713,6 +721,7 @@ export class TelegramShieldBot {
     this.communityCheckCache = new Map(); // bounded chat+subject cache
     this.communityCheckLastAt = new Map(); // bounded per-subject cooldown
     this.communityEvidencePromise = null;
+    this.pollingProcessingWaitMs = 5000;
     this.skillService = null;
     this.seenChats = new Map();
     this.observedUserMessages = new Map();
@@ -1666,9 +1675,10 @@ export class TelegramShieldBot {
     }
   }
 
-  async isTrustedModerator(message) {
+  async isTrustedModerator(message, { requireLiveLookup = false } = {}) {
     const user = actorFromMessage(message);
-    return this.isConfiguredAdmin(user) || await this.isTelegramChatAdmin(message.chat.id, user.id);
+    if (this.isConfiguredAdmin(user)) return true;
+    return this.isTelegramChatAdmin(message.chat.id, user.id, { requireLiveLookup });
   }
 
   isPrivateOwnerMessage(message) {
@@ -4231,7 +4241,7 @@ export class TelegramShieldBot {
       route: 'group_mention_reply',
       receiptMode: 'group'
     });
-    if (result?.accepted && await this.isTrustedModerator(message).catch(() => false)) {
+    if (result?.accepted && await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false)) {
       await this.handleMentionReplyScan(message);
     }
     return true;
@@ -4410,6 +4420,8 @@ export class TelegramShieldBot {
         });
       } catch {}
     }
+    this.communityCheckCache.clear();
+    this.communityCheckLastAt.clear();
     await this.send(message.chat.id, formatForwardedReceipt({
       reportId: admission.reportId,
       origin,
@@ -4431,6 +4443,7 @@ export class TelegramShieldBot {
       batchSize: FORWARDED_CURATION_LIMITS.batchSize,
       logger: console
     }).then(async (result) => {
+      if (result?.processed) this.communityCheckCache.clear();
       await this.kickCommunityEvidenceProjection();
       return result;
     }).catch((error) => {
@@ -4491,7 +4504,7 @@ export class TelegramShieldBot {
         lines.push(`• ${report.report_id} · ${ageLabel(report.created_at)} · ${automated} · human unverified · ${target}`);
       }
       lines.push('', 'Inspect: /forwarded <id>. Optional human override: /forwarded <id> substantiated|unsubstantiated|false [reason]. Reverse: /forwarded <id> reverse [reason].');
-      lines.push('Automated categories are local suspected data, not human verification. Operator decisions do not create global findings, sanctions, or DKG/public/skill records. Raw content expires after 30 days; minimal metadata after 180 days.');
+      lines.push('Automated categories are local suspected data, not human verification. Operator decisions never create a global finding, sanction, federation, skill record, or group notification. A substantiated decision can append only this report’s sanitized report-scoped revision; false/reverse can append a withdrawal when a sent revision exists. Raw content expires after 30 days; minimal metadata after 180 days.');
       await this.sendCleanCommandReply(message, lines.join('\n'));
       return;
     }
@@ -4583,8 +4596,10 @@ export class TelegramShieldBot {
         // Row status is authoritative; audit failure must not fake a global result.
       }
       try { this.store.completeEffect?.(effectKey, { status: 'reversed', priorStatus: result.priorStatus }); } catch {}
+      this.communityCheckCache.clear();
+      this.communityCheckLastAt.clear();
       await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: 'reversed' }, { config: this.config }), { ...report, status: 'reversed' });
-      await this.sendCleanCommandReply(message, `↩️ Reversed ${report.report_id}. Prior outcome ${result.priorStatus} no longer counts toward reporter reliability or corroboration. No global or public record was changed.`);
+      await this.sendCleanCommandReply(message, `↩️ Reversed ${report.report_id}. Prior outcome ${result.priorStatus} no longer counts toward reporter reliability or corroboration. No global blacklist, sanction, or group notification was created; if a sanitized report-scoped revision was sent, a withdrawal revision was queued.`);
       return;
     }
     const effectKey = `forwarded-review:${report.report_id}`;
@@ -4649,24 +4664,35 @@ export class TelegramShieldBot {
       // Row status is authoritative; do not claim DKG/public authority.
     }
     try { this.store.completeEffect?.(effectKey, { status: result.status }); } catch {}
+    this.communityCheckCache.clear();
+    this.communityCheckLastAt.clear();
     if (['substantiated', 'false'].includes(action)) {
       await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord({ ...report, status: result.status }, { config: this.config }), { ...report, status: result.status });
     }
     const labels = {
       substantiated: '✅ Marked substantiated for local review history. This is not a global blacklist or automatic sanction.',
       unsubstantiated: '◻️ Marked unsubstantiated. This is neutral and is not treated as dishonest reporting.',
-      false: '⚠️ Marked as a false report. The bounded reporter-reliability penalty applies; no public record was created.'
+      false: '⚠️ Marked as a false report. The bounded reporter-reliability penalty applies; no global finding was created, and a previously sent sanitized report revision receives a withdrawal revision.'
     };
     await this.sendCleanCommandReply(message, `${labels[action]} Report ${report.report_id}. Raw content remains private and expires on its retention schedule.`);
   }
 
   exactCheckSubject(message = {}) {
-    const replyUser = message.reply_to_message?.from;
-    if (replyUser?.id && replyUser.is_bot !== true) {
-      return { type: 'telegram_user', exact: String(replyUser.id), attributable: true };
+    const reply = message.reply_to_message;
+    const forwardedReply = Boolean(reply
+      && (reply.forward_origin || reply.forward_from || reply.forward_from_chat || reply.forward_sender_name));
+    if (forwardedReply) {
+      const origin = parseForwardedOrigin(reply, '');
+      // A reply to a forwarded message names the local forwarder in `from`.
+      // Check only the Telegram-attributed original account when it is a user.
+      if (origin.attributable && origin.target?.id) {
+        return { type: 'telegram_user', exact: origin.target.id, attributable: true };
+      }
+    } else if (reply?.from?.id && reply.from.is_bot !== true) {
+      return { type: 'telegram_user', exact: String(reply.from.id), attributable: true };
     }
     const arg = this.commandText(message, 'check').trim();
-    if (!arg) return null;
+    if (!arg) return forwardedReply ? { type: 'forwarded_unattributable' } : null;
     if (/^@/.test(arg)) return { type: 'username', exact: arg, attributable: false };
     if (/^[1-9]\d{0,19}$/.test(arg)) return { type: 'telegram_user', exact: arg, attributable: true };
     const wallets = extractWallets(arg);
@@ -4695,6 +4721,10 @@ export class TelegramShieldBot {
     const subject = this.exactCheckSubject(message);
     if (!subject) {
       await this.sendCleanCommandReply(message, 'Usage: /check <exact Telegram numeric ID|domain|wallet> or reply to a user message with /check. A username or display name is not identity and cannot be checked.');
+      return;
+    }
+    if (subject.type === 'forwarded_unattributable') {
+      await this.sendCleanCommandReply(message, 'That replied message is a forward with no Telegram-verifiable individual sender. Check the original account with /check <numeric ID>; a display name or local forwarder is not identity.');
       return;
     }
     if (subject.type === 'username') {
@@ -4764,6 +4794,10 @@ export class TelegramShieldBot {
       await this.sendCleanCommandReply(message, 'Usage: /supplement <report id> <short factual note>. The note stays local and is not a scam confirmation.');
       return;
     }
+    if (!/^fwd_[a-f0-9]{16}$/i.test(reference)) {
+      await this.sendCleanCommandReply(message, 'Use the full report ID from your receipt (for example fwd_ followed by 16 characters). Prefix checks are not available here.');
+      return;
+    }
     let found;
     try {
       found = this.store.getForwardedReport?.(reference) || { found: false, ambiguous: false, report: null };
@@ -4790,7 +4824,7 @@ export class TelegramShieldBot {
       await this.sendCleanCommandReply(message, 'That report has expired, so no additional note can be attached.');
       return;
     }
-    if (!this.forwardedNoticeAllowed(actor.id || actor.username || '', Date.now())) {
+    if (!this.forwardedNoticeAllowed(`supplement:${actor.id || actor.username || ''}`, Date.now())) {
       await this.sendCleanCommandReply(message, 'Too many report notes in a short period. Try again later.');
       return;
     }
@@ -4815,13 +4849,21 @@ export class TelegramShieldBot {
       await this.sendCleanCommandReply(message, 'The note was not saved because local storage failed.');
       return;
     }
-    if (report.target_user_id) {
+    const pending = report.status === 'pending';
+    if (pending) {
       try {
-        this.store.markForwardedReportsForReassessment?.({ targetUserId: report.target_user_id, exceptReportId: report.report_id, now: Date.now() });
+        this.store.markForwardedReportForReassessment?.({ reportId: report.report_id, now: Date.now() });
       } catch {}
+      if (report.target_user_id) {
+        try {
+          this.store.markForwardedReportsForReassessment?.({ targetUserId: report.target_user_id, exceptReportId: report.report_id, now: Date.now() });
+        } catch {}
+      }
+      this.kickForwardedCuration(true);
     }
-    this.kickForwardedCuration(true);
-    await this.sendCleanCommandReply(message, `Thanks—your note was attached locally to ${report.report_id} and queued for reassessment. It is not a confirmed scam or a publish instruction.`);
+    await this.sendCleanCommandReply(message, pending
+      ? `Thanks—your note was attached locally to ${report.report_id} and queued for reassessment. It is not a confirmed scam or a publish instruction.`
+      : `Thanks—your note was attached locally to ${report.report_id}. It already has a final local outcome, so automated reassessment does not run. It is not a confirmed scam or a publish instruction.`);
   }
 
   async handleSetupCommand(message = {}) {
@@ -6385,7 +6427,7 @@ export class TelegramShieldBot {
       const isPrivateChat = message.chat?.type === 'private' || Number(chatId) > 0;
       const replyContext = isPrivateChat ? { reply_to_message_id: message.message_id } : {};
       const helpText = isPrivateChat
-        ? [this.formatHelp(), '', 'Forward a suspicious DM here: TRACaBot saves the text or caption with a private reference and assesses it automatically. In a group you can also reply to a suspicious message and mention the bot. A saved report is not a confirmed scammer or global blacklist; no automatic ban or public/graph post happens. Hidden/channel/chat origins never become a user-ID claim, and raw report content expires after up to 30 days. Open Help for limits and the automated-assessment boundaries.', '', 'Banned from a group that uses TRACaBot? Send /appeal here to list your own locally stored ban cases. Telegram only lets the bot message you after you start this private chat; the bot cannot send the first DM.', 'Group admins: use Protection controls, Status, Recent automatic bans, or Appeals below. /status shows effective mode, rights, and coverage limits; only current admins of the affected group see its details, and bot owners do not bypass group administration.'].join('\n')
+        ? [this.formatHelp(), '', 'Forward a suspicious DM here: TRACaBot saves the text or caption with a private reference and assesses it automatically. In a group you can also reply to a suspicious message and mention the bot. A saved report is not a confirmed scammer or global blacklist and does not trigger an automatic ban. Raw report content and your identity stay private; only a sanitized report-scoped finding may be shared if evidence is sufficient. Hidden/channel/chat origins never become a user-ID claim, and raw report content expires after up to 30 days. Open Help for limits and the automated-assessment boundaries.', '', 'Banned from a group that uses TRACaBot? Send /appeal here to list your own locally stored ban cases. Telegram only lets the bot message you after you start this private chat; the bot cannot send the first DM.', 'Group admins: use Protection controls, Status, Recent automatic bans, or Appeals below. /status shows effective mode, rights, and coverage limits; only current admins of the affected group see its details, and bot owners do not bypass group administration.'].join('\n')
         : this.formatHelp();
       await this.sendInteractiveReply(chatId, helpText, this.dashboardKeyboard(message.from?.id || message.from?.username || '', { includeControls: isPrivateChat }), replyContext);
       await this.cleanupMenuTrigger(message);
@@ -7163,7 +7205,15 @@ export class TelegramShieldBot {
     const requester = parsed.parts[0] || '';
     const eventId = parsed.parts[1] || '';
     const callbackMessage = { chat: message.chat, from, message_id: message.message_id, text: '' };
-    const trusted = await this.isTrustedModerator(callbackMessage).catch(() => false);
+    const adminWideAction = parsed.action.startsWith('review-') || parsed.action.startsWith('warn-');
+    const settingAction = ['settings', 'challenge-set', 'conversation-set', 'review-notice-set', 'review-notice-interval', 'policy-profile'].includes(parsed.action);
+    // Admin callbacks in a group must use current Telegram rights, not the
+    // 10-minute admin cache, so a demoted moderator cannot confirm a review or
+    // change group settings after losing the role. Campaign policy has its own
+    // live check below.
+    const trusted = await this.isTrustedModerator(callbackMessage, {
+      requireLiveLookup: (adminWideAction || settingAction) && Number(chatId) < 0
+    }).catch(() => false);
     if (parsed.action === 'close') {
       if (requester && String(from.id || from.username || '') !== String(requester) && !trusted) {
         await this.answerCallback(query.id, 'Open your own panel to close it.');
@@ -7198,7 +7248,6 @@ export class TelegramShieldBot {
       await this.answerCallback(query.id, result.ok ? 'Appeal resolved' : text, !result.ok);
       return true;
     }
-    const adminWideAction = parsed.action.startsWith('review-') || parsed.action.startsWith('warn-');
     if (requester && String(from.id || from.username || '') !== String(requester) && !(trusted && adminWideAction)) {
       await this.answerCallback(query.id, 'Open your own panel to use these buttons.');
       return true;
@@ -8588,6 +8637,7 @@ export class TelegramShieldBot {
     });
     await this.enqueueCommunityEvidenceRecord(banEvidenceRecord(event, { config: this.config }));
     this.scheduleEvidencePromotion();
+    this.communityCheckCache.clear();
     return event;
   }
 
@@ -8638,6 +8688,7 @@ export class TelegramShieldBot {
       idempotencyKey: `native-admin-unban:${chatMemberUpdate.chat?.id || ''}:${member.id}:${ban.id}`
     });
     await this.enqueueCommunityEvidenceRecord(banWithdrawalRecord({ banEvent: ban, unbanEvent: event, config: this.config }));
+    this.communityCheckCache.clear();
     this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
     this.scheduleEvidencePromotion();
     return event;
@@ -8753,7 +8804,12 @@ export class TelegramShieldBot {
         this.offset = Math.max(this.offset, update.update_id + 1);
         continue;
       }
-      if (claim === 'processing') break;
+      if (claim === 'processing') {
+        // A crashed handler can leave the lease claimed. Do not hot-loop on
+        // the same update or run per-poll background work until it is stale.
+        await abortableSleep(this.pollingProcessingWaitMs, signal);
+        return;
+      }
       this.currentUpdateId = update.update_id;
       try {
         if (update.callback_query) await this.handleCallbackQuery(update.callback_query);
@@ -8793,7 +8849,8 @@ export class TelegramShieldBot {
     this.pollingFailureCount += 1;
     const kind = pollingFailureKind(error);
     const exponential = Math.min(POLLING_BACKOFF_MAX_MS, POLLING_BACKOFF_BASE_MS * (2 ** Math.min(this.pollingFailureCount - 1, 10)));
-    const delayMs = Math.min(POLLING_BACKOFF_MAX_MS, Math.round(exponential * (0.75 + Math.random() * 0.5)));
+    const backoffMs = Math.min(POLLING_BACKOFF_MAX_MS, Math.round(exponential * (0.75 + Math.random() * 0.5)));
+    const delayMs = Math.max(Number(error?.telegramRetryAfterMs) || 0, backoffMs);
     const now = Date.now();
     const shouldLog = this.pollingFailureCount === 1 || now - this.lastPollingErrorLogAt >= POLLING_ERROR_LOG_INTERVAL_MS;
     if (shouldLog) {
@@ -8925,7 +8982,7 @@ export class TelegramShieldBot {
         if (signal?.aborted) break;
         const delayMs = error?.telegramPollingFailure
           ? this.notePollingFailure(error)
-          : 3000;
+          : (Number(error?.telegramRetryAfterMs) || 3000);
         if (!error?.telegramPollingFailure) console.error(error instanceof Error ? error.message : String(error));
         await abortableSleep(delayMs, signal);
       }

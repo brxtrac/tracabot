@@ -213,6 +213,25 @@ test('legacy user forward is only a conservative fallback; embedded commands nev
   assert.equal(calls.some((call) => /Appeal received|Pending private ban appeals/.test(String(call.payload?.text || ''))), false);
 });
 
+test('a legacy bot forward is not accepted as a user target', async () => {
+  const { bot, store } = makeBot();
+  await bot.handleMessage({
+    message_id: 21,
+    date: 1700000000,
+    chat: { id: 9001, type: 'private' },
+    from: { id: 5001, is_bot: false },
+    forward_from: { id: 999, is_bot: true, username: 'legacy_bot' },
+    text: 'bot message'
+  });
+  assert.equal(store.listForwardedReports({ status: 'pending', limit: 10 }).length, 0);
+  const origin = parseForwardedOrigin({
+    forward_from: { id: 999, is_bot: true, username: 'legacy_bot' },
+    forward_date: 1700000000
+  }, '5001');
+  assert.equal(origin.attributable, false);
+  assert.equal(origin.botOrigin, true);
+});
+
 test('self-forward, bot origin and media-only forwards do not create a queue entry', async () => {
   const { bot, store } = makeBot();
   await bot.handleMessage(forwardMessage({ message_id: 30, forward_origin: { type: 'user', date: 1699999000, sender_user: { id: 5001 } } }));
@@ -430,6 +449,20 @@ test('deterministic assessment distinguishes malicious, benign warning, link-onl
   assert.equal(overturned.priorEvidence.count, 0);
 });
 
+test('a quoted scam example cannot bypass the warning/quotation cap and become suspicious', () => {
+  const origin = parseForwardedOrigin(forwardMessage(), '5001');
+  const quoted = `> ${MALICIOUS}`;
+  const result = assessForwardedReport({
+    origin,
+    content: quoted,
+    analysis: analyzeMessage({ text: quoted, user: origin.target }),
+    reliability: reliabilityFromOutcomes({})
+  });
+  assert.equal(result.contentContext.quoted, true);
+  assert.ok(result.contentScore <= 35);
+  assert.notEqual(result.label, 'suspicious');
+});
+
 test('trading solicitation is assessed as worth checking, not proven fraud or credential theft', () => {
   const origin = parseForwardedOrigin(forwardMessage(), '5001');
   const analysis = analyzeMessage({ text: FOREX_PITCH, user: origin.target });
@@ -618,13 +651,21 @@ test('retention actually expires pending content and deletes metadata without to
     }
   });
   assert.equal(admitted.accepted, true);
+  store.append({
+    id: 'event-retention-report',
+    event_type: 'forwarded_report_submitted',
+    timestamp: new Date().toISOString(),
+    payload: { report_id: 'fwd_retention0001' }
+  });
   store.pruneForwardedReports({ now: Date.now() });
   const expired = store.getForwardedReport('fwd_retention0001').report;
   assert.equal(expired.status, 'expired');
   assert.equal(expired.content_text, '');
+  assert.equal(store.all().some((event) => event.id === 'event-retention-report'), true);
   store.db.prepare('UPDATE forwarded_reports SET metadata_expires_at=? WHERE report_id=?').run(new Date(Date.now() - 1000).toISOString(), 'fwd_retention0001');
   store.pruneForwardedReports({ now: Date.now() });
   assert.equal(store.getForwardedReport('fwd_retention0001').found, false);
+  assert.equal(store.all().some((event) => event.id === 'event-retention-report'), false);
 });
 
 test('private help states retention and the current reviewer status without leaking report data', async () => {

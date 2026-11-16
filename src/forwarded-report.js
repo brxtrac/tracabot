@@ -85,6 +85,7 @@ function legacyOrigin(message = {}) {
     userId,
     chatId,
     senderName,
+    isBot: userId ? message.forward_from?.is_bot === true : false,
     date: numericOriginDate(message.forward_date)
   };
 }
@@ -93,7 +94,7 @@ function conflictWithLegacy(origin = {}, legacy = null) {
   if (!legacy) return false;
   if (origin.type === 'user') {
     const originId = numericId(origin.sender_user?.id);
-    return Boolean(legacy.userId && originId && legacy.userId !== originId) || Boolean(legacy.chatId) || Boolean(legacy.senderName && !legacy.userId);
+    return Boolean(legacy.isBot) || Boolean(legacy.userId && originId && legacy.userId !== originId) || Boolean(legacy.chatId) || Boolean(legacy.senderName && !legacy.userId);
   }
   const originChatId = String(origin.chat?.id !== undefined ? origin.chat.id : origin.sender_chat?.id !== undefined ? origin.sender_chat.id : '');
   if (legacy.userId) return true;
@@ -117,6 +118,16 @@ export function parseForwardedOrigin(message = {}, submitterId = '') {
   if (!origin) {
     if (!legacy) return base;
     if (legacy.type === 'user') {
+      if (legacy.isBot) {
+        return {
+          ...base,
+          originType: 'bot',
+          originRef: `user:${legacy.userId}`,
+          originDate: legacy.date,
+          botOrigin: true,
+          limitation: 'The legacy forward origin is a bot account and cannot be added as a user-ID report.'
+        };
+      }
       const target = { id: legacy.userId, kind: 'user' };
       return {
         ...base,
@@ -327,8 +338,7 @@ function contentAssessment({ content = '', analysis = {} } = {}) {
   if (trading.credentialDirection === 'offered') codes.push('investor-password-offer');
   let score = Math.max(0, Math.min(100, Number(analysis.confidence || 0)));
   if (trading.matched) score = Math.max(score, 40);
-  const highSignalCategories = codes.filter((code) => ['investment-testimonial', 'partnership-lure', 'gambling-promotion', 'wallet-request', 'impersonation', 'admin-lookalike'].includes(code)).length;
-  if (benign.active && !(highSignalCategories >= 2 && !benign.warning)) score = Math.min(score, 35);
+  if (benign.active) score = Math.min(score, 35);
   const reasons = [];
   if (codes.length) reasons.push(`content indicators: ${[...new Set(codes)].slice(0, 4).join(', ')}`);
   else reasons.push('no deterministic scam indicator was strong in the supplied content');
@@ -500,7 +510,7 @@ export function formatForwardedReceipt({
 } = {}) {
   if (mode === 'group') {
     return duplicate
-      ? 'Thanks—this report is already saved for automated assessment. Raw content stays private; only a sanitized finding may be shared if evidence is sufficient.'
+      ? 'Thanks—this report is already saved for automated assessment and wasn’t counted again. Raw content stays private; only a sanitized finding may be shared if evidence is sufficient.'
       : 'Thanks for flagging this—report saved for automated assessment. Raw content stays private; only a sanitized finding may be shared if evidence is sufficient.';
   }
   const saved = duplicate
@@ -556,6 +566,6 @@ export function formatForwardedReviewDetail(report = {}) {
     `/forwarded ${report.report_id} unsubstantiated [reason]`,
     `/forwarded ${report.report_id} false [reason]`,
     `/forwarded ${report.report_id} reverse [reason]`,
-    'Automated assessment is local suspected data, not human verification. An operator decision is separate and never creates a global blacklist, sanction, DKG/public/skill/federation record, or notification to the accused.'
+    'Automated assessment is local suspected data, not human verification. An operator decision never creates a global blacklist, sanction, federation, skill record, or notification to the accused. A substantiated decision can append only this report’s sanitized report-scoped revision; false/reverse can append a withdrawal when a sent revision exists.'
   ].join('\n');
 }

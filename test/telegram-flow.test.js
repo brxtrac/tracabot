@@ -274,6 +274,32 @@ test('campaign policy mutations reject cached admins after live demotion', async
   }
 });
 
+test('review confirmation rechecks live group admin rights after demotion', async () => {
+  const { bot, calls } = makeBot({ canBan: true, trustedUserIds: [], chatAdmins: [{ id: 1 }] });
+  await bot.getChatAdmins(-100);
+  const chat = { id: -100, type: 'supergroup', title: 'demo' };
+  const eventId = '11111111-2222-4333-8444-555555555555';
+  bot.store.append({
+    id: eventId,
+    event_type: 'risk_review_needed',
+    timestamp: new Date().toISOString(),
+    chat,
+    user: { id: 777, username: 'target' },
+    payload: { target_chat_id: chat.id, confidence: 95, evidence: ['review evidence'] }
+  });
+
+  await bot.handleCallbackQuery({
+    id: 'demoted-review',
+    from: { id: 1, username: 'former-admin' },
+    message: { chat, message_id: 90 },
+    data: `tc:v1:review-confirm:1:${eventId.slice(0, 22)}`
+  });
+
+  assert.ok(calls.some((call) => call.method === 'getChatMember' && call.payload.user_id === 1));
+  assert.equal(calls.some((call) => call.method === 'banChatMember'), false);
+  assert.equal(bot.store.all().some((event) => event.event_type === 'review_upheld'), false);
+});
+
 test('campaign enforcement requires per-chat opt-in and preserves global, permission and overturn gates', async () => {
   const target = { id: 777, first_name: 'BC GAME' };
   const risk = { recommended_action: 'ban', domains: ['spam.example'], evidence: [] };
@@ -1739,6 +1765,31 @@ test('polling does not acknowledge an update whose handler failed', async () => 
   await bot.pollOnce();
   assert.equal(bot.offset, 43);
   assert.equal(attempts, 2);
+});
+
+test('polling waits and skips background work when an update is already claimed', async () => {
+  const { bot } = makeBot({ canBan: true });
+  bot.pollingProcessingWaitMs = 1;
+  let backgroundRuns = 0;
+  bot.call = async (method) => method === 'getUpdates'
+    ? [{ update_id: 70, message: { chat: { id: -100, type: 'supergroup' }, from: { id: 77 }, message_id: 7, text: '/start' } }]
+    : { ok: true };
+  bot.store.claimUpdate = () => 'processing';
+  bot.handleMessage = async () => { throw new Error('must not handle a claimed update'); };
+  bot.proactiveScan = async () => { backgroundRuns += 1; };
+  bot.maybeCurateForwardedReports = () => { backgroundRuns += 1; };
+  bot.expireJoinChallenges = async () => { backgroundRuns += 1; };
+  bot.maybePostDailySafeTip = async () => { backgroundRuns += 1; };
+  await bot.pollOnce();
+  assert.equal(backgroundRuns, 0);
+  assert.equal(bot.offset, 0);
+});
+
+test('polling honors Telegram retry_after for rate limits', () => {
+  const { bot } = makeBot({ canBan: true });
+  const delay = bot.notePollingFailure(Object.assign(new Error('rate limited'), { telegramRetryAfterMs: 60000 }));
+  assert.ok(delay >= 60000);
+  assert.equal(bot.store.metrics().telegram_poll_rate_limit_failures, 1);
 });
 
 test('polling does not advance in-memory offset when durable completion fails', async () => {

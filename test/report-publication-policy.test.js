@@ -116,6 +116,16 @@ test('weak external report stays out of the outbox; category is not derived from
   assert.equal(store.communityEvidenceStats().pending || 0, 0);
 });
 
+test('a failed curation write never queues a public revision', async () => {
+  const store = makeStore();
+  const now = Date.now();
+  admit(store, { reportId: 'fwd_savefail000001', fingerprint: 'a'.repeat(64) }, now);
+  store.saveForwardedCuration = () => ({ saved: false, error: 'synthetic storage failure' });
+  const result = await curateForwardedReports({ store, dkg: fakeDkg(), config: CONFIG, now: now + 1000 });
+  assert.equal(result.results[0].status, 'error');
+  assert.equal(store.communityEvidenceStats().pending || 0, 0);
+});
+
 test('explicit source opt-out vetoes report-scoped projection but not local intake', async () => {
   const store = makeStore();
   const now = Date.now();
@@ -223,6 +233,29 @@ test('a forged report-scoped record alone cannot enqueue without the stored repo
   assert.equal(validateGraphProjection(record).ok, true);
   assert.equal(enqueueCommunityEvidence({ store, record, config: CONFIG }).reason, 'stored_report_required');
   assert.equal(enqueueCommunityEvidence({ store, record, report: { report_id: 'fwd_other000000001' }, config: CONFIG }).reason, 'report_reference_mismatch');
+
+  const admitted = admit(store, { reportId: 'fwd_forged00000001', fingerprint: '6'.repeat(64) });
+  assert.equal(admitted.accepted, true);
+  const stored = store.getForwardedReport('fwd_forged00000001').report;
+  const noCuration = reportEvidenceRecord({ ...stored, curation: { category: 'possible_scam_attempt' } }, { config: CONFIG });
+  assert.equal(enqueueCommunityEvidence({ store, record: noCuration, report: stored, config: CONFIG }).reason, 'curation_required');
+  const mismatched = reportEvidenceRecord({ ...stored, curation: { category: 'possible_scam_attempt' } }, { config: CONFIG });
+  assert.equal(enqueueCommunityEvidence({
+    store,
+    record: mismatched,
+    report: { ...stored, curation: { category: 'possible_impersonation' } },
+    config: CONFIG
+  }).reason, 'curation_mismatch');
+  const wrongSubject = {
+    ...reportEvidenceRecord({ ...stored, curation: { category: 'possible_scam_attempt' } }, { config: CONFIG }),
+    subject: { type: 'telegram_user', exact: '888', attributable: true, identity_certainty: 'exact_stable_id' }
+  };
+  assert.equal(enqueueCommunityEvidence({
+    store,
+    record: wrongSubject,
+    report: { ...stored, curation: { category: 'possible_scam_attempt' } },
+    config: CONFIG
+  }).reason, 'report_subject_mismatch');
 });
 
 test('an automated category change appends a superseding revision instead of rewriting history', async () => {
@@ -249,6 +282,130 @@ test('an automated category change appends a superseding revision instead of rew
   assert.equal(due[0].revision, 2);
   assert.equal(due[0].record.correction.supersedes_revision, 1);
   assert.equal(due[0].record.scope.consent, 'report_specific');
+});
+
+test('a pending category change creates a new revision and the old label is withheld', async () => {
+  const store = makeStore();
+  const now = Date.now();
+  const reportId = 'fwd_pendingrev0001';
+  admit(store, {
+    reportId,
+    fingerprint: 'b'.repeat(64),
+    contentFingerprint: 'c'.repeat(64),
+    contentText: 'verify wallet 0x1111111111111111111111111111111111111111 to claim free USDT airdrop now',
+    assessment: { score: 55, contentScore: 55, indicators: ['wallet-request'], attribution: { attributable: true }, priorEvidence: { lookup: 'available' } }
+  }, now);
+  await curateForwardedReports({ store, dkg: fakeDkg(), config: CONFIG, now: now + 1000 });
+  assert.equal(store.listCommunityEvidenceDue({ now: now + 1500 }).length, 1);
+
+  store.db.prepare('UPDATE forwarded_reports SET content_text=?, content_fingerprint=? WHERE report_id=?')
+    .run('URGENT official support admin asks you to send your password now', 'd'.repeat(64), reportId);
+  store.db.prepare('UPDATE forwarded_report_curations SET next_at=? WHERE report_id=?')
+    .run(new Date(now + 2000).toISOString(), reportId);
+  await curateForwardedReports({ store, dkg: fakeDkg(), config: CONFIG, now: now + 2500 });
+
+  const due = store.listCommunityEvidenceDue({ now: now + 3000 });
+  assert.equal(due.length, 2);
+  assert.equal(due[1].revision, 2);
+  assert.equal(due[1].record.evidence.classes.includes('possible_impersonation'), true);
+
+  const writes = [];
+  const result = await projectCommunityEvidence({ store, dkg: fakeDkg(writes), config: CONFIG, now: now + 4000 });
+  const outcomes = Object.fromEntries(result.results.map((item) => [item.outboxId, item.status]));
+  assert.equal(outcomes[due[0].outbox_id], 'withheld');
+  assert.equal(outcomes[due[1].outbox_id], 'sent');
+  assert.equal(result.results.find((item) => item.outboxId === due[0].outbox_id).reason, 'category_superseded');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].event.payload.claim_revision, 2);
+});
+
+test('category, human, and withdrawal revisions all advance and remain orderable', async () => {
+  const store = makeStore();
+  const now = Date.now();
+  const reportId = 'fwd_humanrev0000001';
+  admit(store, {
+    reportId,
+    fingerprint: 'e'.repeat(64),
+    contentFingerprint: 'f'.repeat(64),
+    contentText: 'verify wallet 0x1111111111111111111111111111111111111111 to claim free USDT airdrop now',
+    assessment: { score: 55, contentScore: 55, indicators: ['wallet-request'], attribution: { attributable: true }, priorEvidence: { lookup: 'available' } }
+  }, now);
+  const writes = [];
+  const dkg = fakeDkg(writes);
+  await curateForwardedReports({ store, dkg, config: CONFIG, now: now + 1000 });
+  await projectCommunityEvidence({ store, dkg, config: CONFIG, now: now + 2000 });
+  assert.equal(writes.at(-1).event.payload.claim_revision, 1);
+
+  store.db.prepare('UPDATE forwarded_reports SET content_text=?, content_fingerprint=? WHERE report_id=?')
+    .run('URGENT official support admin asks you to send your password now', 'a'.repeat(64), reportId);
+  store.db.prepare('UPDATE forwarded_report_curations SET next_at=? WHERE report_id=?')
+    .run(new Date(now + 2500).toISOString(), reportId);
+  await curateForwardedReports({ store, dkg, config: CONFIG, now: now + 3000 });
+  await projectCommunityEvidence({ store, dkg, config: CONFIG, now: now + 4000 });
+  assert.equal(writes.at(-1).event.payload.claim_revision, 2);
+
+  store.decideForwardedReport({ reportId, decision: 'substantiated', reviewerId: '1', now: now + 5000 });
+  let report = store.getForwardedReport(reportId).report;
+  const humanRecord = reportEvidenceRecord(report, { config: CONFIG });
+  assert.equal(enqueueCommunityEvidence({ store, record: humanRecord, report, config: CONFIG, now: now + 5500 }).enqueued, true);
+  await projectCommunityEvidence({ store, dkg, config: CONFIG, now: now + 6000 });
+  assert.equal(writes.at(-1).event.payload.claim_revision, 3);
+  assert.equal(writes.at(-1).event.payload.evidence_tier, 'local_human_review');
+
+  store.reverseForwardedReport({ reportId, reviewerId: '1', reason: 'test correction', now: now + 7000 });
+  report = store.getForwardedReport(reportId).report;
+  const withdrawal = reportEvidenceRecord({ ...report, status: 'reversed' }, { config: CONFIG });
+  const queued = enqueueCommunityEvidence({ store, record: withdrawal, report: { ...report, status: 'reversed' }, config: CONFIG, now: now + 7500 });
+  assert.equal(queued.enqueued, true);
+  await projectCommunityEvidence({ store, dkg, config: CONFIG, now: now + 8000 });
+  assert.equal(writes.at(-1).event.payload.claim_revision, 4);
+  assert.equal(writes.at(-1).event.payload.claim_state, 'withdrawn');
+  assert.equal(writes.at(-1).event.payload.revision_reason, 'local report correction or reversal');
+});
+
+test('a pending automated revision is withheld after a human review revision is queued', async () => {
+  const store = makeStore();
+  const now = Date.now();
+  const reportId = 'fwd_reviewrace00001';
+  admit(store, { reportId, fingerprint: '7'.repeat(64) }, now);
+  await curateForwardedReports({ store, dkg: fakeDkg(), config: CONFIG, now: now + 1000 });
+  store.decideForwardedReport({ reportId, decision: 'substantiated', reviewerId: '1', now: now + 1500 });
+  const report = store.getForwardedReport(reportId).report;
+  const human = reportEvidenceRecord(report, { config: CONFIG });
+  assert.equal(enqueueCommunityEvidence({ store, record: human, report, config: CONFIG, now: now + 1800 }).enqueued, true);
+
+  const writes = [];
+  const result = await projectCommunityEvidence({ store, dkg: fakeDkg(writes), config: CONFIG, now: now + 2000 });
+  assert.equal(result.results.length, 2);
+  assert.equal(result.results[0].status, 'withheld');
+  assert.equal(result.results[0].reason, 'report_review_superseded');
+  assert.equal(result.results[1].status, 'sent');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].event.payload.claim_revision, 2);
+  assert.equal(writes[0].event.payload.evidence_tier, 'local_human_review');
+});
+
+test('a pre-policy report stays local even when its source has explicit sharing consent', () => {
+  const store = makeStore();
+  const now = Date.now();
+  const admitted = admit(store, {
+    reportId: 'fwd_legacy00000009',
+    fingerprint: '9'.repeat(64),
+    publicationPolicy: ''
+  }, now);
+  assert.equal(admitted.accepted, true);
+  const report = store.getForwardedReport('fwd_legacy00000009').report;
+  assert.equal(report.publication_policy, '');
+  const record = reportEvidenceRecord(report, { config: CONFIG });
+  assert.equal(record.scope.consent, 'explicit');
+  const result = enqueueCommunityEvidence({
+    store,
+    record,
+    report,
+    config: { ...CONFIG, shareConsentChats: ['-100999'] }
+  });
+  assert.equal(result.enqueued, false);
+  assert.equal(result.reason, 'legacy_report_policy');
 });
 
 test('report volume and duplicate/sybil copies do not increase public confidence or independent roots', async () => {

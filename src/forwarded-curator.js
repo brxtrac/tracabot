@@ -136,7 +136,7 @@ export async function curateForwardedReports({
     const attempts = Number(row.curation_attempts || 0) + 1;
     try {
       if (!row.content_text) {
-        store.saveForwardedCuration({
+        const saved = store.saveForwardedCuration({
           reportId: row.report_id,
           status: 'invalidated',
           category: 'insufficient_evidence',
@@ -148,6 +148,7 @@ export async function curateForwardedReports({
           assessedAt: new Date(now).toISOString(),
           invalidatedReason: 'content retention expired'
         });
+        if (saved?.saved === false) throw new Error('curation state was not saved');
         results.push({ reportId: row.report_id, status: 'invalidated', category: 'insufficient_evidence' });
         continue;
       }
@@ -176,7 +177,7 @@ export async function curateForwardedReports({
         reportStatus: row.status
       });
       const status = decision.status === 'assessed' ? 'assessed' : decision.status;
-      store.saveForwardedCuration({
+      const saved = store.saveForwardedCuration({
         reportId: row.report_id,
         status,
         category: decision.category,
@@ -187,6 +188,9 @@ export async function curateForwardedReports({
         nextAt: nextAtFor(decision, attempts, now),
         assessedAt: new Date(now).toISOString()
       });
+      // Never queue a public revision from a category that was not durably
+      // stored; the delivery recheck would see a different local state.
+      if (saved?.saved === false) throw new Error('curation state was not saved');
       store.incrementMetric?.(`forwarded_curation_${decision.category}`);
       results.push({ reportId: row.report_id, status, category: decision.category });
       if (config?.graphProjection === true) {
@@ -208,7 +212,7 @@ export async function curateForwardedReports({
               store,
               config,
               now,
-              report: row,
+              report: { ...row, curation },
               record: changed
                 ? reportEvidenceRecord({ ...row, curation }, {
                   config,
@@ -225,7 +229,7 @@ export async function curateForwardedReports({
             store,
             config,
             now,
-            report: row,
+            report: { ...row, curation },
             record: reportEvidenceRecord({ ...row, curation }, { config, now })
           });
         }

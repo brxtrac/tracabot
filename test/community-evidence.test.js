@@ -13,6 +13,7 @@ import {
   projectCommunityEvidence,
   reconcileCommunityEvidence,
   reportEvidenceRecord,
+  REPORT_PUBLICATION_POLICY_VERSION,
   sharingConsentFor,
   validateGraphProjection
 } from '../src/community-evidence.js';
@@ -198,6 +199,23 @@ test('enabled outbox writes a sanitized event, is idempotent, and reports a dura
   assert.equal(store.communityEvidenceStats().sent, 1);
 });
 
+test('a crash between outbox claim and delivery is reclaimed after the sending lease', () => {
+  const store = makeStore();
+  const now = Date.now();
+  const outboxId = `claim_${'a'.repeat(24)}:r1`;
+  store.enqueueCommunityEvidence({
+    outboxId,
+    record: { claim_id: `claim_${'a'.repeat(24)}`, revision: 1, state: 'active' },
+    now
+  });
+  assert.equal(store.claimCommunityEvidence({ outboxId, now }), true);
+  assert.equal(store.claimCommunityEvidence({ outboxId, now: now + 9 * 60 * 1000 }), false);
+  const due = store.listCommunityEvidenceDue({ now: now + 11 * 60 * 1000 });
+  assert.equal(due.length, 1);
+  assert.equal(due[0].status, 'sending');
+  assert.equal(store.claimCommunityEvidence({ outboxId, now: now + 11 * 60 * 1000 }), true);
+});
+
 test('the DKG serializer filters private predicates and raw report content', async () => {
   const store = makeStore();
   let quads = [];
@@ -279,7 +297,7 @@ test('graph outage keeps local data and schedules a bounded retry', async () => 
   assert.equal(calls, 1);
 });
 
-test('curation enqueues a group report only with explicit consent and never a private DM report', async () => {
+test('a marked group report projects without source consent; pre-policy reports stay local', async () => {
   const store = makeStore();
   const now = Date.now();
   const base = {
@@ -299,7 +317,21 @@ test('curation enqueues a group report only with explicit consent and never a pr
   assert.equal(store.admitForwardedReport({ report: base, limits: {}, now }).accepted, true);
   const dkg = { async queryProtectionEvidence() { return { ok: true, evidence: [] }; } };
   await curateForwardedReports({ store, dkg, config: { ...CONFIG, graphProjection: true }, now: now + 1000 });
-  assert.equal(store.listCommunityEvidenceDue({ now: now + 2000 }).length, 1);
+  assert.equal(store.listCommunityEvidenceDue({ now: now + 2000 }).length, 0);
+
+  const markedStore = makeStore();
+  assert.equal(markedStore.admitForwardedReport({
+    report: {
+      ...base,
+      reportId: 'fwd_group_marked0001',
+      fingerprint: '1'.repeat(64),
+      publicationPolicy: REPORT_PUBLICATION_POLICY_VERSION
+    },
+    limits: {},
+    now
+  }).accepted, true);
+  await curateForwardedReports({ store: markedStore, dkg, config: { ...CONFIG, graphProjection: true }, now: now + 1000 });
+  assert.equal(markedStore.listCommunityEvidenceDue({ now: now + 2000 }).length, 1);
 
   const privateStore = makeStore();
   assert.equal(privateStore.admitForwardedReport({
@@ -347,6 +379,22 @@ test('reconciliation requires exact identity and never turns unauthenticated gra
   assert.equal(outage.graphStatus, 'unavailable');
   assert.equal(outage.tier, 'unknown');
   assert.match(outage.reasons.join(' '), /not assumed/);
+});
+
+test('repeated reports from one submitter are collected context, not independent local signals', () => {
+  const sameReporter = reconcileCommunityEvidence({
+    subject: { type: 'telegram_user', exact: '777' },
+    reports: [
+      report({ report_id: 'fwd_same00000000001', submitter_id: '1' }),
+      report({ report_id: 'fwd_same00000000002', submitter_id: '1', content_fingerprint: 'b'.repeat(64) })
+    ],
+    bans: [],
+    history: []
+  });
+  assert.equal(sameReporter.localReports, 2);
+  assert.equal(sameReporter.independentRoots, 2);
+  assert.equal(sameReporter.tier, 'collected');
+  assert.equal(sameReporter.action, 'collect');
 });
 
 test('a local human review is the only high-assurance local tier; two bans alone stay review-only', () => {

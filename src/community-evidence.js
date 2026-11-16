@@ -151,6 +151,27 @@ function reportRevision(report = {}) {
   return report.status === 'substantiated' ? 2 : 1;
 }
 
+function reportRecordCategory(record = {}) {
+  return (record.evidence?.classes || []).find((item) => REPORT_PUBLICATION_CATEGORIES.includes(item)) || '';
+}
+
+function reportProjectionSignature(record = {}) {
+  return [
+    String(record.state || ''),
+    String(record.authority?.verification || ''),
+    record.authority?.human_verified === true ? 'human' : 'automated',
+    reportRecordCategory(record)
+  ].join('|');
+}
+
+function reportSubjectMatches(record = {}, report = {}) {
+  const target = numeric(report.target_user_id);
+  return target
+    ? record.subject?.type === 'telegram_user' && record.subject?.exact === target
+    : record.subject?.type === 'content'
+      && record.subject?.exact === `content:${String(report.content_fingerprint || '').slice(0, 24)}`;
+}
+
 function contentIndicators(content = '') {
   const text = String(content || '').replace(EMAIL_RE, ' ').replace(MENTION_RE, ' ');
   return {
@@ -542,30 +563,67 @@ export function enqueueCommunityEvidence({ store, record, report = null, config 
   if (!store?.enqueueCommunityEvidence) return { enqueued: false, reason: 'store_unavailable' };
   if (config.graphProjection !== true || config.dkgWrites === false) return { enqueued: false, reason: 'graph_projection_disabled' };
   if (!config.graphProjectionGraph) return { enqueued: false, reason: 'projection_graph_not_configured' };
-  const validation = validateGraphProjection(record, { expectedIssuer: projectionIssuer(config) });
-  if (!validation.ok) return { enqueued: false, reason: 'invalid_projection', errors: validation.errors };
   const reportSpecific = record.scope?.consent === 'report_specific';
+  let effective = record;
   if (reportSpecific) {
     if (!report || typeof report !== 'object') return { enqueued: false, reason: 'stored_report_required' };
     const storedClaimId = evidenceClaimId('telegram_report', report.report_id || report.fingerprint || report.content_fingerprint || '');
     if (storedClaimId !== record.claim_id) return { enqueued: false, reason: 'report_reference_mismatch' };
-    if (record.state === 'withdrawn') {
-      const prior = store.latestCommunityEvidenceForClaim?.(record.claim_id) || null;
+    // The published subject is derived from the stored row, not from a caller
+    // supplied record. This blocks a mismatched or forged subject from
+    // attributing a finding to another account or content.
+    if (!reportSubjectMatches(record, report)) {
+      return { enqueued: false, reason: 'report_subject_mismatch' };
+    }
+    // A correction, a human review, or a changed automated category must be a
+    // new revision even if the earlier one has not been delivered yet. Reusing
+    // its revision would either lose the correction or silently keep the old
+    // label. Identical records still dedupe through the outbox id.
+    const latest = store.latestCommunityEvidenceForClaim?.(record.claim_id) || null;
+    if (latest && reportProjectionSignature(latest.record) !== reportProjectionSignature(record)) {
+      const baseRevision = Number(record.revision) || 1;
+      const revision = Math.max(baseRevision, Number(latest.revision || 0) + 1);
+      if (revision > baseRevision) {
+        effective = {
+          ...record,
+          revision,
+          correction: { ...(record.correction || {}), supersedes_revision: revision > 1 ? revision - 1 : 0 }
+        };
+      }
+    }
+  }
+  const validation = validateGraphProjection(effective, { expectedIssuer: projectionIssuer(config) });
+  if (!validation.ok) return { enqueued: false, reason: 'invalid_projection', errors: validation.errors };
+  if (reportSpecific) {
+    if (effective.state === 'withdrawn') {
+      const prior = store.latestSentCommunityEvidenceForClaim?.(effective.claim_id) || null;
       const withdrawal = reportWithdrawalEligibility(report, { prior });
       if (!withdrawal.ok) return { enqueued: false, reason: withdrawal.reason };
     } else {
-      const category = (record.evidence?.classes || []).find((item) => REPORT_PUBLICATION_CATEGORIES.includes(item)) || '';
+      const category = reportRecordCategory(effective);
+      const storedCategory = String(report.curation?.category || '');
+      if (!storedCategory) return { enqueued: false, reason: 'curation_required' };
+      if (storedCategory !== category) return { enqueued: false, reason: 'curation_mismatch' };
       const eligibility = reportPublicationEligibility(report, { config, store, category });
       if (!eligibility.ok) return { enqueued: false, reason: eligibility.reason };
     }
-  } else if (!sharingConsentFor(record.scope.community_id, { config, store })) {
-    return { enqueued: false, reason: 'consent_required' };
+  } else {
+    // A report admitted before the report-publication policy must stay local
+    // even when the source group has source-wide sharing consent. Reports are
+    // not passive messages, and the earlier "no external sharing" promise is
+    // not reinterpreted by a later source setting.
+    if (report && String(report.publication_policy || '') !== REPORT_PUBLICATION_POLICY_VERSION) {
+      return { enqueued: false, reason: 'legacy_report_policy' };
+    }
+    if (!sharingConsentFor(effective.scope.community_id, { config, store })) {
+      return { enqueued: false, reason: 'consent_required' };
+    }
   }
-  const outboxId = `${record.claim_id}:r${record.revision}`;
+  const outboxId = `${effective.claim_id}:r${effective.revision}`;
   const result = store.enqueueCommunityEvidence({
     outboxId,
-    record,
-    scopeChatId: String(report?.source_chat_id || (reportSpecific ? '' : record.scope.community_id)),
+    record: effective,
+    scopeChatId: String(report?.source_chat_id || (reportSpecific ? '' : effective.scope.community_id)),
     publicationBasis: reportSpecific ? 'report_specific' : 'explicit',
     sourceReportId: reportSpecific ? String(report?.report_id || '') : '',
     now
@@ -668,6 +726,11 @@ export async function projectCommunityEvidence({
         results.push({ outboxId, status: 'withheld', reason: 'report_reference_missing' });
         continue;
       }
+      if (!reportSubjectMatches(record, report)) {
+        store.markCommunityEvidenceWithheld({ outboxId, reason: 'report_subject_mismatch', now });
+        results.push({ outboxId, status: 'withheld', reason: 'report_subject_mismatch' });
+        continue;
+      }
       if (record.state === 'withdrawn') {
         const prior = store.latestSentCommunityEvidenceForClaim?.(record.claim_id, outboxId) || null;
         const withdrawal = reportWithdrawalEligibility(report, { prior });
@@ -677,13 +740,31 @@ export async function projectCommunityEvidence({
           continue;
         }
       } else {
-        const category = String(report.curation?.category
-          || (record.evidence?.classes || []).find((item) => REPORT_PUBLICATION_CATEGORIES.includes(item))
-          || '');
-        const eligibility = reportPublicationEligibility(report, { config, store, category });
+        const currentCategory = String(report.curation?.category || '');
+        if (!currentCategory) {
+          store.markCommunityEvidenceWithheld({ outboxId, reason: 'curation_required', now });
+          results.push({ outboxId, status: 'withheld', reason: 'curation_required' });
+          continue;
+        }
+        const recordCategory = reportRecordCategory(record);
+        const eligibility = reportPublicationEligibility(report, { config, store, category: currentCategory });
         if (!eligibility.ok) {
           store.markCommunityEvidenceWithheld({ outboxId, reason: eligibility.reason, now });
           results.push({ outboxId, status: 'withheld', reason: eligibility.reason });
+          continue;
+        }
+        // A newer revision may already carry a changed category or the human
+        // review that happened after this row was queued. Do not publish the
+        // stale label while the superseding revision is still pending.
+        if (recordCategory !== currentCategory) {
+          store.markCommunityEvidenceWithheld({ outboxId, reason: 'category_superseded', now });
+          results.push({ outboxId, status: 'withheld', reason: 'category_superseded' });
+          continue;
+        }
+        const expectedVerification = report.status === 'substantiated' ? 'local_human_review' : 'automated_local';
+        if (record.authority?.verification !== expectedVerification) {
+          store.markCommunityEvidenceWithheld({ outboxId, reason: 'report_review_superseded', now });
+          results.push({ outboxId, status: 'withheld', reason: 'report_review_superseded' });
           continue;
         }
       }
@@ -848,9 +929,10 @@ export function reconcileCommunityEvidence({
     ...authenticatedGraph.map((item) => ({ eventId: item.eventId }))
   ]);
   const distinctReporters = new Set(activeReports.map((report) => String(report.submitter_id || '')).filter(Boolean)).size;
-  const assessedReport = activeReports.some((report) => ['possible_impersonation', 'possible_scam_attempt'].includes(String(report.curation?.category || ''))
-    && ['assessed'].includes(String(report.curation?.status || '')));
-  const supportedSuspicion = !reviewed && independentRoots >= 2 && (assessedReport || activeBans.length > 0 || distinctReporters >= 2);
+  // Repeated reports from one submitter, even with different message text, are
+  // one source. Do not label them as independent local signals.
+  const supportedSuspicion = !reviewed && independentRoots >= 2
+    && (activeBans.length > 0 || distinctReporters >= 2);
   const tier = reviewed
     ? 'high_assurance_local'
     : supportedSuspicion

@@ -113,8 +113,37 @@ test('/check rejects usernames and non-admin group callers', async () => {
   assert.match(sentTexts(nonAdmin.calls).join('\n'), /Only a current admin/);
 });
 
+test('/check resolves a forwarded reply to the original user and refuses an unattributable forward', () => {
+  const { bot } = makeBot();
+  const attributed = bot.exactCheckSubject({
+    reply_to_message: {
+      from: { id: 999 },
+      forward_origin: { type: 'user', date: 1700000000, sender_user: { id: 888, username: 'original' } }
+    }
+  });
+  assert.equal(attributed.type, 'telegram_user');
+  assert.equal(attributed.exact, '888');
+
+  const hidden = bot.exactCheckSubject({
+    reply_to_message: {
+      from: { id: 999 },
+      forward_origin: { type: 'hidden_user', date: 1700000000, sender_user_name: 'Hidden' }
+    }
+  });
+  assert.equal(hidden.type, 'forwarded_unattributable');
+
+  const explicit = bot.exactCheckSubject({
+    reply_to_message: {
+      from: { id: 999 },
+      forward_origin: { type: 'hidden_user', date: 1700000000, sender_user_name: 'Hidden' }
+    },
+    text: '/check 777'
+  });
+  assert.equal(explicit.exact, '777');
+});
+
 test('/supplement accepts the original reporter, stays local, and rejects another user', async () => {
-  const { bot, store, dkgWrites } = makeBot();
+  const { bot, calls, store, dkgWrites } = makeBot();
   const now = Date.now();
   const report = store.admitForwardedReport({
     report: {
@@ -135,13 +164,32 @@ test('/supplement accepts the original reporter, stays local, and rejects anothe
     now
   });
   assert.equal(report.accepted, true);
+  store.saveForwardedCuration({
+    reportId: 'fwd_aaaaaaaaaaaaaaaa',
+    status: 'assessed',
+    category: 'possible_scam_attempt',
+    rulesetVersion: 'test',
+    reasons: ['synthetic'],
+    evidenceRefs: { report_id: 'fwd_aaaaaaaaaaaaaaaa' },
+    attempts: 2,
+    nextAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    assessedAt: new Date().toISOString()
+  });
   const reporter = { message_id: 20, chat: { id: 5001, type: 'private' }, from: { id: 5001, username: 'reporter' }, text: '/supplement fwd_aaaaaaaaaaaaaaaa saw the same pitch twice' };
+  // A receipt in the same window must not consume the note throttle.
+  bot.forwardedNoticeAt.set('5001', Date.now());
+  bot.kickForwardedCuration = () => null;
   await bot.handleSupplementCommand(reporter);
   const events = store.all().filter((event) => event.event_type === 'forwarded_report_supplement');
   assert.equal(events.length, 1);
   assert.equal(events[0].payload.note, 'saw the same pitch twice');
   assert.equal(events[0].local_only, true);
   assert.equal(dkgWrites.length, 0);
+  assert.ok(Date.parse(store.getForwardedCuration('fwd_aaaaaaaaaaaaaaaa').next_at) <= Date.now() + 1000);
+
+  await bot.handleSupplementCommand({ ...reporter, text: '/supplement fwd_aaaaaaaa note' });
+  assert.match(sentTexts(calls).at(-1), /full report ID/);
+  assert.equal(store.all().filter((event) => event.event_type === 'forwarded_report_supplement').length, 1);
 
   const stranger = { ...reporter, from: { id: 9001, username: 'stranger' } };
   await bot.handleSupplementCommand(stranger);

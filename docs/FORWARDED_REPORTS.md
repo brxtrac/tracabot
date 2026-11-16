@@ -270,8 +270,11 @@ Retention is actual SQL behavior, run at startup and before each admission:
 - raw content is blanked after 30 days;
 - pending reports become `expired` when content retention elapses, and their
   automated category is invalidated;
-- metadata rows and curation summaries are deleted after 180 days;
-- stale limiter rows are deleted.
+- metadata rows, curation summaries, and their local `forwarded_report_*`
+  audit events are deleted after 180 days;
+- stale limiter rows are deleted;
+- Telegram update bodies are never retained (only update IDs/status are stored),
+  and completed/failed update records are pruned after 7 days.
 
 This is not a claim of a hard regulatory erasure scheduler. Backups and SQLite
 WAL files may retain old pages until normal checkpoint/rotation; operators must
@@ -296,11 +299,13 @@ Owner authority is rechecked on every command. Decisions are exactly once via
 SQLite status guards and effect keys; double/concurrent actions fail closed.
 `reverse` is the only correction path and is also exactly once. A reversal or
 false-report decision invalidates the automated category and removes the
-outcome from reliability/corroboration. No decision grants export, DKG,
-federation, public, skill, creator, or global-review authority, and no decision
-messages the target or a group. Group admins, random DM senders, creator-curator
-credentials, skill tokens, and global publication flags do not inherit this
-authority.
+outcome from reliability/corroboration. No decision grants export, federation,
+skill, creator, global-review, or arbitrary graph-write authority, and no
+decision messages the target or a group. A `substantiated` decision can append
+only that report's sanitized report-scoped revision under the policy above; a
+`false` or `reverse` decision can append a withdrawal revision when a sent
+revision exists. Group admins, random DM senders, creator-curator credentials,
+skill tokens, and global publication flags do not inherit this authority.
 
 Existing ban appeals, review, and correction flows are unchanged. Because a
 provisional report creates no ban, there is no new subject notification or
