@@ -209,7 +209,7 @@ Open decisions: public source and package release authorization (the current sou
 
 Commit `8edd593` on private `OpenDKG/tracabot` `main` (pushed non-force) switches
 community-evidence projection from a private allowlist requirement to an explicitly
-configured public Context Graph. Clean-tree checks: `npm test` 698 pass, 0 fail;
+configured public Context Graph. Final documentation/gating commit `a5a57b3`; clean-tree checks: `npm test` 698 pass, 0 fail;
 `test:commands` exit 0; production audit 0 vulnerabilities; pack 82 files; syntax and
 `git diff --check` clean.
 
