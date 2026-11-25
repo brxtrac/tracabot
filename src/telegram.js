@@ -3358,7 +3358,11 @@ export class TelegramShieldBot {
     return `commit:${createHash('sha256').update(basis).digest('hex').slice(0, 24)}`;
   }
 
-  async recordConversationArtifact(message, { risk = {}, text = '', artifactKind = 'conversation_artifact', conversationRole = 'observer', sourceEventIds = [], operatorNote = '', forceDkg = false } = {}) {
+  /**
+   * `target` names the risk subject when it is not `message.from` (a questioner asking about
+   * someone else); it is recorded explicitly so the asker is never read as the subject.
+   */
+  async recordConversationArtifact(message, { risk = {}, text = '', artifactKind = 'conversation_artifact', conversationRole = 'observer', sourceEventIds = [], operatorNote = '', forceDkg = false, target = null } = {}) {
     if (this.config.wmArtifacts === false) return null;
     const rawText = boundedText(text || message.text || '', this.config.wmArtifactMaxTextChars || 700);
     // Skip ordinary conversation before allocating DKG Working Memory.
@@ -3388,6 +3392,7 @@ export class TelegramShieldBot {
       artifact_kind: artifactKind,
       artifact_quality: quality,
       conversation_role: conversationRole,
+      ...(target ? { target, target_key: targetKey(target) } : {}),
       redaction_level: this.config.wmArtifactRedact === false ? 'bounded_raw' : 'redacted',
       normalized_text: normalized,
       message_text: this.redactArtifactText(rawText),
@@ -6645,7 +6650,7 @@ export class TelegramShieldBot {
       const targetText = targetAuthoredText;
       const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText, { authoredByTarget: Boolean(targetAuthoredText) });
       const event = await this.record('risk_query', { ...message, from: target }, risk);
-      await this.recordConversationArtifact(message, { risk, text: message.text, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
+      await this.recordConversationArtifact(message, { risk, text: message.text, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id], target });
       // A fraud_finding pins text on the target: only for text they authored, only
       // from moderators (live admin lookup), and only when the risk itself qualifies.
       const mayPublishFinding = Boolean(targetAuthoredText)
@@ -7983,7 +7988,7 @@ export class TelegramShieldBot {
         authoredByTarget: Boolean(targetAuthoredText) && !(sangmataTarget && target === sangmataTarget)
       });
       const event = await this.record('risk_query', { ...message, from: target }, risk);
-      await this.recordConversationArtifact(message, { risk, text: `${message.text}\n${targetMessage.text || ''}`, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
+      await this.recordConversationArtifact(message, { risk, text: `${message.text}\n${targetMessage.text || ''}`, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id], target });
       const mayPublishFinding = Boolean(targetAuthoredText)
         && this.canPublishFindingFromRisk(risk)
         && await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);

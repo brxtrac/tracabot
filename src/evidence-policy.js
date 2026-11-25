@@ -529,6 +529,8 @@ export function evaluateEvidence(event = {}, { history = [], policy = {} } = {})
   const enforcementEvent = ADMIN_ENFORCEMENT_TYPES.has(event.event_type);
   const reasons = [];
   if (isLocalOnlyEventType(event.event_type)) reasons.push('local_only_provisional_report');
+  // A safety question is about someone else; it is never a finding about anyone.
+  if (event.event_type === 'conversation_artifact' && p.conversation_role === 'questioner') reasons.push('questioner_artifact_not_promotable');
   if (!PROMOTABLE_EVENT_TYPES.has(event.event_type)) reasons.push('event_type_not_promotable');
   if (p.test_mode === true || p.source === 'test-command-loop') reasons.push('test_event');
   if (isRetracted) reasons.push('retracted');

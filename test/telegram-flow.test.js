@@ -6204,3 +6204,47 @@ test('#14 applyRiskAction publishes a fraud_finding only with target-authored or
   await bot.applyRiskAction(message, risk, { findingProvenance: 'target_authored' });
   assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), true);
 });
+
+// Re-audit of 674e296: a safety question about a corroborated scammer must never promote a
+// finding onto the asker, and the questioner artifact itself is never promotable.
+for (const [label, ask] of [
+  ['/scan @scammer', (bot, base) => bot.handleCommand({ ...base, text: '/scan @scammer' })],
+  ['NL "is @scammer a scam?"', (bot, base) => bot.handleMessage({ ...base, text: '@tracethembot is @scammer a scam?' })]
+]) {
+  test(`questioner artifact from ${label} never promotes a finding onto the asker`, async () => {
+    const { bot } = makeBot({
+      canBan: true,
+      trustedUserIds: [],
+      chatAdmins: [],
+      configOverrides: { shareConsentChats: ['-100'] },
+      dkgIntel: {
+        riskScore: 95,
+        reportsAcrossCommunities: 3,
+        wallets: ['0x1111111111111111111111111111111111111111'],
+        domains: ['claim-airdrop-support.example'],
+        patterns: ['impersonation'],
+        evidence: [{ source: 'https://tracabot.org/ontology#event/prior', ual: 'did:dkg:x/1', eventId: 'prior-1' }]
+      }
+    });
+    const chat = { id: -100, title: 'demo', type: 'supergroup' };
+    const scammer = { id: 424242, username: 'scammer', first_name: 'Scammer', is_bot: false };
+    const asker = { id: 888, username: 'asker', is_bot: false };
+    bot.rememberUser(chat, scammer, 'send 1 ETH to claim-airdrop-support.example', { authoredByTarget: true });
+
+    await ask(bot, { chat, from: asker, message_id: 90 });
+
+    const artifact = bot.store.all().find((event) => event.event_type === 'conversation_artifact' && event.payload?.conversation_role === 'questioner');
+    assert.ok(artifact, 'questioner artifact recorded');
+    assert.equal(String(artifact.payload.target?.id), String(scammer.id), 'artifact names the scanned target');
+    assert.equal(artifact.payload.target_key, `id:${scammer.id}`);
+    assert.ok(evaluateEvidence(artifact, { history: bot.store.all() }).promotion.reasons.includes('questioner_artifact_not_promotable'));
+
+    const { promoteEligibleEvidence } = await import('../src/evidence-promoter.js');
+    const result = await promoteEligibleEvidence({ store: bot.store, dkg: bot.dkg, config: bot.config });
+    const promotedIds = new Set(result.promoted.map((item) => item.promotedEventId));
+    const promoted = bot.store.all().filter((event) => promotedIds.has(event.id));
+    assert.equal(promoted.some((event) => String(event.user?.id || event.payload?.target?.id) === String(asker.id)), false, 'no finding against the asker');
+    assert.equal(promoted.some((event) => event.event_type === 'fraud_finding'), false, `no unmoderated finding promoted: ${JSON.stringify(result.promoted)}`);
+    assert.equal(result.promoted.some((item) => item.eventId === artifact.id), false);
+  });
+}
