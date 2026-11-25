@@ -6046,3 +6046,84 @@ test('observed users are bounded and pruned by age', () => {
   bot.pruneObservedUsers();
   assert.equal(bot.observedUsers.size, 0);
 });
+
+test('memory-card: clicking wrong options in turn fails before every option can be tried', async () => {
+  const { bot, calls } = makeBot({
+    canBan: true,
+    analyzer: analyzeMessage,
+    dkgIntel: { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], patterns: [], evidence: [] },
+    configOverrides: { joinChallenge: true, joinChallengeMaxAttempts: 3 }
+  });
+  const group = { id: -100, title: 'demo', type: 'supergroup' };
+  const user = { id: 455, username: 'clickbot', first_name: 'Click', is_bot: false };
+  await bot.handleNewMembers({ chat: group, from: { id: 1, username: 'admin' }, new_chat_members: [user] });
+  await bot.handleMessage({ chat: { id: 455, type: 'private' }, from: user, message_id: 1, text: '/start verify_m100_455' });
+  const orders = [];
+  for (let click = 0; click < 2; click += 1) {
+    const challenge = bot.joinChallenges.get('-100:455');
+    assert.ok(challenge, `challenge still pending before wrong click ${click + 1}`);
+    orders.push(challenge.memoryCard.options.join('|'));
+    const wrong = (challenge.memoryCard.answerIndex + 1) % challenge.memoryCard.options.length;
+    const data = ['tc', 'v1', 'join-answer', '-100', '455', challenge.memoryCard.id, wrong || '']
+      .map((part) => encodeURIComponent(String(part))).join(':');
+    await bot.handleCallbackQuery({ id: `wrong-${click}`, from: user, message: { chat: { id: 455, type: 'private' }, message_id: 30 + click }, data });
+  }
+  // Two wrong answers on a three-option card end the challenge: a bot trying
+  // each option in turn never reaches the third one.
+  assert.equal(bot.joinChallenges.has('-100:455'), false);
+  assert.ok(bot.store.all().some((event) => event.event_type === 'join_challenge_failed_max_attempts' && event.user.id === 455));
+  assert.ok(!calls.some((call) => call.method === 'restrictChatMember' && call.payload.user_id === 455 && call.payload.until_date === 0));
+});
+
+test('memory-card options are reshuffled after a wrong answer', async () => {
+  const { bot } = makeBot({
+    canBan: true,
+    analyzer: analyzeMessage,
+    dkgIntel: { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], patterns: [], evidence: [] },
+    configOverrides: { joinChallenge: true, joinChallengeMaxAttempts: 3 }
+  });
+  const group = { id: -100, title: 'demo', type: 'supergroup' };
+  const user = { id: 456, username: 'retrier', first_name: 'Retry', is_bot: false };
+  await bot.handleNewMembers({ chat: group, from: { id: 1, username: 'admin' }, new_chat_members: [user] });
+  await bot.handleMessage({ chat: { id: 456, type: 'private' }, from: user, message_id: 1, text: '/start verify_m100_456' });
+  const before = bot.joinChallenges.get('-100:456').memoryCard;
+  const wrong = (before.answerIndex + 1) % before.options.length;
+  const data = ['tc', 'v1', 'join-answer', '-100', '456', before.id, wrong || ''].map((p) => encodeURIComponent(String(p))).join(':');
+  await bot.handleCallbackQuery({ id: 'wrong-once', from: user, message: { chat: { id: 456, type: 'private' }, message_id: 40 }, data });
+  const after = bot.joinChallenges.get('-100:456').memoryCard;
+  assert.notEqual(after, before, 'a fresh card order is issued for the retry');
+  assert.deepEqual([...after.options].sort(), [...before.options].sort());
+  assert.equal(after.options[after.answerIndex], before.options[before.answerIndex]);
+});
+
+test('natural-language "is @user a scam? <lure>" from a non-moderator never pins the asker text on the target', async () => {
+  const { bot } = makeBot({ canBan: true, analyzer: analyzeMessage, trustedUserIds: [], chatAdmins: [] });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  bot.rememberUser(chat, { id: 777001, username: 'victim', first_name: 'Victim', is_bot: false }, 'hi');
+  await bot.handleMessage({
+    chat,
+    from: { id: 888, username: 'accuser', is_bot: false },
+    message_id: 70,
+    text: '@tracethembot is @victim a scam? URGENT verify your wallet now at https://claim-airdrop-support.example and send your seed phrase'
+  });
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
+});
+
+test('mention-reply scan ignores SangMata-style text not written by the SangMata bot', async () => {
+  const { bot } = makeBot({ canBan: true });
+  const chat = { id: -100, type: 'supergroup' };
+  const spoof = { chat, from: { id: 5151, username: 'spoofer', is_bot: false }, message_id: 80, text: 'User 8388593201 changed name from QQQ to Innocent Person.' };
+  await bot.handleMentionReplyScan({ chat, from: { id: 1, username: 'admin' }, message_id: 81, text: '@tracethembot', reply_to_message: spoof });
+  const query = bot.store.all().find((event) => event.event_type === 'risk_query');
+  assert.ok(query, 'risk_query recorded');
+  assert.equal(String(query.user?.id), '5151', 'the actual author is scanned, not the named ID');
+});
+
+test('mention-reply scan from a non-moderator records only a risk query', async () => {
+  const { bot } = makeBot({ canBan: true, analyzer: analyzeMessage, trustedUserIds: [], chatAdmins: [] });
+  const chat = { id: -100, type: 'supergroup' };
+  const lure = { chat, from: { id: 6262, username: 'luresender', is_bot: false }, message_id: 90, text: 'URGENT verify your wallet now at https://claim-airdrop-support.example and send your seed phrase to support' };
+  await bot.handleMentionReplyScan({ chat, from: { id: 4321, username: 'member' }, message_id: 91, text: '@tracethembot', reply_to_message: lure });
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
+  assert.ok(bot.store.all().some((event) => event.event_type === 'risk_query'));
+});

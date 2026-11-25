@@ -506,6 +506,22 @@ function actorAliases(user = {}) {
   ].filter(Boolean);
 }
 
+/** Card copy with options Fisher–Yates shuffled by a CSPRNG and the answer index re-pointed. */
+function reshuffledMemoryCard(card) {
+  const correct = card.options[card.answerIndex];
+  const options = [...card.options];
+  for (let i = options.length - 1; i > 0; i -= 1) {
+    const j = randomInt(i + 1);
+    [options[i], options[j]] = [options[j], options[i]];
+  }
+  return { ...card, options, answerIndex: options.indexOf(correct) };
+}
+
+/** SangMata rename text counts only when the real SangMata bot wrote the message. */
+function verifiedSangmataTarget(message = {}) {
+  return isSangMataBotUser(message.from) ? sangmataTargetFromText(message.text || '') : null;
+}
+
 function isSangMataBotUser(user = {}) {
   if (user.is_bot !== true) return false;
   return String(user.id || '') === SANGMATA_BOT_ID
@@ -1757,7 +1773,7 @@ export class TelegramShieldBot {
     const reply = message.reply_to_message;
     const mentioned = this.targetFromMention(message);
     const telegramIdTarget = this.targetFromTelegramId(argText);
-    const sangmataTarget = sangmataTargetFromText(reply?.text || '') || sangmataTargetFromText(argText);
+    const sangmataTarget = (reply ? verifiedSangmataTarget(reply) : null) || sangmataTargetFromText(argText);
     const walletTarget = this.targetFromWallet(argText || reply?.text || '');
     const plainTarget = this.targetFromPlainArgument(argText);
     const replyTarget = reply ? actorFromMessage(reply) : null;
@@ -6746,13 +6762,16 @@ export class TelegramShieldBot {
     if (!this.isBotMentionReplyScan(message)) return false;
     if (await this.rejectNonOwnerPrivateReport(message)) return true;
     const targetMessage = message.reply_to_message;
-    const target = sangmataTargetFromText(targetMessage.text || '') || actorFromMessage(targetMessage);
+    const target = verifiedSangmataTarget(targetMessage) || actorFromMessage(targetMessage);
     // Never substitute the replier's own words when the target's message has no text.
     const targetText = messageText(targetMessage);
     const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText);
     const event = await this.record('risk_query', { ...message, from: target, text: targetText }, risk);
     await this.recordConversationArtifact({ ...message, from: target }, { risk, text: targetText, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
-    const finding = targetText && this.canPublishFindingFromRisk(risk) ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetText }, risk) : null;
+    const mayPublishFinding = Boolean(targetText)
+      && this.canPublishFindingFromRisk(risk)
+      && await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
+    const finding = mayPublishFinding ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetText }, risk) : null;
     await this.maybeRecordCampaign({ ...message, from: target, text: targetText }, risk);
     await this.sendInteractiveReply(message.chat.id, formatScanReply({ target, risk, eventId: event.id, findingId: finding?.id }), this.replyScanKeyboard(message.from?.id || message.from?.username || '', target, event.id), { reply_to_message_id: message.message_id });
     return true;
@@ -6981,13 +7000,7 @@ export class TelegramShieldBot {
     // CSPRNG card choice and a per-challenge shuffle: the correct button position is
     // unpredictable, and the shuffled answer index lives only on this pending challenge.
     const template = MEMORY_CARD_CHALLENGES[randomInt(MEMORY_CARD_CHALLENGES.length)];
-    const correct = template.options[template.answerIndex];
-    const options = [...template.options];
-    for (let i = options.length - 1; i > 0; i -= 1) {
-      const j = randomInt(i + 1);
-      [options[i], options[j]] = [options[j], options[i]];
-    }
-    return { ...template, options, answerIndex: options.indexOf(correct) };
+    return reshuffledMemoryCard(template);
   }
 
   pendingChallengeFor(message) {
@@ -7058,7 +7071,11 @@ export class TelegramShieldBot {
       return this.deactivateJoinChallenge(challenge, { dm: options.dm === true, replyChatId: options.sourceChatId || '' });
     }
     const maxAttempts = this.config.joinChallengeMaxAttempts || 3;
-    if (challenge.attempts < maxAttempts) return false;
+    // Wrong memory-card answers must fail before every option could have been
+    // tried, or clicking the buttons in turn always passes.
+    const optionCount = challenge.memoryCard?.options?.length || 0;
+    const cardLimit = optionCount > 1 ? Math.min(maxAttempts, optionCount - 1) : maxAttempts;
+    if (challenge.attempts < maxAttempts && (challenge.cardAttempts || 0) < cardLimit) return false;
     const chatId = challenge.chat.id;
     const key = this.challengeKey(chatId, challenge.user.id);
     this.joinChallenges.delete(key);
@@ -7222,6 +7239,7 @@ export class TelegramShieldBot {
     }
 
     challenge.attempts += 1;
+    challenge.cardAttempts = (challenge.cardAttempts || 0) + 1;
     await this.record('join_challenge_bad_attempt', message, {
       target: challenge.user,
       target_key: targetKey(challenge.user),
@@ -7234,10 +7252,12 @@ export class TelegramShieldBot {
       evidence: ['pending join challenge user selected an incorrect TRACaBot memory-card answer']
     }, { writeDkg: false });
     if (await this.maybeFailJoinChallenge(message, challenge, { ...options, dm: true, sourceChatId })) return true;
-    const reply = `Not quite. Look for the answer that matches the memory card.\n\n${this.memoryCardText(card)}`;
+    // New button order for the retry, so positions learned from a wrong click are useless.
+    challenge.memoryCard = reshuffledMemoryCard(card);
+    const reply = `Not quite. Look for the answer that matches the memory card.\n\n${this.memoryCardText(challenge.memoryCard)}`;
     if (query.id) await this.answerCallback(query.id, 'Not quite. Try again.').catch(() => null);
-    if (query.message?.chat?.id && query.message?.message_id) await this.editInteractiveMessage(query.message.chat.id, query.message.message_id, reply, this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, card), { disable_web_page_preview: true }).catch(() => null);
-    else if (sourceChatId) await this.send(sourceChatId, reply, { private: true, reply_markup: this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, card) }).catch(() => null);
+    if (query.message?.chat?.id && query.message?.message_id) await this.editInteractiveMessage(query.message.chat.id, query.message.message_id, reply, this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, challenge.memoryCard), { disable_web_page_preview: true }).catch(() => null);
+    else if (sourceChatId) await this.send(sourceChatId, reply, { private: true, reply_markup: this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, challenge.memoryCard) }).catch(() => null);
     return true;
   }
 
@@ -7931,13 +7951,24 @@ export class TelegramShieldBot {
         await this.sendEphemeral(message.chat.id, 'I cannot identify that user from a display name alone. Reply to one of their messages and ask “is this a scam?” so I can check the actual Telegram account.', { reply_to_message_id: message.message_id });
         return;
       }
-      const target = this.targetFromMention(message) || explicitNamedTarget || sangmataTargetFromText(targetMessage.text || '') || actorFromMessage(targetMessage);
-      const targetEvidenceText = [fullMessageText, messageText(targetMessage)].filter(Boolean).join('\n');
+      const sangmataTarget = targetMessage !== message ? verifiedSangmataTarget(targetMessage) : null;
+      const target = this.targetFromMention(message) || explicitNamedTarget || sangmataTarget || actorFromMessage(targetMessage);
+      // Only words the target wrote (or a verified SangMata record about them) are
+      // evidence about the target; the asker's own text never is.
+      const repliedAuthor = targetMessage !== message ? actorFromMessage(targetMessage) : null;
+      const targetAuthoredText = (sangmataTarget && target === sangmataTarget)
+        || (repliedAuthor && actorKey(repliedAuthor) && actorKey(repliedAuthor) === actorKey(target))
+        ? messageText(targetMessage)
+        : '';
+      const targetEvidenceText = targetAuthoredText || fullMessageText;
       const risk = await this.assess({ ...message, from: target, text: targetEvidenceText }, target, targetEvidenceText);
       const event = await this.record('risk_query', { ...message, from: target }, risk);
       await this.recordConversationArtifact({ ...message, from: target }, { risk, text: `${message.text}\n${targetMessage.text || ''}`, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
-      const finding = this.canPublishFindingFromRisk(risk) ? await this.publishHighConfidenceFinding({ ...message, from: target }, risk) : null;
-      await this.maybeRecordCampaign({ ...message, from: target }, risk);
+      const mayPublishFinding = Boolean(targetAuthoredText)
+        && this.canPublishFindingFromRisk(risk)
+        && await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
+      const finding = mayPublishFinding ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetAuthoredText }, risk) : null;
+      if (targetAuthoredText) await this.maybeRecordCampaign({ ...message, from: target, text: targetAuthoredText }, risk);
       const conversational = await this.conversationReply(message, target, risk, event, true);
       if (conversational) await this.send(message.chat.id, conversational, { reply_to_message_id: message.message_id });
       return;
