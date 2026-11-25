@@ -279,7 +279,10 @@ export async function fetchCreatorAttestation({
   if (!publicKey) return { ok: false, configured: true, status: 'invalid_config', evidence: [], complete: false, error: 'creator public key not configured' };
   if (!token) return { ok: false, configured: true, status: 'invalid_config', evidence: [], complete: false, error: 'creator read token not configured' };
   if (typeof fetchImpl !== 'function') return { ok: false, configured: true, status: 'unavailable', evidence: [], complete: false, error: 'fetch_unavailable' };
-  const url = new URL(`/api/creator/attestations/telegram/${encodeURIComponent(String(userId))}`, baseUrl);
+  // Relative to a slash-terminated base, so a path prefix in the configured URL
+  // (e.g. a reverse-proxy sub-path) is kept instead of resolving from the host root.
+  const base = String(baseUrl).endsWith('/') ? String(baseUrl) : `${baseUrl}/`;
+  const url = new URL(`api/creator/attestations/telegram/${encodeURIComponent(String(userId))}`, base);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(500, Number(timeoutMs) || 4000));
   try {
