@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { analyzeMessage } from './scam-analyzer.js';
 import { DkgClient } from './dkg-client.js';
 import { EventStore } from './store.js';
@@ -53,9 +53,15 @@ function commitReceiptId({ artifactKind = '', quality = 0, risk = {}, sourceEven
   return `commit:${randomUUID().slice(0, 8)}:${Buffer.from(basis).toString('base64url').slice(0, 16)}`;
 }
 
+function tokenDigest(value) {
+  return createHash('sha256').update(String(value)).digest();
+}
+
 function writeTokenValid(input = {}, config = {}, env = process.env) {
   const expected = env.TRACABOT_SKILL_WRITE_TOKEN || config.skillWriteToken || '';
-  return Boolean(expected && input.writeToken && String(input.writeToken) === String(expected));
+  if (!expected || !input.writeToken) return false;
+  // Constant-time compare of fixed-length digests, like public-server.js authenticate().
+  return timingSafeEqual(tokenDigest(input.writeToken), tokenDigest(expected));
 }
 
 function canWriteFromSkill(input = {}, config = {}) {
