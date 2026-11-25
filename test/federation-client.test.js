@@ -168,3 +168,75 @@ test('federation failure is bounded, recorded, and retried after backoff', async
   assert.equal(third.failed, 1);
   assert.equal(calls, 2);
 });
+
+const FEDERATION_ABANDONED_TYPE = 'federation_submission_abandoned';
+
+function rejecting(status, calls) {
+  return async () => { calls.push(status); return { ok: false, status, async text() { return 'rejected'; } }; };
+}
+
+async function quietly(fn) {
+  const warnings = [];
+  const original = console.warn;
+  console.warn = (message) => { warnings.push(String(message)); };
+  try { return { result: await fn(), warnings }; } finally { console.warn = original; }
+}
+
+test('permanent 4xx rejection is terminal, recorded as abandoned, and not retried', async () => {
+  const store = makeStore();
+  const cfg = config();
+  queueFederationSubmission({ store, promotedEvent: promotedEvent(), sourceEvent: sourceEvent(), config: cfg });
+  const calls = [];
+  const now = Date.parse('2026-11-06T12:00:00.000Z');
+  const { result, warnings } = await quietly(() => flushFederationQueue({ store, config: cfg, fetchImpl: rejecting(400, calls), now }));
+  assert.equal(result.failed, 1);
+  assert.equal(result.abandoned, 1);
+  assert.equal(result.configError, false);
+  const failure = store.all().find((event) => event.event_type === FEDERATION_FAILED_TYPE);
+  assert.equal(failure.payload.permanent, true);
+  assert.equal(failure.payload.retry_at, undefined);
+  const abandoned = store.all().filter((event) => event.event_type === FEDERATION_ABANDONED_TYPE);
+  assert.equal(abandoned.length, 1);
+  assert.equal(abandoned[0].payload.reason, 'rejected');
+  assert.equal(abandoned[0].payload.status, 400);
+  assert.match(warnings.join('\n'), /abandoned/);
+  // Far past any backoff: the item is never sent again.
+  const later = await flushFederationQueue({ store, config: cfg, fetchImpl: rejecting(400, calls), now: now + 7 * 24 * 60 * 60 * 1000 });
+  assert.equal(later.failed, 0);
+  assert.deepEqual(calls, [400]);
+});
+
+test('401 and 403 rejections are surfaced as configuration errors', async () => {
+  for (const status of [401, 403]) {
+    const store = makeStore();
+    const cfg = config();
+    queueFederationSubmission({ store, promotedEvent: promotedEvent(), sourceEvent: sourceEvent(), config: cfg });
+    const { result, warnings } = await quietly(() => flushFederationQueue({ store, config: cfg, fetchImpl: rejecting(status, []) }));
+    assert.equal(result.configError, true);
+    assert.equal(store.all().find((event) => event.event_type === FEDERATION_ABANDONED_TYPE).payload.reason, 'config_error');
+    assert.match(warnings.join('\n'), /TRACABOT_CREATOR_SUBMIT_TOKEN/);
+  }
+});
+
+test('408, 429 and 5xx stay retryable; exhausting attempts is recorded as abandoned', async () => {
+  for (const status of [408, 429, 503]) {
+    const store = makeStore();
+    const cfg = config();
+    queueFederationSubmission({ store, promotedEvent: promotedEvent(), sourceEvent: sourceEvent(), config: cfg });
+    const calls = [];
+    let now = Date.parse('2026-11-06T12:00:00.000Z');
+    let outcome;
+    for (let attempt = 1; attempt <= 8; attempt += 1) {
+      outcome = await quietly(() => flushFederationQueue({ store, config: cfg, fetchImpl: rejecting(status, calls), now }));
+      const abandoned = store.all().filter((event) => event.event_type === FEDERATION_ABANDONED_TYPE);
+      assert.equal(abandoned.length, attempt === 8 ? 1 : 0, `status ${status} attempt ${attempt}`);
+      now += 2 * 60 * 60 * 1000;
+    }
+    assert.equal(calls.length, 8);
+    assert.equal(store.all().find((event) => event.event_type === FEDERATION_ABANDONED_TYPE).payload.reason, 'max_attempts');
+    assert.match(outcome.warnings.join('\n'), /abandoned after 8 attempt/);
+    const after = await flushFederationQueue({ store, config: cfg, fetchImpl: rejecting(status, calls), now });
+    assert.equal(after.failed, 0);
+    assert.equal(calls.length, 8);
+  }
+});

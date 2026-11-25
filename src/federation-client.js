@@ -4,7 +4,13 @@ import { fetchService } from './secure-transport.js';
 export const FEDERATION_QUEUE_TYPE = 'federation_submission_queued';
 export const FEDERATION_SENT_TYPE = 'federation_submission_sent';
 export const FEDERATION_FAILED_TYPE = 'federation_submission_failed';
+export const FEDERATION_ABANDONED_TYPE = 'federation_submission_abandoned';
 const MAX_ATTEMPTS = 8;
+
+// 4xx responses will not succeed on retry, except request timeout and rate limit.
+function isPermanentStatus(status) {
+  return Number.isInteger(status) && status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
 
 function text(value = '') {
   return String(value ?? '').trim();
@@ -87,6 +93,7 @@ export function queueFederationSubmission({ store, promotedEvent = {}, sourceEve
 function latestOutcome(events = [], queueId = '') {
   const sent = events.find((event) => event.event_type === FEDERATION_SENT_TYPE && event.payload?.queue_id === queueId);
   if (sent) return { sent: true };
+  if (events.some((event) => event.event_type === FEDERATION_ABANDONED_TYPE && event.payload?.queue_id === queueId)) return { abandoned: true };
   const failures = events
     .filter((event) => event.event_type === FEDERATION_FAILED_TYPE && event.payload?.queue_id === queueId)
     .sort((a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || ''));
@@ -108,7 +115,11 @@ async function postOnce({ config, submission, queueId, fetchImpl, timeoutMs }) {
       signal: controller.signal
     }, { fetchImpl, label: 'creator submission' });
     const body = await response.text().catch(() => '');
-    if (!response.ok) throw new Error(`creator submission rejected with ${response.status}: ${body.slice(0, 200)}`);
+    if (!response.ok) {
+      const error = new Error(`creator submission rejected with ${response.status}: ${body.slice(0, 200)}`);
+      error.status = response.status;
+      throw error;
+    }
     let parsed = {};
     try { parsed = JSON.parse(body || '{}'); } catch { parsed = {}; }
     return { status: response.status, publicId: parsed.publicId || '', eventId: parsed.eventId || '' };
@@ -133,7 +144,7 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
     const queueId = event.payload?.queue_id || '';
     if (!queueId) return false;
     const outcome = latestOutcome(events, queueId);
-    if (outcome?.sent) return false;
+    if (outcome?.sent || outcome?.abandoned) return false;
     const attempts = Number(outcome?.failure?.payload?.attempts || 0);
     if (attempts >= MAX_ATTEMPTS) return false;
     const retryAt = Date.parse(outcome?.failure?.payload?.retry_at || '');
@@ -142,6 +153,8 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
   const queued = pending.slice(0, Math.max(1, Number(limit) || 10));
   let sent = 0;
   let failed = 0;
+  let abandoned = 0;
+  let configError = false;
   let skipped = queuedAll.length - queued.length;
   for (const event of queued) {
     const queueId = event.payload?.queue_id || '';
@@ -173,6 +186,10 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
     } catch (error) {
       const nextAttempts = attempts + 1;
       const backoffMs = Math.min(60 * 60 * 1000, 30000 * (2 ** Math.min(6, nextAttempts)));
+      const status = Number(error?.status) || 0;
+      const permanent = isPermanentStatus(status);
+      const giveUp = permanent || nextAttempts >= MAX_ATTEMPTS;
+      const message = bounded(error instanceof Error ? error.message : String(error), 300);
       store.append({
         id: `federation-failed:${queueId}:${nextAttempts}`,
         event_type: FEDERATION_FAILED_TYPE,
@@ -181,15 +198,44 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
         payload: {
           queue_id: queueId,
           attempts: nextAttempts,
-          error: bounded(error instanceof Error ? error.message : String(error), 300),
-          retry_at: new Date(now + backoffMs).toISOString(),
-          evidence: ['Creator endpoint unavailable or rejected the submission; retry is bounded.']
+          status,
+          permanent,
+          error: message,
+          ...(giveUp ? {} : { retry_at: new Date(now + backoffMs).toISOString() }),
+          evidence: [giveUp
+            ? 'Creator endpoint rejected the submission; it will not be retried.'
+            : 'Creator endpoint unavailable or rejected the submission; retry is bounded.']
         }
       });
       failed += 1;
+      if (giveUp) {
+        const authError = status === 401 || status === 403;
+        const reason = permanent ? (authError ? 'config_error' : 'rejected') : 'max_attempts';
+        store.append({
+          id: `federation-abandoned:${queueId}`,
+          event_type: FEDERATION_ABANDONED_TYPE,
+          timestamp: new Date(now).toISOString(),
+          local_only: true,
+          payload: {
+            queue_id: queueId,
+            attempts: nextAttempts,
+            status,
+            reason,
+            error: message,
+            evidence: [`Opt-in creator-graph submission abandoned (${reason}); it was not shared.`]
+          }
+        });
+        abandoned += 1;
+        if (authError) {
+          configError = true;
+          console.warn(`federation submission ${queueId} abandoned: creator endpoint returned ${status}; check TRACABOT_CREATOR_SUBMIT_TOKEN (configuration error)`);
+        } else {
+          console.warn(`federation submission ${queueId} abandoned after ${nextAttempts} attempt(s) (${reason}): ${message}`);
+        }
+      }
     }
   }
-  return { disabled: false, sent, failed, skipped, queued: queued.length };
+  return { disabled: false, sent, failed, abandoned, configError, skipped, queued: queued.length };
 }
 
 export { configured as federationConfigured };
