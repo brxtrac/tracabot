@@ -861,8 +861,10 @@ export class DkgClient {
       ...parseWriteOutput(output),
       ...write,
       shareOperation: write.shareOperationId || write.workspaceOperationId || '',
-      graph: write.graph || `did:dkg:context-graph:${targetGraph}/_shared_memory`,
-      ual: write.graph || `did:dkg:context-graph:${targetGraph}/_shared_memory`,
+      // Only adapter-returned values: never synthesize a _shared_memory graph.
+      graph: write.graph || '',
+      ual: write.graph || '',
+      share_status: write.graph || write.shareOperationId || write.workspaceOperationId ? 'confirmed' : 'unconfirmed',
       subject,
       assertionName,
       eventId: event.id,
@@ -1048,7 +1050,7 @@ export class DkgClient {
           assertionName: name,
           assertionUri: created?.assertionUri || created?.knowledgeAssetUri || '',
           shareOperationId: created?.shareOperationId || created?.workspaceOperationId || '',
-          graph: created?.graph || `did:dkg:context-graph:${contextGraph}/_shared_memory`,
+          graph: created?.graph || '',
           triplesWritten: created?.triplesWritten ?? created?.written ?? triples.length,
           knowledgeAsset: created
         };

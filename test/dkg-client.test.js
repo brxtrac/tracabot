@@ -1702,3 +1702,22 @@ test('VALUES-bound indicator results keep the matched indicator on each evidence
   const intel = await dkg.queryRiskIndicators({ text: 'send to 0x1111111111111111111111111111111111111111' });
   assert.equal(intel.evidence.some((item) => item.wallet === '0x1111111111111111111111111111111111111111'), true);
 });
+
+test('a write with no graph and no operation ID is stored as unconfirmed and never treated as shared', async () => {
+  const { isPublicEvidence } = await import('../src/evidence-policy.js');
+  const dkg = new DkgClient({ contextGraph: 'tracabot', dkgPseudonymKey: 'test-key-at-least-32-bytes-long-enough', dkgPublishVerified: false });
+  const adapter = makeAdapterClient();
+  adapter.createKnowledgeAsset = async (contextGraphId, name, opts) => ({ assertionUri: `urn:local:${name}`, triplesWritten: opts.quads.length });
+  dkg.client = async () => adapter;
+  const result = await dkg.writeEvent({ id: 'no-receipt', event_type: 'fraud_finding', payload: { confidence: 95, local_confidence: 90 } });
+  assert.equal(result.graph, '');
+  assert.equal(result.ual, '');
+  assert.equal(result.share_status, 'unconfirmed');
+  assert.equal(isPublicEvidence({ event_type: 'fraud_finding', dkg: result }), false);
+
+  const withReceipt = new DkgClient({ contextGraph: 'tracabot', dkgPseudonymKey: 'test-key-at-least-32-bytes-long-enough', dkgPublishVerified: false });
+  withReceipt.client = async () => makeAdapterClient();
+  const confirmed = await withReceipt.writeEvent({ id: 'with-receipt', event_type: 'fraud_finding', payload: { confidence: 95, local_confidence: 90 } });
+  assert.equal(confirmed.share_status, 'confirmed');
+  assert.equal(isPublicEvidence({ event_type: 'fraud_finding', dkg: confirmed }), true);
+});

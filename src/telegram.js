@@ -5493,7 +5493,7 @@ export class TelegramShieldBot {
       ...risk,
       publication_status: 'context_graph_auto_publish_eligible',
       consent_to_share: this.banContextSharingAllowed(message.chat?.id),
-      evidence: [...risk.evidence, 'high-confidence finding automatically published to the Context Graph for cross-community reuse']
+      evidence: [...risk.evidence, 'high-confidence finding eligible for Context Graph sharing']
     });
   }
 

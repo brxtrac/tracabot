@@ -609,6 +609,8 @@ export function isPublicEvidence(event = {}) {
     const dkg = event.dkg;
     if (dkg.mode === 'dkg-disabled' || dkg.swmDegraded === true) return false;
     if (/^(?:failed|error|rejected)$/i.test(String(dkg.status || ''))) return false;
+    // A record is shared only with a node receipt (graph or share/workspace operation).
+    if (dkg.share_status === 'unconfirmed') return false;
     const graph = String(dkg.graph || dkg.ual || '').toLowerCase();
     if (!graph || graph.includes('_working_memory')) return false;
     return graph.includes('_shared_memory') || graph.includes('_verifiable_memory');
