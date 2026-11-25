@@ -2729,7 +2729,7 @@ test('memory-card wrong answer is rejected and scoped to challenged user', async
   await bot.handleMessage({ chat: { id: 452, type: 'private' }, from: user, message_id: 1, text: '/start verify_m100_452' });
   const dmPrompt = calls.find((call) => call.method === 'sendMessage' && call.payload.chat_id === 452 && String(call.payload.text).includes('Memory card'))?.payload;
   const wrongIndex = (bot.joinChallenges.get('-100:452').memoryCard.answerIndex + 1) % 3;
-  const wrong = dmPrompt.reply_markup.inline_keyboard.flat().find((item) => item.callback_data?.includes('join-answer') && item.callback_data.endsWith(`:${wrongIndex}`));
+  const wrong = dmPrompt.reply_markup.inline_keyboard.flat().filter((item) => item.callback_data?.includes('join-answer'))[wrongIndex];
   await bot.handleCallbackQuery({ id: 'memory-wrong-user', from: { id: 9999, username: 'other' }, message: { chat: { id: 9999, type: 'private' }, message_id: 21 }, data: wrong.callback_data });
   assert.ok(calls.some((call) => call.method === 'answerCallbackQuery' && String(call.payload.text || '').includes('belongs to another user')));
   await bot.handleCallbackQuery({ id: 'memory-wrong', from: user, message: { chat: { id: 452, type: 'private' }, message_id: dmPrompt.message_id || 22 }, data: wrong.callback_data });
