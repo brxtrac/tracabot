@@ -1451,10 +1451,16 @@ export class TelegramShieldBot {
     ].map((value) => String(value).replace(/^@/, '').toLowerCase()).filter(Boolean);
   }
 
-  rememberUser(chat, user, context = '') {
+  /**
+   * Tracks a user for proactive scans. `context` is stored only when the target wrote it;
+   * otherwise any earlier target-authored context is kept, so a caller's words can never
+   * be re-assessed later as the target's.
+   */
+  rememberUser(chat, user, context = '', { authoredByTarget = false } = {}) {
     if (user?.id && !user.label && user.is_bot !== true) {
       const key = `${chat.id}:${user.id}`;
       const existing = this.observedUsers.get(key);
+      const storedContext = authoredByTarget ? context : (existing?.context || '');
       const firstSeen = existing?.firstSeen || new Date().toISOString();
       const firstIdentity = existing?.firstIdentity || normalizedIdentity(user);
       // Bounded: evict the oldest-inserted entries before adding a new user. Existing
@@ -1470,7 +1476,7 @@ export class TelegramShieldBot {
         firstUser: existing?.firstUser || user,
         firstIdentity,
         firstSeen,
-        context,
+        context: storedContext,
         lastSeen: new Date().toISOString()
       });
     }
@@ -3968,7 +3974,8 @@ export class TelegramShieldBot {
         const scanInput = {
           telegramUserId: parameters.target?.id || '',
           username: parameters.target?.username || '',
-          text: message.text || '',
+          // The asker's words are not evidence about the target.
+          text: '',
           label: parameters.target?.label || ''
         };
         const result = await svc.scanTarget(scanInput);
@@ -5105,10 +5112,10 @@ export class TelegramShieldBot {
     return null;
   }
 
-  async assess(message, targetUser = actorFromMessage(message), text = message.text || '') {
+  async assess(message, targetUser = actorFromMessage(message), text = message.text || '', { authoredByTarget = false } = {}) {
     const bounded = boundedText(text);
     const policy = this.chatPolicy(message.chat?.id);
-    this.rememberUser(message.chat, targetUser, bounded);
+    this.rememberUser(message.chat, targetUser, bounded, { authoredByTarget });
     const aliases = actorAliases(targetUser);
     const campaignFingerprint = matchKnownCampaignFingerprint(targetUser, this.knownCampaignPatterns());
     const dkgIntel = await this.budgetedRiskIndicators(message, targetUser, { username: targetUser.username, userId: targetUser.id, aliases, text: bounded });
@@ -5341,10 +5348,11 @@ export class TelegramShieldBot {
         ].filter(Boolean)
       }, { writeDkg: false, idempotencyKey: `${idempotencyKey}:check` });
       if (risk.confidence >= policy.restrictThreshold) {
+        // The names come from Telegram's own identity record or the verified SangMata bot.
         await this.applyRiskAction({ ...message, from: target, text: targetText }, {
           ...risk,
           evidence: [...(risk.evidence || []), `${sourceLabel} held for admin review`]
-        });
+        }, { findingProvenance: 'target_authored' });
       }
       return true;
     }
@@ -5530,12 +5538,19 @@ export class TelegramShieldBot {
     return true;
   }
 
-  async applyRiskAction(message, risk) {
+  /**
+   * `findingProvenance` must be 'target_authored' (the target wrote the assessed text or
+   * owns the assessed identity) or 'moderator' for a fraud_finding to be published; any
+   * other caller only queues the risk for admin review.
+   */
+  async applyRiskAction(message, risk, { findingProvenance = '' } = {}) {
     const policy = this.chatPolicy(message.chat?.id);
     const check = await this.record('risk_check', message, risk);
     if (risk.confidence < policy.warnThreshold) return check;
+    const mayPublishFinding = findingProvenance === 'target_authored' || findingProvenance === 'moderator';
+    const withheld = 'fraud_finding withheld: assessed text not verified as target-authored or moderator-confirmed';
     if (!canAutonomouslyEscalate(risk)) {
-      if (isObviousLocalScam(risk)) {
+      if (isObviousLocalScam(risk) && mayPublishFinding) {
         // Auto-delete of user messages disabled during testing period (except join challenges)
         const deletedMessage = false;
         const finding = await this.publishHighConfidenceFinding(message, {
@@ -5552,7 +5567,7 @@ export class TelegramShieldBot {
       }
       return this.record('risk_review_needed', message, {
         ...risk,
-        evidence: [...risk.evidence, 'local-only signal held for review; no DKG evidence']
+        evidence: [...risk.evidence, 'local-only signal held for review; no DKG evidence', ...(mayPublishFinding ? [] : [withheld])]
       }, { writeDkg: false });
     }
 
@@ -5567,7 +5582,7 @@ export class TelegramShieldBot {
 
     // Auto-delete of user messages disabled during testing period (except join challenges)
     const deletedMessage = false;
-    const finding = risk.confidence >= policy.actionThreshold ? await this.publishHighConfidenceFinding(message, {
+    const finding = mayPublishFinding && risk.confidence >= policy.actionThreshold ? await this.publishHighConfidenceFinding(message, {
       ...risk,
       recommended_action: 'admin_review',
       evidence: [...risk.evidence, 'triggering message removal disabled during testing', 'auto ban/restrict disabled for message classifier decisions; admin review required']
@@ -5576,7 +5591,7 @@ export class TelegramShieldBot {
       ...risk,
       recommended_action: 'admin_review',
       finding_event_id: finding?.id || '',
-      evidence: [...risk.evidence, 'triggering message removal disabled during testing', 'auto ban/restrict disabled for message classifier decisions; admin review required', 'queued for admin review without channel alert']
+      evidence: [...risk.evidence, 'triggering message removal disabled during testing', 'auto ban/restrict disabled for message classifier decisions; admin review required', 'queued for admin review without channel alert', ...(mayPublishFinding ? [] : [withheld])]
     }, { writeDkg: false });
     return review;
   }
@@ -6625,11 +6640,12 @@ export class TelegramShieldBot {
     }
     if (isCommand(text, 'scan', botUsername)) {
       if (await this.rejectNonOwnerPrivateReport(message)) return;
-      const { target, text: queryText, targetAuthoredText } = this.resolveCommandTarget(message, 'scan');
-      const targetText = targetAuthoredText || queryText;
-      const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText);
+      const { target, targetAuthoredText } = this.resolveCommandTarget(message, 'scan');
+      // `/scan <id> <text>`: the asker's text is never evidence about, or memory of, the target.
+      const targetText = targetAuthoredText;
+      const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText, { authoredByTarget: Boolean(targetAuthoredText) });
       const event = await this.record('risk_query', { ...message, from: target }, risk);
-      await this.recordConversationArtifact({ ...message, from: target }, { risk, text: targetText || message.text, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
+      await this.recordConversationArtifact(message, { risk, text: message.text, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
       // A fraud_finding pins text on the target: only for text they authored, only
       // from moderators (live admin lookup), and only when the risk itself qualifies.
       const mayPublishFinding = Boolean(targetAuthoredText)
@@ -6765,7 +6781,9 @@ export class TelegramShieldBot {
     const target = verifiedSangmataTarget(targetMessage) || actorFromMessage(targetMessage);
     // Never substitute the replier's own words when the target's message has no text.
     const targetText = messageText(targetMessage);
-    const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText);
+    const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText, {
+      authoredByTarget: Boolean(targetText) && actorKey(actorFromMessage(targetMessage)) === actorKey(target)
+    });
     const event = await this.record('risk_query', { ...message, from: target, text: targetText }, risk);
     await this.recordConversationArtifact({ ...message, from: target }, { risk, text: targetText, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
     const mayPublishFinding = Boolean(targetText)
@@ -7960,10 +7978,12 @@ export class TelegramShieldBot {
         || (repliedAuthor && actorKey(repliedAuthor) && actorKey(repliedAuthor) === actorKey(target))
         ? messageText(targetMessage)
         : '';
-      const targetEvidenceText = targetAuthoredText || fullMessageText;
-      const risk = await this.assess({ ...message, from: target, text: targetEvidenceText }, target, targetEvidenceText);
+      const targetEvidenceText = targetAuthoredText;
+      const risk = await this.assess({ ...message, from: target, text: targetEvidenceText }, target, targetEvidenceText, {
+        authoredByTarget: Boolean(targetAuthoredText) && !(sangmataTarget && target === sangmataTarget)
+      });
       const event = await this.record('risk_query', { ...message, from: target }, risk);
-      await this.recordConversationArtifact({ ...message, from: target }, { risk, text: `${message.text}\n${targetMessage.text || ''}`, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
+      await this.recordConversationArtifact(message, { risk, text: `${message.text}\n${targetMessage.text || ''}`, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
       const mayPublishFinding = Boolean(targetAuthoredText)
         && this.canPublishFindingFromRisk(risk)
         && await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
@@ -7996,7 +8016,7 @@ export class TelegramShieldBot {
     if (message.chat?.type === 'private') return;
     const user = actorFromMessage(message);
     const policy = this.chatPolicy(message.chat?.id);
-    const risk = await this.assess({ ...message, text: fullMessageText }, user, fullMessageText);
+    const risk = await this.assess({ ...message, text: fullMessageText }, user, fullMessageText, { authoredByTarget: true });
     const passiveLowRisk = !this.isDirectlyAddressed(message) && risk.confidence < policy.warnThreshold;
     if (risk.confidence < policy.actionThreshold) {
       await this.record('risk_check', message, risk);
@@ -8043,7 +8063,7 @@ export class TelegramShieldBot {
     }
       if (risk.confidence >= policy.restrictThreshold) {
         if (await this.maybeAutoBanConfirmedActor(message, user, risk)) return;
-        await this.applyRiskAction(message, risk);
+        await this.applyRiskAction(message, risk, { findingProvenance: 'target_authored' });
       return;
     }
   }
@@ -8516,7 +8536,7 @@ export class TelegramShieldBot {
       const botId = await this.getBotId().catch(() => null);
       if (member.is_bot === true || (botId && String(member.id) === String(botId))) continue;
       const joinMessage = { ...message, from: member, text: `new member joined @${member.username || member.id}` };
-      this.rememberUser(message.chat, member, joinMessage.text);
+      this.rememberUser(message.chat, member);
       const membership = this.openMembershipEpisode(message.chat.id, member.id, {
         messageId: message.message_id,
         eventDate: message.date,
@@ -8529,11 +8549,11 @@ export class TelegramShieldBot {
       if (protection.reason === 'local_overturn') continue;
       const risk = await this.assess(joinMessage, member, joinMessage.text);
       if (risk.confidence >= policy.restrictThreshold) {
-        await this.applyRiskAction(joinMessage, risk);
+        await this.applyRiskAction(joinMessage, risk, { findingProvenance: 'target_authored' });
       } else if (this.chatJoinChallengeEnabled(message.chat.id)) {
         await this.startJoinChallenge(message, member);
       } else {
-        await this.applyRiskAction(joinMessage, risk);
+        await this.applyRiskAction(joinMessage, risk, { findingProvenance: 'target_authored' });
       }
     }
   }
@@ -8890,11 +8910,12 @@ export class TelegramShieldBot {
         from: entry.user,
         text: entry.context || `proactive scan @${entry.user.username || entry.user.id}`
       };
-      const risk = await this.assess(message, entry.user, message.text);
+      const authoredByTarget = Boolean(entry.context);
+      const risk = await this.assess(message, entry.user, message.text, { authoredByTarget });
       const policy = this.chatPolicy(entry.chat?.id);
 
       if (risk.confidence >= policy.actionThreshold) {
-        await this.applyRiskAction(message, risk);
+        await this.applyRiskAction(message, risk, { findingProvenance: authoredByTarget ? 'target_authored' : '' });
         continue;
       }
 

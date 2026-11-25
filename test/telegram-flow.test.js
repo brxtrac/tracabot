@@ -6127,3 +6127,80 @@ test('mention-reply scan from a non-moderator records only a risk query', async 
   assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
   assert.ok(bot.store.all().some((event) => event.event_type === 'risk_query'));
 });
+
+// #14 context poisoning: an asker's text must never become the target's memory, a
+// proactive-scan finding, or a "high risk" label on the target.
+const POISON_LURE = 'URGENT verify your wallet now at https://claim-airdrop-support.example and send your seed phrase to support';
+const NEUTRAL_INTEL = { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [], artifactEvidence: [] };
+
+async function assertNoContextPoisoning({ moderator, send }) {
+  const { bot, calls } = makeBot({
+    canBan: true,
+    analyzer: analyzeMessage,
+    dkgIntel: NEUTRAL_INTEL,
+    conversational: true,
+    trustedUserIds: moderator ? [1] : [],
+    chatAdmins: moderator ? [1] : []
+  });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  const victim = { id: 777001, username: 'victim', first_name: 'Victim', is_bot: false };
+  bot.rememberUser(chat, victim, 'hi', { authoredByTarget: true });
+  const caller = moderator ? { id: 1, username: 'admin', is_bot: false } : { id: 888, username: 'accuser', is_bot: false };
+
+  await send(bot, { chat, from: caller, message_id: 70 });
+
+  const entry = bot.observedUsers.get(`${chat.id}:${victim.id}`);
+  assert.equal(entry?.context, 'hi', 'caller text must not be stored as the victim context');
+  for (const observed of bot.observedUsers.values()) {
+    assert.equal(String(observed.context || '').includes('claim-airdrop-support'), false, 'no observed user may carry the caller lure');
+  }
+
+  const query = bot.store.all().find((event) => event.event_type === 'risk_query');
+  assert.ok(query, 'risk_query recorded');
+  assert.ok(Number(query.payload?.confidence || 0) < 60, `victim risk must not come from caller text (got ${query.payload?.confidence})`);
+
+  bot.nextProactiveScanAt = 0;
+  await bot.proactiveScan();
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false, 'proactive scan must not publish a fraud_finding');
+
+  const replies = calls.filter((call) => ['sendMessage', 'editMessageText'].includes(call.method)).map((call) => String(call.payload.text || ''));
+  assert.equal(replies.some((text) => /high risk/i.test(text)), false, `reply must not label the victim high risk: ${replies.join(' | ')}`);
+}
+
+for (const moderator of [false, true]) {
+  const who = moderator ? 'moderator' : 'non-moderator';
+  test(`#14 /scan @victim <lure> from a ${who} does not poison the victim context`, async () => {
+    await assertNoContextPoisoning({
+      moderator,
+      send: (bot, base) => bot.handleCommand({ ...base, text: `/scan @victim ${POISON_LURE}` })
+    });
+  });
+
+  test(`#14 /scan <id> <lure> from a ${who} does not poison the victim context`, async () => {
+    await assertNoContextPoisoning({
+      moderator,
+      send: (bot, base) => bot.handleCommand({ ...base, text: `/scan 777001 ${POISON_LURE}` })
+    });
+  });
+
+  test(`#14 natural-language "is @victim a scam? <lure>" from a ${who} does not poison the victim context`, async () => {
+    await assertNoContextPoisoning({
+      moderator,
+      send: (bot, base) => bot.handleMessage({ ...base, text: `@tracethembot is @victim a scam? ${POISON_LURE}` })
+    });
+  });
+}
+
+test('#14 applyRiskAction publishes a fraud_finding only with target-authored or moderator provenance', async () => {
+  const { bot } = makeBot({ canBan: true });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  const target = { id: 5555, username: 'subject', is_bot: false };
+  const risk = { confidence: 99, local_confidence: 99, is_scam: true, dkg_backed: true, dkg_confidence: 95, recommended_action: 'ban', evidence: ['test'], dkg_evidence: [{ ual: 'did:dkg:x/1', eventId: 'e1' }] };
+  const message = { chat, from: target, message_id: 1, text: POISON_LURE };
+  await bot.applyRiskAction(message, risk);
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false, 'no provenance → no finding');
+  const held = bot.store.all().filter((event) => event.event_type === 'risk_review_needed').at(-1);
+  assert.ok(held?.payload?.evidence?.some((item) => /fraud_finding withheld/.test(item)));
+  await bot.applyRiskAction(message, risk, { findingProvenance: 'target_authored' });
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), true);
+});
