@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DkgClient as BaseDkgClient, extractDomains, extractPatterns, extractWallets, pseudonym } from '../src/dkg-client.js';
+import { PUBLIC_EVIDENCE_PATTERNS } from '../src/evidence-policy.js';
 
 const TEST_PSEUDONYM_KEY = 'test-pseudonym-key-at-least-32-bytes';
 
@@ -191,7 +192,7 @@ test('public campaign query returns only sanitized shared-memory fields', async 
       confidence: '99', claimLevel: 'confirmed_scam', scamType: 'phishing' }
   ];
   let query = '';
-  dkg.queryBindings = async (sparql) => { query = sparql; return rows; };
+  dkg.queryBindings = async (sparql) => { query += sparql; return rows; };
   const records = await dkg.queryPublicCampaigns({ limit: 10 });
   assert.equal(records.length, 1);
   assert.match(records[0].publicId, /^evt_/);
@@ -202,6 +203,65 @@ test('public campaign query returns only sanitized shared-memory fields', async 
   assert.equal(records[0].evidenceCount, 4);
   assert.match(query, /fraud_campaign/);
   assert.doesNotMatch(JSON.stringify(records), /telegramUserId|username|messageText/);
+});
+
+test('public campaign query is not cut off by multi-valued indicators', async () => {
+  // Minimal engine stub: OPTIONAL joins on multi-valued indicators produce a
+  // cartesian product per campaign, and every query honours its LIMIT.
+  const graph = 'did:dkg:context-graph:tracabot/_shared_memory';
+  const range = (prefix) => Array.from({ length: 20 }, (_, index) => `${prefix}${index}`);
+  const campaigns = [
+    { s: 'https://tracabot.org/ontology#event/campaign-big', created: '2026-11-02T10:00:00.000Z',
+      domains: range('scam-').map((name) => `${name}.example`), wallets: Array.from({ length: 20 }, (_, index) => `0x${String(index + 1).padStart(40, '0')}`), patterns: PUBLIC_EVIDENCE_PATTERNS.slice(0, 20) },
+    { s: 'https://tracabot.org/ontology#event/campaign-small', created: '2026-11-01T10:00:00.000Z',
+      domains: ['small.example'], wallets: [], patterns: [] }
+  ];
+  const queries = [];
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  dkg.queryBindings = async (sparql) => {
+    queries.push(sparql);
+    const limit = Number(sparql.match(/LIMIT (\d+)/)[1]);
+    const base = (campaign) => ({ g: graph, s: campaign.s, confidence: '95', scamType: 'phishing', created: campaign.created, claimLevel: 'high_confidence_flag' });
+    const rows = [];
+    if (/VALUES \?s/.test(sparql)) {
+      for (const campaign of campaigns.filter((item) => sparql.includes(`<${item.s}>`))) {
+        for (const domain of campaign.domains) rows.push({ g: graph, s: campaign.s, domain });
+        for (const wallet of campaign.wallets) rows.push({ g: graph, s: campaign.s, wallet });
+        for (const pattern of campaign.patterns) rows.push({ g: graph, s: campaign.s, pattern });
+      }
+    } else {
+      for (const campaign of campaigns) {
+        const joins = (key, values) => (sparql.includes(`OPTIONAL { ?s <https://tracabot.org/ontology#${key}>`) && values.length ? values : [undefined]);
+        for (const domain of joins('scamDomain', campaign.domains)) {
+          for (const wallet of joins('wallet', campaign.wallets)) {
+            for (const pattern of joins('scamPattern', campaign.patterns)) rows.push({ ...base(campaign), domain, wallet, pattern });
+          }
+        }
+      }
+    }
+    return rows.slice(0, limit);
+  };
+  const records = await dkg.queryPublicCampaigns({ limit: 10 });
+  assert.equal(records.length, 2, 'the small campaign must not be pushed out by the big one');
+  const big = records.find((record) => record.indicators.domains.includes('scam-0.example'));
+  assert.equal(big.indicators.domains.length, 20);
+  assert.equal(big.indicators.wallets.length, 20);
+  assert.equal(big.indicators.patterns.length, Math.min(20, PUBLIC_EVIDENCE_PATTERNS.length));
+  assert.ok(records.some((record) => record.indicators.domains.includes('small.example')));
+  assert.equal(queries.length, 2);
+  assert.doesNotMatch(queries[0], /scamDomain|wallet>|scamPattern/);
+});
+
+test('public campaign query never interpolates an unsafe subject IRI', async () => {
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  const queries = [];
+  dkg.queryBindings = async (sparql) => {
+    queries.push(sparql);
+    return [{ g: 'did:dkg:context-graph:tracabot/_shared_memory', s: 'https://tracabot.org/ontology#event/x> } } DROP ALL #', confidence: '99' }];
+  };
+  const records = await dkg.queryPublicCampaigns({ limit: 5 });
+  assert.equal(records.length, 0);
+  assert.equal(queries.length, 1, 'no indicator query is built from an unsafe subject');
 });
 
 function makeAdapterClient({ publishError = null } = {}) {

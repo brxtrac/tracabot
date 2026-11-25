@@ -468,6 +468,20 @@ export function createPublicServer({
   const joinLimiter = rateLimiter(config.publicJoinRateLimitPerHour || 5);
   const creatorReadLimiter = rateLimiter(config.creatorCuratorReadRateLimitPerHour || 120);
   const creatorWriteLimiter = rateLimiter(config.creatorCuratorWriteRateLimitPerHour || 30);
+  const publicReadLimiter = rateLimiter(config.publicReadRateLimitPerHour || 600);
+  // Anonymous campaign reads share one cached DKG result (always fetched at the
+  // maximum page size), and concurrent misses share one in-flight query.
+  const campaignCacheMs = Math.max(1000, Number(config.publicCampaignCacheMs) || 30000);
+  let campaignCache = { expiresAt: 0, records: [], pending: null };
+  async function remoteCampaigns() {
+    if (campaignCache.pending) return campaignCache.pending;
+    if (now() < campaignCache.expiresAt) return campaignCache.records;
+    const pending = dkg.queryPublicCampaigns({ limit: 100 }).catch(() => []);
+    campaignCache = { ...campaignCache, pending };
+    const records = await pending;
+    campaignCache = { expiresAt: now() + campaignCacheMs, records, pending: null };
+    return records;
+  }
 
   const server = createServer(async (req, res) => {
     let url;
@@ -511,11 +525,14 @@ export function createPublicServer({
           if (pathname === '/api/public/onboarding') return json(res, 200, onboarding(config));
           if (pathname === '/api/public/incidents' || pathname === '/api/public/campaigns') {
             const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+            if (pathname === '/api/public/campaigns' && !publicReadLimiter.allow(`read:${clientAddress(req, config)}`, now())) {
+              return json(res, 429, { error: 'public read rate limit reached; try later' });
+            }
             let records = localPublicRecords(store, config, limit);
             if (pathname === '/api/public/campaigns') {
               records = records.filter((record) => record.eventType === 'fraud_campaign');
               if (dkg && config.publicReadDkg !== false && typeof dkg.queryPublicCampaigns === 'function') {
-                const remote = await dkg.queryPublicCampaigns({ limit }).catch(() => []);
+                const remote = await remoteCampaigns();
                 const seen = new Set(records.map((record) => record.publicId));
                 for (const record of remote) {
                   if (record?.publicId && !seen.has(record.publicId)) {

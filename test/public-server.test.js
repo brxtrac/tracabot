@@ -451,3 +451,46 @@ test('static assets are allowlisted and unknown or traversal paths do not leak f
     await close(server);
   }
 });
+
+test('campaign API caches the DKG read, shares concurrent misses, and rate limits each client', async () => {
+  const { store } = makeServer();
+  let clock = Date.parse('2026-11-20T10:00:00.000Z');
+  let dkgCalls = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const dkg = {
+    async queryPublicCampaigns({ limit }) {
+      dkgCalls += 1;
+      assert.equal(limit, 100);
+      await gate;
+      return [{ publicId: 'evt_remote_1', eventType: 'fraud_campaign', campaignKey: 'domain:a.example' }];
+    }
+  };
+  const config = { publicReadDkg: true, publicReadRateLimitPerHour: 6, publicCampaignCacheMs: 30000, publicTrustedProxies: ['127.0.0.1'] };
+  const server = createPublicServer({ store, config, dkg, now: () => clock, autoPromote: false });
+  const base = await listen(server);
+  const get = (ip = '203.0.113.10', path = '/api/public/campaigns') => fetch(`${base}${path}`, { headers: { 'x-forwarded-for': ip } });
+  try {
+    const concurrent = [get(), get(), get()];
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+    const responses = await Promise.all(concurrent);
+    assert.deepEqual(responses.map((response) => response.status), [200, 200, 200]);
+    assert.equal(dkgCalls, 1, 'concurrent misses share one DKG query');
+    assert.equal((await responses[0].json()).records[0].publicId, 'evt_remote_1');
+
+    assert.equal((await get()).status, 200);
+    assert.equal(dkgCalls, 1, 'cached within the TTL');
+    clock += 30001;
+    assert.equal((await get()).status, 200);
+    assert.equal(dkgCalls, 2, 'refreshed after the TTL');
+
+    assert.equal((await get()).status, 200);
+    const limited = await get();
+    assert.equal(limited.status, 429, 'seventh read from one client in an hour is refused');
+    assert.equal(dkgCalls, 2);
+    assert.equal((await get('203.0.113.11')).status, 200, 'another client is not affected');
+  } finally {
+    await close(server);
+  }
+});

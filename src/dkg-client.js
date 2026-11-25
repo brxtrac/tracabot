@@ -29,6 +29,7 @@ const ADAPTER_PATHS = [
   '/usr/lib/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js'
 ];
 const UAL_RE = /^did:dkg:[^\s<>"']{8,}$/i;
+const SPARQL_IRI_RE = /^[a-z][a-z0-9+.-]*:[^\s<>"{}|\\^`]+$/i;
 
 function literal(value) {
   return JSON.stringify(String(value));
@@ -1492,8 +1493,12 @@ export class DkgClient {
    */
   async queryPublicCampaigns({ limit = 20 } = {}) {
     const max = Math.min(100, Math.max(1, Number(limit) || 20));
-    const sparql = `
-      SELECT ?g ?s ?confidence ?scamType ?created ?campaignKey ?campaignEventCount ?campaignCommunityCount ?domain ?wallet ?pattern ?communityToken ?actorIdentity ?claimLevel ?evidenceFingerprint WHERE {
+    const view = { view: 'shared-working-memory', includeSharedMemory: false };
+    // Step 1: one row per campaign. Only single-valued fields are joined here,
+    // so multi-valued indicators cannot multiply rows and push campaigns past
+    // the LIMIT.
+    const campaignSparql = `
+      SELECT ?g ?s ?confidence ?scamType ?created ?campaignKey ?campaignEventCount ?campaignCommunityCount ?communityToken ?actorIdentity ?claimLevel ?evidenceFingerprint WHERE {
         GRAPH ?g {
           ?s <${NS}eventType> "fraud_campaign" .
           OPTIONAL { ?s <${NS}confidence> ?confidence . }
@@ -1502,17 +1507,38 @@ export class DkgClient {
           OPTIONAL { ?s <${NS}campaignKey> ?campaignKey . }
           OPTIONAL { ?s <${NS}campaignEventCount> ?campaignEventCount . }
           OPTIONAL { ?s <${NS}campaignCommunityCount> ?campaignCommunityCount . }
-          OPTIONAL { ?s <${NS}scamDomain> ?domain . }
-          OPTIONAL { ?s <${NS}wallet> ?wallet . }
-          OPTIONAL { ?s <${NS}scamPattern> ?pattern . }
           OPTIONAL { ?s <${NS}communityToken> ?communityToken . }
           OPTIONAL { ?s <${NS}actorIdentity> ?actorIdentity . }
           OPTIONAL { ?s <${NS}claimLevel> ?claimLevel . }
           OPTIONAL { ?s <${NS}evidenceFingerprint> ?evidenceFingerprint . }
         }
-      } LIMIT ${max * 20}
+      } ORDER BY DESC(?created) LIMIT ${max * 5}
     `;
-    const rows = await this.queryBindings(sparql, { view: 'shared-working-memory', includeSharedMemory: false });
+    const campaignRows = await this.queryBindings(campaignSparql, view);
+    const subjectOf = (binding) => cleanValue(binding.s).replace(/^<(.*)>$/, '$1');
+    const selected = new Map();
+    for (const binding of campaignRows) {
+      const subject = subjectOf(binding);
+      if (selected.size >= max || selected.has(subject) || !SPARQL_IRI_RE.test(subject)) continue;
+      if (!isProductionBindingForContext(binding, this.config.contextGraph) || !eventIdFromSource(binding.s)) continue;
+      const confidence = Math.max(0, Math.min(100, numeric(binding.confidence || '0')));
+      if (confidence < 70 && !['confirmed_scam', 'high_confidence_flag', 'admin_enforcement'].includes(publicClaimLevel(binding.claimLevel))) continue;
+      selected.set(subject, binding);
+    }
+    // Step 2: indicators for the selected campaigns, one row per indicator
+    // (UNION, not OPTIONAL), so the row count is bounded by the write-side cap.
+    const indicatorRows = selected.size ? await this.queryBindings(`
+      SELECT ?g ?s ?domain ?wallet ?pattern WHERE {
+        GRAPH ?g {
+          VALUES ?s { ${[...selected.keys()].map((subject) => `<${subject}>`).join(' ')} }
+          { ?s <${NS}scamDomain> ?domain . } UNION { ?s <${NS}wallet> ?wallet . } UNION { ?s <${NS}scamPattern> ?pattern . }
+        }
+      } LIMIT ${selected.size * 3 * MAX_INDICATORS * 2}
+    `, view) : [];
+    const rows = [
+      ...selected.values(),
+      ...indicatorRows.filter((binding) => selected.has(subjectOf(binding))).map((binding) => ({ ...selected.get(subjectOf(binding)), ...binding }))
+    ];
     const byEvent = new Map();
     for (const binding of rows) {
       if (!isProductionBindingForContext(binding, this.config.contextGraph)) continue;

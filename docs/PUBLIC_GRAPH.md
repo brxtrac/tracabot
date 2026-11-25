@@ -162,7 +162,7 @@ Telegram blocks bot-initiated private messages. A banned user must open the bot'
 
 ## What is actually live
 
-- `GET /api/public/*` reads sanitized records from the local TRACaBot store. Records are visible only after they are marked for shared/public memory. With `TRACABOT_PUBLIC_READ_DKG=true`, campaign summaries are also queried from the configured DKG Shared Working Memory.
+- `GET /api/public/*` reads sanitized records from the local TRACaBot store. Records are visible only after they are marked for shared/public memory. With `TRACABOT_PUBLIC_READ_DKG=true`, campaign summaries are also queried from the configured DKG Shared Working Memory. That DKG read is cached for `TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS` (default 30 s, shared by concurrent requests), and `GET /api/public/campaigns` is limited per client to `TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR` (default 600), so anonymous traffic cannot drive DKG query load.
 - `POST /api/public/evidence` is an authenticated, community-scoped write endpoint. It stages an `observation` or `allegation` in local working memory for curator assessment. It never grants direct graph publication and never accepts a client-supplied `admin_verified`, `confirmed_scam`, confidence, or ban instruction.
 - Telegram intake is separate: any user can report by private forward or group reply/mention, and report-scoped curated promotion does not require source-wide group consent. Automatic source-wide sharing of passive messages and native admin bans still requires the existing group consent.
 - `POST /api/public/join-requests` records a membership request for manual operator review. It does not create a context graph, mint a token, or grant write access.
