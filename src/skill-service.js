@@ -117,7 +117,7 @@ export class TracabotSkillService {
     const target = targetFromInput(input);
     const text = String(input.text || input.messageText || input.context || '').slice(0, 4096);
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
-    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
+    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...(this.config.adminUsernames || []), ...[...this.config.adminIds].filter((id) => !/^\d+$/.test(id))] }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
     return {
       tool: 'scan_target',
@@ -384,7 +384,7 @@ export class TracabotSkillService {
     const target = targetFromInput(input);
     const text = String(input.text || input.messageText || input.context || '').slice(0, 4096);
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
-    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
+    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...(this.config.adminUsernames || []), ...[...this.config.adminIds].filter((id) => !/^\d+$/.test(id))] }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
     const unsafe = Boolean(risk.is_scam || risk.confidence >= 60 || ['phishing', 'impersonation', 'giveaway', 'investment_scam'].includes(risk.scam_type));
     if (!unsafe) return { tool: 'monitor_chat_event', monitored: false, risk, writesDkg: false };
@@ -425,7 +425,7 @@ export class TracabotSkillService {
     const target = targetFromInput(input);
     const text = String(input.text || input.messageText || input.context || '').slice(0, 4096);
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
-    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
+    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...(this.config.adminUsernames || []), ...[...this.config.adminIds].filter((id) => !/^\d+$/.test(id))] }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
     const adminVerified = writeTokenValid(input, this.config) && Boolean(input.adminVerified || input.verifiedByAdmin);
     const quality = artifactQuality({ risk, text, adminVerified });

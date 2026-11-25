@@ -82,3 +82,8 @@ test('quoted .env values parse and old Node is rejected', () => {
   assert.equal(nodeVersionSupported('24.0.0'), true);
   assert.equal(checkSetup(GOOD, { nodeVersion: '20.0.0' }).ok, false);
 });
+
+test('setup check warns that username admins grant no rights', () => {
+  const result = checkSetup({ ...GOOD, TRACABOT_ADMINS: '123456789,@alice' }, { nodeVersion: '22.20.0' });
+  assert.match(result.warnings.join(' '), /TRACABOT_ADMINS contains usernames \(@alice\)/);
+});

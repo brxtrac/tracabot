@@ -126,6 +126,17 @@ function parseCommunityTokens(value = '') {
   });
 }
 
+/** Splits a comma list into numeric Telegram user IDs and (rights-less) usernames. */
+export function splitTelegramIdentityList(raw = '') {
+  const ids = new Set();
+  const usernames = new Set();
+  for (const entry of String(raw || '').split(',').map((value) => value.trim()).filter(Boolean)) {
+    if (/^\d+$/.test(entry)) ids.add(entry);
+    else usernames.add(entry.replace(/^@/, '').toLowerCase());
+  }
+  return { ids, usernames };
+}
+
 export function loadConfig(env = process.env) {
   const contextGraph = env.TRACABOT_CONTEXT_GRAPH || 'tracabot';
   const warnThreshold = Number(env.TRACABOT_WARN_THRESHOLD || 60);
@@ -135,14 +146,13 @@ export function loadConfig(env = process.env) {
   const proactiveScanMinutes = Number(env.TRACABOT_PROACTIVE_SCAN_MINUTES || 30);
   const telegramTimeoutMs = Number(env.TRACABOT_TELEGRAM_TIMEOUT_MS || 30000);
   const dkgQueryTimeoutMs = Number(env.TRACABOT_DKG_QUERY_TIMEOUT_MS || 4000);
-  const adminIds = new Set((env.TRACABOT_ADMINS || '')
-    .split(',')
-    .map((id) => id.trim().replace(/^@/, '').toLowerCase())
-    .filter(Boolean));
-  const botOwnerIds = new Set((env.TRACABOT_BOT_OWNER_IDS || env.TRACABOT_BOT_OWNER_ID || '')
-    .split(',')
-    .map((id) => id.trim().replace(/^@/, '').toLowerCase())
-    .filter(Boolean));
+  // Authority is granted only to numeric Telegram user IDs: usernames can be
+  // released and re-registered by someone else. Username entries are kept only as
+  // protected names for admin-impersonation detection and grant no rights.
+  const admins = splitTelegramIdentityList(env.TRACABOT_ADMINS);
+  const owners = splitTelegramIdentityList(env.TRACABOT_BOT_OWNER_IDS || env.TRACABOT_BOT_OWNER_ID);
+  const adminIds = admins.ids;
+  const botOwnerIds = owners.ids;
   if (!Number.isFinite(actionThreshold) || actionThreshold < 50 || actionThreshold > 100) {
     throw new Error('TRACABOT_ACTION_THRESHOLD must be a number from 50 to 100');
   }
@@ -443,6 +453,7 @@ export function loadConfig(env = process.env) {
     telegramToken: env.TELEGRAM_BOT_TOKEN || '',
     botUsername: env.TRACABOT_BOT_USERNAME || '',
     adminIds,
+    adminUsernames: new Set([...admins.usernames, ...owners.usernames]),
     botOwnerIds,
     autoDelete: parseBoolean(env.TRACABOT_AUTO_DELETE, true),
     autoRestrict: parseBoolean(env.TRACABOT_AUTO_RESTRICT, false),

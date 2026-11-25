@@ -1412,7 +1412,8 @@ export class TelegramShieldBot {
       this.chatAdmins.set(key, { timestamp: Date.now(), admins });
       return admins;
     } catch {
-      return cached?.admins || [];
+      // Fail closed: never authorize from an admin list older than its TTL.
+      return [];
     }
   }
 
@@ -1420,6 +1421,7 @@ export class TelegramShieldBot {
     const discovered = await this.getChatAdmins(chatId);
     return [
       ...this.config.adminIds,
+      ...(this.config.adminUsernames || []),
       ...discovered.flatMap(adminIdentityValues)
     ].map((value) => String(value).replace(/^@/, '').toLowerCase()).filter(Boolean);
   }
@@ -1529,11 +1531,11 @@ export class TelegramShieldBot {
   }
 
   isConfiguredAdmin(user = {}) {
-    return this.config.adminIds.has(String(user.id).toLowerCase()) || this.config.adminIds.has(String(user.username || '').replace(/^@/, '').toLowerCase());
+    return Boolean(user.id) && this.config.adminIds.has(String(user.id));
   }
 
   isBotOwner(user = {}) {
-    return this.config.botOwnerIds?.has(String(user.id).toLowerCase()) || this.config.botOwnerIds?.has(String(user.username || '').replace(/^@/, '').toLowerCase());
+    return Boolean(user.id) && this.config.botOwnerIds?.has(String(user.id)) === true;
   }
 
   hasVerifiedMemoryAuthority(user = {}) {
@@ -3061,7 +3063,7 @@ export class TelegramShieldBot {
   }
 
   async handleNaturalFalsePositiveReview(message) {
-    const trusted = await this.isTrustedModerator(message);
+    const trusted = await this.isTrustedModerator(message, { requireLiveLookup: true });
     const selectedGroup = this.numberedReviewSelection(message);
 
     if (!trusted) {
@@ -3513,7 +3515,7 @@ export class TelegramShieldBot {
     if (!this.shouldHandleNaturalLanguage(message)) return false;
     const text = rawText.replace(/@(?:tracabot|tracethembot)\b/ig, ' ').trim();
     const lower = text.toLowerCase();
-    const trusted = await this.isTrustedModerator(message).catch(() => false);
+    const trusted = await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
     const replyOptions = { reply_to_message_id: message.message_id };
 
     if (await this.handleDeterministicNaturalLanguage(lower, message, trusted, replyOptions)) {
@@ -3683,7 +3685,7 @@ export class TelegramShieldBot {
     if (!context) return false;
     const chatId = message.chat.id;
     const replyOptions = { reply_to_message_id: message.message_id };
-    const trusted = await this.isTrustedModerator(message).catch(() => false);
+    const trusted = await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
     const explicitAdminDecision = /\b(confirm(?:ed)?\s+(?:scam|flag)|uphold(?:ed)?\s+(?:scam|flag)|reject(?:ed)?\s+(?:flag|as\s+not\s+(?:a\s+)?scam)|overturn(?:ed)?|false\s+positive|not\s+(?:a\s+)?scam)\b/i.test(messageText(message));
     const classified = await this.classifyAlertReply(message, context, trusted);
     if (!classified) return false;
@@ -3812,7 +3814,7 @@ export class TelegramShieldBot {
     }
 
     if (action === 'explain_event' || action === 'why') {
-      if (!trusted && !await this.isTrustedModerator(message)) {
+      if (!trusted && !await this.isTrustedModerator(message, { requireLiveLookup: true })) {
         await this.sendInteractiveReply(chatId, '⚠️ Event explanations are restricted to configured admins or Telegram chat admins.', this.mainNavKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
         return { handled: true, denied: true };
       }
@@ -4051,7 +4053,7 @@ export class TelegramShieldBot {
     const hasDmContext = DM_REPORT_RE.test(contextText) || Boolean(message.forward_from || message.forward_sender_name || message.forward_from_chat) || /\b(?:impersonat|pretend|fake|unsolicited)\b/i.test(text);
     const hasRequest = DM_SCAM_REQUEST_RE.test(text) || Boolean(wallets.length || domains.length || scamRequest);
     const hasAlias = Boolean(reportedAlias);
-    const trusted = await this.isTrustedModerator(message).catch(() => false);
+    const trusted = await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
     const boundIdentity = Boolean(message.forward_from?.id || message.forward_from?.username || /@\w{3,32}/.test(text));
     const verifiableIndicator = Boolean(wallets.length || domains.length || message.forward_from?.id || message.forward_from?.username);
     let confidence = 35;
@@ -5510,7 +5512,7 @@ export class TelegramShieldBot {
 
   async handleMuteCommand(message) {
     const chatId = message.chat.id;
-    if (!await this.isTrustedModerator(message)) {
+    if (!await this.isTrustedModerator(message, { requireLiveLookup: true })) {
       await this.sendCleanCommandReply(message, '⚠️ /mute is restricted to configured admins or Telegram chat admins.');
       return;
     }
@@ -6630,7 +6632,7 @@ export class TelegramShieldBot {
     if (isCommand(text, 'ban', botUsername)) {
       const { target, text: targetText } = this.resolveCommandTarget(message, 'ban');
       const replyUser = target?.id ? target : message.reply_to_message?.from;
-      if (!await this.isTrustedModerator(message)) {
+      if (!await this.isTrustedModerator(message, { requireLiveLookup: true })) {
         const event = await this.record('ban_rejected_unauthorized', { ...message, from: target }, {
           reason: 'manual /ban rejected because requester is not a configured admin or Telegram chat admin',
           requester: actorFromMessage(message),

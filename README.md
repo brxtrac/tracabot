@@ -523,7 +523,7 @@ After npm publication, package installs also work with `npm install -g tracabot`
 
 ```bash
 TELEGRAM_BOT_TOKEN=your-bot-token
-TRACABOT_ADMINS=123456789,@your_admin_username
+TRACABOT_ADMINS=123456789
 TRACABOT_CONTEXT_GRAPH=tracabot
 TRACABOT_DKG_MODE=openclaw-adapter
 TRACABOT_DKG_READS=true
@@ -646,7 +646,7 @@ npm run test:commands
 
 - Bot does not respond: confirm `TELEGRAM_BOT_TOKEN`, service logs, group privacy settings, and that the bot was invited to the correct group.
 - Bot cannot delete, restrict, ban, or run join challenge enforcement: confirm Telegram admin permissions for deleting messages, restricting users, and banning users.
-- `/ban` says admin required: add your numeric Telegram ID or username to `TRACABOT_ADMINS`, or run the command from a Telegram chat-admin account.
+- `/ban` says admin required: add your numeric Telegram ID to `TRACABOT_ADMINS` (usernames grant no rights), or run the command from a Telegram chat-admin account.
 - DKG evidence is missing: confirm `dkg status`, `DKG_NODE_URL`, `TRACABOT_DKG_MODE=openclaw-adapter`, and any `DKG_AUTH_TOKEN` required by your adapter.
 - Systemd cannot read DKG auth: set `DKG_AUTH_TOKEN` explicitly in `.env` when running TRACaBot as a different Unix user than the DKG daemon.
 - DKG commands hang while `/api/status` works: the local DKG RDF store may be stuck. Stop DKG, move `~/.dkg/store.nq` aside as a backup, restart DKG, then re-subscribe/recreate needed context graphs. Do not delete the backup until you confirm recovery.

@@ -210,7 +210,7 @@ Use a private sandbox group, never a production group first.
 
 1. Create bot with BotFather.
 2. Add token to `.env` as `TELEGRAM_BOT_TOKEN`.
-3. Add your Telegram ID or username to `TRACABOT_ADMINS`.
+3. Add your numeric Telegram ID to `TRACABOT_ADMINS` (usernames grant no rights).
 4. Add bot to sandbox group.
 5. Grant delete/restrict/ban permissions only if testing enforcement.
 6. Start bot:

@@ -4913,11 +4913,35 @@ test('/ban rejects non-admin requesters even when the bot can ban', async () => 
   assert.ok(calls.some((call) => call.method === 'sendMessage' && String(call.payload.text).includes('/ban is restricted')));
 });
 
-test('configured admin usernames match with or without @ and case differences', async () => {
+test('configured admins and owners are matched by numeric ID only, never by username', async () => {
   const { bot } = makeBot({ canBan: true, trustedUserIds: [] });
-  bot.config.adminIds = new Set(['brx86']);
-  assert.equal(bot.isConfiguredAdmin({ id: 86, username: 'BRX86' }), true);
-  assert.equal(bot.isConfiguredAdmin({ id: 87, username: 'not_admin' }), false);
+  // Even if a username slips into the ID sets, it must not match a different account.
+  bot.config.adminIds = new Set(['86', 'alice']);
+  bot.config.botOwnerIds = new Set(['86', 'alice']);
+  bot.config.adminUsernames = new Set(['alice']);
+  assert.equal(bot.isConfiguredAdmin({ id: 86, username: 'whoever' }), true);
+  // Someone who re-registered a configured admin's old @username gains nothing.
+  assert.equal(bot.isConfiguredAdmin({ id: 87, username: 'alice' }), false);
+  assert.equal(bot.isBotOwner({ id: 87, username: 'alice' }), false);
+  assert.equal(await bot.isTrustedModerator({ chat: { id: -100 }, from: { id: 87, username: 'alice' } }), false);
+});
+
+test('a demoted admin still in the admin cache cannot /ban when the live lookup fails', async () => {
+  const { bot, calls } = makeBot({ canBan: true, trustedUserIds: [], chatAdmins: [{ id: 5, username: 'former_admin' }] });
+  await bot.getChatAdmins(-100); // warm the 10-minute cache with the old admin list
+  const realCall = bot.call;
+  bot.call = async (method, payload) => {
+    if (method === 'getChatMember' && payload.user_id === 5) throw new Error('rate limited');
+    if (method === 'getChatAdministrators') throw new Error('rate limited');
+    return realCall(method, payload);
+  };
+  await bot.handleCommand({
+    chat: { id: -100, title: 'demo', type: 'supergroup' },
+    from: { id: 5, username: 'former_admin' },
+    message_id: 70,
+    text: '/ban 123456789 spam'
+  });
+  assert.equal(calls.some((call) => call.method === 'banChatMember'), false);
 });
 
 test('telegram command evidence is bounded before analysis', async () => {
