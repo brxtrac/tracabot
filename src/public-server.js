@@ -636,13 +636,16 @@ export function createPublicServer({
         const fingerprint = createHash('sha256').update(`${body.communityName.toLowerCase()}:${body.contact.toLowerCase()}`).digest('hex');
         const duplicate = store.all().some((event) => event.event_type === 'community_join_requested'
           && event.payload?.request_fingerprint === fingerprint
-          && Date.now() - Date.parse(event.timestamp || '') < 24 * 60 * 60 * 1000);
+          && now() - Date.parse(event.timestamp || '') < 24 * 60 * 60 * 1000);
         if (duplicate) return json(res, 409, { error: 'a matching request was already submitted in the last 24 hours' });
-        const requestId = `join-${fingerprint.slice(0, 16)}`;
+        // Time-qualified so a repeat request after the 24-hour window is stored,
+        // not silently ignored by the store's duplicate-id check.
+        const requestedAt = now();
+        const requestId = `join-${fingerprint.slice(0, 16)}-${requestedAt.toString(36)}`;
         store.append({
           id: requestId,
           event_type: 'community_join_requested',
-          timestamp: new Date().toISOString(),
+          timestamp: new Date(requestedAt).toISOString(),
           local_only: true,
           payload: {
             request_id: requestId,

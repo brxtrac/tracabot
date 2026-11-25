@@ -494,3 +494,32 @@ test('campaign API caches the DKG read, shares concurrent misses, and rate limit
     await close(server);
   }
 });
+
+test('membership request is stored again after the 24-hour window, using the injected clock', async () => {
+  const { store } = makeServer();
+  let clock = Date.parse('2030-01-01T00:00:00.000Z');
+  const server = createPublicServer({ store, config: {}, now: () => clock, autoPromote: false });
+  const base = await listen(server);
+  const apply = () => fetch(`${base}/api/public/join-requests`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ communityName: 'Repeaters', contact: '@repeat_admin', graph: 'tracabot', consent: true })
+  });
+  const stored = () => store.all().filter((event) => event.event_type === 'community_join_requested');
+  try {
+    const first = await apply();
+    assert.equal(first.status, 202);
+    assert.equal(stored()[0].timestamp, '2030-01-01T00:00:00.000Z');
+    clock += 23 * 60 * 60 * 1000;
+    assert.equal((await apply()).status, 409);
+    clock += 2 * 60 * 60 * 1000;
+    const again = await apply();
+    assert.equal(again.status, 202);
+    const body = await again.json();
+    assert.equal(stored().length, 2, 'the repeat request is stored, not silently dropped');
+    assert.ok(stored().some((event) => event.id === body.requestId));
+    assert.notEqual(stored()[0].id, stored()[1].id);
+  } finally {
+    await close(server);
+  }
+});
