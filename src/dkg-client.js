@@ -30,6 +30,9 @@ const ADAPTER_PATHS = [
 ];
 const UAL_RE = /^did:dkg:[^\s<>"']{8,}$/i;
 
+/** Per-message cap on extracted wallets, domains and patterns sent to the DKG. */
+export const MAX_INDICATORS_PER_KIND = 10;
+
 function literal(value) {
   return JSON.stringify(String(value));
 }
@@ -1616,29 +1619,26 @@ export class DkgClient {
     return { verdict: 'insufficient_evidence', trustLayer: 'local_only', confidence: 0, evidence: [] };
   }
 
+  /**
+   * One VALUES-bound query per indicator kind (never one query per indicator), so a
+   * message stuffed with hundreds of domains costs at most one DKG round-trip.
+   */
+  async queryIndicatorEvidence(predicate, values, key) {
+    if (!values.length) return [];
+    const sparql = `SELECT ?g ?s ?indicator ?eventType ?confidence ?localConfidence ?evidence ?chatId ?username ?eventSource ?testMode WHERE { VALUES ?indicator { ${values.map(literal).join(' ')} } GRAPH ?g { ?s <${NS}${predicate}> ?indicator . OPTIONAL { ?s <${NS}eventType> ?eventType . } OPTIONAL { ?s <${NS}confidence> ?confidence . } OPTIONAL { ?s <${NS}localConfidence> ?localConfidence . } OPTIONAL { ?s <${NS}evidence> ?evidence . } OPTIONAL { ?s <${NS}telegramChatId> ?chatId . } OPTIONAL { ?s <${NS}username> ?username . } OPTIONAL { ?s <${NS}source> ?eventSource . } OPTIONAL { ?s <${NS}testMode> ?testMode . } } } LIMIT ${10 * values.length}`;
+    const bindings = await this.queryBindings(sparql, { view: 'verifiable-memory', includeSharedMemory: false });
+    return bindings.map(({ indicator, ...binding }) => ({ [key]: cleanValue(indicator || ''), ...binding, eventId: eventIdFromSource(binding.s), ual: cleanValue(binding.g || '') }));
+  }
+
   async queryRiskIndicators({ username = '', userId = '', aliases = [], text = '' } = {}) {
-    const wallets = extractWallets(text);
-    const domains = extractDomains(text);
-    const patterns = extractPatterns(text);
+    const cap = (items) => [...new Set(items)].slice(0, MAX_INDICATORS_PER_KIND);
+    const wallets = cap(extractWallets(text));
+    const domains = cap(extractDomains(text));
+    const patterns = cap(extractPatterns(text));
     const actorIntel = await this.queryActor({ username, userId, aliases });
-    const walletEvidence = [];
-    for (const wallet of wallets) {
-      const sparql = `SELECT ?g ?s ?eventType ?confidence ?localConfidence ?evidence ?chatId ?username ?eventSource ?testMode WHERE { GRAPH ?g { ?s <${NS}wallet> ${literal(wallet)} . OPTIONAL { ?s <${NS}eventType> ?eventType . } OPTIONAL { ?s <${NS}confidence> ?confidence . } OPTIONAL { ?s <${NS}localConfidence> ?localConfidence . } OPTIONAL { ?s <${NS}evidence> ?evidence . } OPTIONAL { ?s <${NS}telegramChatId> ?chatId . } OPTIONAL { ?s <${NS}username> ?username . } OPTIONAL { ?s <${NS}source> ?eventSource . } OPTIONAL { ?s <${NS}testMode> ?testMode . } } } LIMIT 10`;
-      const bindings = await this.queryBindings(sparql, { view: 'verifiable-memory', includeSharedMemory: false });
-      for (const binding of bindings) walletEvidence.push({ wallet, ...binding, eventId: eventIdFromSource(binding.s), ual: cleanValue(binding.g || '') });
-    }
-    const patternEvidence = [];
-    for (const pattern of patterns) {
-      const sparql = `SELECT ?g ?s ?eventType ?confidence ?localConfidence ?evidence ?chatId ?username ?eventSource ?testMode WHERE { GRAPH ?g { ?s <${NS}scamPattern> ${literal(pattern)} . OPTIONAL { ?s <${NS}eventType> ?eventType . } OPTIONAL { ?s <${NS}confidence> ?confidence . } OPTIONAL { ?s <${NS}localConfidence> ?localConfidence . } OPTIONAL { ?s <${NS}evidence> ?evidence . } OPTIONAL { ?s <${NS}telegramChatId> ?chatId . } OPTIONAL { ?s <${NS}username> ?username . } OPTIONAL { ?s <${NS}source> ?eventSource . } OPTIONAL { ?s <${NS}testMode> ?testMode . } } } LIMIT 10`;
-      const bindings = await this.queryBindings(sparql, { view: 'verifiable-memory', includeSharedMemory: false });
-      for (const binding of bindings) patternEvidence.push({ pattern, ...binding, eventId: eventIdFromSource(binding.s), ual: cleanValue(binding.g || '') });
-    }
-    const domainEvidence = [];
-    for (const domain of domains) {
-      const sparql = `SELECT ?g ?s ?eventType ?confidence ?localConfidence ?evidence ?chatId ?username ?eventSource ?testMode WHERE { GRAPH ?g { ?s <${NS}scamDomain> ${literal(domain)} . OPTIONAL { ?s <${NS}eventType> ?eventType . } OPTIONAL { ?s <${NS}confidence> ?confidence . } OPTIONAL { ?s <${NS}localConfidence> ?localConfidence . } OPTIONAL { ?s <${NS}evidence> ?evidence . } OPTIONAL { ?s <${NS}telegramChatId> ?chatId . } OPTIONAL { ?s <${NS}username> ?username . } OPTIONAL { ?s <${NS}source> ?eventSource . } OPTIONAL { ?s <${NS}testMode> ?testMode . } } } LIMIT 10`;
-      const bindings = await this.queryBindings(sparql, { view: 'verifiable-memory', includeSharedMemory: false });
-      for (const binding of bindings) domainEvidence.push({ domain, ...binding, eventId: eventIdFromSource(binding.s), ual: cleanValue(binding.g || '') });
-    }
+    const walletEvidence = await this.queryIndicatorEvidence('wallet', wallets, 'wallet');
+    const patternEvidence = await this.queryIndicatorEvidence('scamPattern', patterns, 'pattern');
+    const domainEvidence = await this.queryIndicatorEvidence('scamDomain', domains, 'domain');
     const credibleWalletEvidence = uniqueCredibleBindings(walletEvidence, this.config.contextGraph);
     const crediblePatternEvidence = uniqueCredibleBindings(patternEvidence, this.config.contextGraph);
     const credibleDomainEvidence = uniqueCredibleBindings(domainEvidence, this.config.contextGraph);

@@ -8,6 +8,7 @@ import { evaluateEvidence } from '../src/evidence-policy.js';
 import { analyzeMessage } from '../src/scam-analyzer.js';
 import { extractDomains } from '../src/dkg-client.js';
 import { EventStore } from '../src/store.js';
+import { TracabotSkillService } from '../src/skill-service.js';
 
 function makeBot({ canBan, trustedUserIds = [1], analyzer: analyzerOverride = null, dkgIntel = null, adminIds = ['1234'], llm = null, conversational = false, chatAdmins = [], configOverrides = {}, validateUal = null, dkgWriteResult = null }) {
   const calls = [];
@@ -6006,4 +6007,42 @@ test('mention-reply scan of a sticker does not attribute the replier text', asyn
   assert.ok(query, 'risk_query recorded');
   assert.equal(JSON.stringify(query).includes('@tracethembot'), false, 'replier text must not become the target text');
   assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
+});
+
+test('a flood of group messages reuses one skill service and stays inside the DKG lookup budget', async () => {
+  const lowIntel = { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [] };
+  const { bot } = makeBot({ canBan: true, analyzer: analyzeMessage, dkgIntel: lowIntel });
+  let dkgLookups = 0;
+  const original = bot.dkg.queryRiskIndicators.bind(bot.dkg);
+  bot.dkg.queryRiskIndicators = async (query) => {
+    dkgLookups += 1;
+    return original(query);
+  };
+  const realFromEnv = TracabotSkillService.fromEnv;
+  let constructed = 0;
+  TracabotSkillService.fromEnv = () => {
+    constructed += 1;
+    return { decideArtefactAction: async () => null, generateSafeTip: async () => null };
+  };
+  try {
+    const chat = { id: -100, title: 'demo', type: 'supergroup' };
+    const user = { id: 31337, username: 'flooder', is_bot: false };
+    for (let i = 0; i < 100; i += 1) {
+      await bot.handleMessage({ chat, from: user, message_id: 9000 + i, text: `hello friends number ${i}, see you around` });
+    }
+  } finally {
+    TracabotSkillService.fromEnv = realFromEnv;
+  }
+  assert.ok(constructed <= 1, `skill service constructed ${constructed} times`);
+  assert.ok(dkgLookups <= 12, `DKG risk lookups ${dkgLookups} for 100 messages from one user`);
+});
+
+test('observed users are bounded and pruned by age', () => {
+  const { bot } = makeBot({ canBan: true });
+  const chat = { id: -100, type: 'supergroup' };
+  for (let i = 0; i < 25_000; i += 1) bot.rememberUser(chat, { id: i + 1, username: `u${i}` });
+  assert.ok(bot.observedUsers.size <= 20_000);
+  for (const entry of bot.observedUsers.values()) entry.lastSeen = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+  bot.pruneObservedUsers();
+  assert.equal(bot.observedUsers.size, 0);
 });

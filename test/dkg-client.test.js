@@ -1677,3 +1677,28 @@ test('projection graph reads authenticate only the configured curator and promot
   assert.equal(result.evidence[0].authorityClass, 'curator_promotion');
   assert.equal(result.evidence[0].publisherApprovalVerified, false);
 });
+
+test('a message stuffed with 500 domains costs one bounded DKG query per indicator kind', async () => {
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  const queries = [];
+  dkg.queryBindings = async (sparql) => {
+    queries.push(sparql);
+    return [];
+  };
+  const text = Array.from({ length: 500 }, (_, i) => `d${i}.io`).join(' ');
+  const intel = await dkg.queryRiskIndicators({ username: 'spammer', text });
+  const domainQueries = queries.filter((q) => q.includes('scamDomain'));
+  assert.equal(domainQueries.length, 1, 'domains are looked up in one VALUES query');
+  assert.ok((domainQueries[0].match(/"d\d+\.io"/g) || []).length <= 10, 'at most 10 domains per message');
+  assert.ok(intel.domains.length <= 10);
+  assert.ok(queries.length <= 6, `total DKG queries per message stay bounded (${queries.length})`);
+});
+
+test('VALUES-bound indicator results keep the matched indicator on each evidence row', async () => {
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  dkg.queryBindings = async (sparql) => (sparql.includes('<https://tracabot.org/ontology#wallet>') || sparql.includes('wallet> ?indicator')
+    ? [{ g: 'did:dkg:context-graph:tracabot/_verifiable_memory', s: 'https://tracabot.org/ontology#event/w1', indicator: '"0x1111111111111111111111111111111111111111"', eventType: '"fraud_finding"', confidence: '"95"', localConfidence: '"80"', chatId: '"-1001"' }]
+    : []);
+  const intel = await dkg.queryRiskIndicators({ text: 'send to 0x1111111111111111111111111111111111111111' });
+  assert.equal(intel.evidence.some((item) => item.wallet === '0x1111111111111111111111111111111111111111'), true);
+});

@@ -100,6 +100,13 @@ const OBSERVED_CONTEXT_TTL_MS = 24 * 60 * 60 * 1000;
 const MEMBERSHIP_EPISODE_DEDUPE_MS = 2 * 60 * 1000;
 const RECENT_JOIN_RENAME_WINDOW_MS = 30 * 60 * 1000;
 const ADMIN_CACHE_TTL_MS = 10 * 60 * 1000;
+const OBSERVED_USERS_MAX = 20_000;
+const OBSERVED_USER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+// Full DKG risk lookups per user and per chat per minute; beyond that the last
+// result for the user is reused (or local-only analysis runs).
+const ASSESS_BUDGET_PER_USER_PER_MIN = 10;
+const ASSESS_BUDGET_PER_CHAT_PER_MIN = 120;
+const EMPTY_DKG_INTEL = Object.freeze({ riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [], artifactEvidence: [] });
 const OBSERVER_ADVISORY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const SOLVED_JOIN_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const DKG_UAL_RE = /^did:dkg:[^\s<>"']{8,}$/i;
@@ -701,6 +708,8 @@ export class TelegramShieldBot {
     this.groupCapabilityReadSeq = new Map(); // latest-read-wins guard
     this.lastObserverAdvisoryAt = new Map();
     this.observedUsers = new Map();
+    this.assessBuckets = new Map();
+    this.lastDkgIntel = new Map();
     this.chatAdmins = new Map();
     this.joinChallenges = new Map();
     this.joinChallengeTimers = new Map();
@@ -1432,6 +1441,13 @@ export class TelegramShieldBot {
       const existing = this.observedUsers.get(key);
       const firstSeen = existing?.firstSeen || new Date().toISOString();
       const firstIdentity = existing?.firstIdentity || normalizedIdentity(user);
+      // Bounded: evict the oldest-inserted entries before adding a new user. Existing
+      // keys are updated in place so callers iterating the map never revisit them.
+      if (!existing) {
+        while (this.observedUsers.size >= OBSERVED_USERS_MAX) {
+          this.observedUsers.delete(this.observedUsers.keys().next().value);
+        }
+      }
       this.observedUsers.set(key, {
         chat,
         user,
@@ -1442,6 +1458,45 @@ export class TelegramShieldBot {
         lastSeen: new Date().toISOString()
       });
     }
+  }
+
+  /** Drops observed users not seen for OBSERVED_USER_TTL_MS. */
+  pruneObservedUsers(now = Date.now()) {
+    for (const [key, entry] of this.observedUsers) {
+      if (now - Date.parse(entry.lastSeen || 0) > OBSERVED_USER_TTL_MS) this.observedUsers.delete(key);
+    }
+  }
+
+  /** Token bucket: true when a full DKG lookup is allowed for this key now. */
+  takeAssessToken(key, perMinute, now = Date.now()) {
+    const bucket = this.assessBuckets.get(key) || { tokens: perMinute, at: now };
+    bucket.tokens = Math.min(perMinute, bucket.tokens + ((now - bucket.at) / 60_000) * perMinute);
+    bucket.at = now;
+    const allowed = bucket.tokens >= 1;
+    if (allowed) bucket.tokens -= 1;
+    this.assessBuckets.delete(key);
+    while (this.assessBuckets.size >= OBSERVED_USERS_MAX) this.assessBuckets.delete(this.assessBuckets.keys().next().value);
+    this.assessBuckets.set(key, bucket);
+    return allowed;
+  }
+
+  /**
+   * DKG risk intel with a per-user and per-chat budget, so repeated or edited
+   * messages cannot force unbounded lookups against the operator's node.
+   */
+  async budgetedRiskIndicators(message, targetUser, query) {
+    const userKey = `${message.chat?.id || ''}:${targetUser?.id || targetUser?.username || ''}`;
+    const allowed = this.takeAssessToken(`user:${userKey}`, this.config.assessBudgetPerUserPerMinute || ASSESS_BUDGET_PER_USER_PER_MIN)
+      && this.takeAssessToken(`chat:${message.chat?.id || ''}`, this.config.assessBudgetPerChatPerMinute || ASSESS_BUDGET_PER_CHAT_PER_MIN);
+    if (!allowed) {
+      const cached = this.lastDkgIntel.get(userKey);
+      return cached ? { ...cached, evidence: [...(cached.evidence || [])] } : { ...EMPTY_DKG_INTEL, evidence: [] };
+    }
+    const intel = await this.dkg.queryRiskIndicators(query);
+    this.lastDkgIntel.delete(userKey);
+    while (this.lastDkgIntel.size >= OBSERVED_USERS_MAX) this.lastDkgIntel.delete(this.lastDkgIntel.keys().next().value);
+    this.lastDkgIntel.set(userKey, intel);
+    return { ...intel, evidence: [...(intel.evidence || [])] };
   }
 
   adminRenameCopycat(chat, user = {}, adminIds = []) {
@@ -5040,7 +5095,7 @@ export class TelegramShieldBot {
     this.rememberUser(message.chat, targetUser, bounded);
     const aliases = actorAliases(targetUser);
     const campaignFingerprint = matchKnownCampaignFingerprint(targetUser, this.knownCampaignPatterns());
-    const dkgIntel = await this.dkg.queryRiskIndicators({ username: targetUser.username, userId: targetUser.id, aliases, text: bounded });
+    const dkgIntel = await this.budgetedRiskIndicators(message, targetUser, { username: targetUser.username, userId: targetUser.id, aliases, text: bounded });
 
     // Phase 4: Check for prior high-severity admin actions on this actor across communities
     const adminHistory = (typeof this.dkg.queryAdminHistoryForActor === 'function')
@@ -7916,7 +7971,7 @@ export class TelegramShieldBot {
       await this.record('risk_check', message, risk);
 
       // Phase 3: Consult artefact curator (via skill) — now graph-aware (DKG Context Graph prior admin history)
-      const svc = (() => { try { return TracabotSkillService.fromEnv(); } catch { return null; } })();
+      const svc = this.skillServiceOrNull();
       let curatorDecision = null;
       if (!passiveLowRisk && svc) {
         curatorDecision = await svc.decideArtefactAction({
@@ -8794,8 +8849,9 @@ export class TelegramShieldBot {
       console.error(`federation submission flush failed: ${error instanceof Error ? error.message : String(error)}`);
     });
 
-    const svc = (() => { try { return TracabotSkillService.fromEnv(); } catch { return null; } })();
+    const svc = this.skillServiceOrNull();
 
+    this.pruneObservedUsers();
     for (const entry of this.observedUsers.values()) {
       if (this.targetResolutionForObservation(entry)) continue;
       const message = {
@@ -8969,8 +9025,8 @@ export class TelegramShieldBot {
   async generateSafeTip() {
     // Prefer the safe-tips skill for consistency (external agents + bot use the same generator)
     try {
-      const svc = TracabotSkillService.fromEnv();
-      const tip = await svc.generateSafeTip().catch(() => null);
+      const svc = this.skillServiceOrNull();
+      const tip = svc ? await svc.generateSafeTip().catch(() => null) : null;
       if (tip && tip.length > 10 && tip.length < 180) return tip;
     } catch {}
 
