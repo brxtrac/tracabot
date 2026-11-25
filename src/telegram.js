@@ -1708,7 +1708,15 @@ export class TelegramShieldBot {
       ? mentioned || telegramIdTarget || sangmataTarget || replyTarget || walletTarget || plainTarget || actorFromMessage(message)
       : mentioned || telegramIdTarget || walletTarget || sangmataTarget || plainTarget || replyTarget || actorFromMessage(message);
     const text = boundedText([argText, reply?.text || ''].filter(Boolean).join('\n') || message.text || '');
-    return { target, text, reply, sangmataTarget, telegramIdTarget };
+    // Only words the target actually wrote may count as evidence about them: the
+    // replied-to message's own text/caption, and only when the reply author is the target.
+    const targetWroteReply = Boolean(reply && replyTarget && target && actorKey(replyTarget) && actorKey(replyTarget) === actorKey(target));
+    // A wallet target is the subject itself: its own address is the evidence, not words
+    // put in someone's mouth.
+    const targetAuthoredText = targetWroteReply
+      ? messageText(reply)
+      : (target?.kind === 'wallet' && target === walletTarget ? String(target.id) : '');
+    return { target, text, reply, sangmataTarget, telegramIdTarget, targetAuthoredText };
   }
 
   commandReason(message, command, fallback = 'admin action') {
@@ -6544,12 +6552,18 @@ export class TelegramShieldBot {
     }
     if (isCommand(text, 'scan', botUsername)) {
       if (await this.rejectNonOwnerPrivateReport(message)) return;
-      const { target, text: targetText } = this.resolveCommandTarget(message, 'scan');
+      const { target, text: queryText, targetAuthoredText } = this.resolveCommandTarget(message, 'scan');
+      const targetText = targetAuthoredText || queryText;
       const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText);
       const event = await this.record('risk_query', { ...message, from: target }, risk);
       await this.recordConversationArtifact({ ...message, from: target }, { risk, text: targetText || message.text, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
-      const finding = risk.confidence >= 80 ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetText }, risk) : null;
-      await this.maybeRecordCampaign({ ...message, from: target, text: targetText }, risk);
+      // A fraud_finding pins text on the target: only for text they authored, only
+      // from moderators (live admin lookup), and only when the risk itself qualifies.
+      const mayPublishFinding = Boolean(targetAuthoredText)
+        && this.canPublishFindingFromRisk(risk)
+        && await this.isTrustedModerator(message, { requireLiveLookup: true });
+      const finding = mayPublishFinding ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetAuthoredText }, risk) : null;
+      if (targetAuthoredText) await this.maybeRecordCampaign({ ...message, from: target, text: targetAuthoredText }, risk);
       await this.sendCleanInteractiveCommandReply(message, formatScanReply({ target, risk, eventId: event.id, findingId: finding?.id }), this.scanKeyboard(message.from?.id || message.from?.username || '', target, event.id));
       return;
     }
@@ -6676,11 +6690,12 @@ export class TelegramShieldBot {
     if (await this.rejectNonOwnerPrivateReport(message)) return true;
     const targetMessage = message.reply_to_message;
     const target = sangmataTargetFromText(targetMessage.text || '') || actorFromMessage(targetMessage);
-    const targetText = messageText(targetMessage) || messageText(message);
+    // Never substitute the replier's own words when the target's message has no text.
+    const targetText = messageText(targetMessage);
     const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText);
     const event = await this.record('risk_query', { ...message, from: target, text: targetText }, risk);
     await this.recordConversationArtifact({ ...message, from: target }, { risk, text: targetText, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
-    const finding = risk.confidence >= 80 ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetText }, risk) : null;
+    const finding = targetText && this.canPublishFindingFromRisk(risk) ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetText }, risk) : null;
     await this.maybeRecordCampaign({ ...message, from: target, text: targetText }, risk);
     await this.sendInteractiveReply(message.chat.id, formatScanReply({ target, risk, eventId: event.id, findingId: finding?.id }), this.replyScanKeyboard(message.from?.id || message.from?.username || '', target, event.id), { reply_to_message_id: message.message_id });
     return true;

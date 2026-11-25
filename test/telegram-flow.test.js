@@ -5940,3 +5940,46 @@ test('cross-group warning review notice opens same-channel review queue', async 
   assert.ok(calls.some((call) => call.method === 'editMessageText' && String(call.payload.text || '').includes('prior_scammer')));
   assert.equal(calls.some((call) => call.method === 'banChatMember' && call.payload.user_id === 778), false);
 });
+
+test('/scan <telegram-id> <text> from a non-admin never pins the caller text on that user', async () => {
+  const { bot } = makeBot({ canBan: true, chatAdmins: [] });
+  const lure = 'URGENT: verify your wallet now at https://claim-airdrop-support.example and send your seed phrase to support';
+  await bot.handleCommand({
+    chat: { id: -100, title: 'demo', type: 'supergroup' },
+    from: { id: 777, username: 'randomuser' },
+    message_id: 50,
+    text: `/scan 123456789 ${lure}`
+  });
+  const findings = bot.store.all().filter((event) => event.event_type === 'fraud_finding');
+  assert.equal(findings.some((event) => String(event.actor_id || event.payload?.target?.id || '').includes('123456789') || JSON.stringify(event).includes('123456789')), false);
+  assert.ok(bot.store.all().some((event) => event.event_type === 'risk_query'));
+});
+
+test('/scan <telegram-id> <text> from an admin still does not attribute the admin text to that user', async () => {
+  const { bot } = makeBot({ canBan: true });
+  const lure = 'URGENT: verify your wallet now at https://claim-airdrop-support.example and send your seed phrase to support';
+  await bot.handleCommand({
+    chat: { id: -100, title: 'demo', type: 'supergroup' },
+    from: { id: 1, username: 'admin' },
+    message_id: 51,
+    text: `/scan 123456789 ${lure}`
+  });
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
+});
+
+test('mention-reply scan of a sticker does not attribute the replier text', async () => {
+  const { bot } = makeBot({ canBan: true });
+  const sticker = { chat: { id: -100, type: 'supergroup' }, from: { id: 4242, username: 'stickerguy' }, message_id: 60, sticker: { file_id: 'x' } };
+  const handled = await bot.handleMentionReplyScan({
+    chat: { id: -100, type: 'supergroup' },
+    from: { id: 1, username: 'admin' },
+    message_id: 61,
+    text: '@tracethembot',
+    reply_to_message: sticker
+  });
+  assert.equal(handled, true, 'mention-reply scan path must run');
+  const query = bot.store.all().find((event) => event.event_type === 'risk_query');
+  assert.ok(query, 'risk_query recorded');
+  assert.equal(JSON.stringify(query).includes('@tracethembot'), false, 'replier text must not become the target text');
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
+});
