@@ -2728,13 +2728,30 @@ test('memory-card wrong answer is rejected and scoped to challenged user', async
   await bot.handleNewMembers({ chat: group, from: { id: 1, username: 'admin' }, new_chat_members: [user] });
   await bot.handleMessage({ chat: { id: 452, type: 'private' }, from: user, message_id: 1, text: '/start verify_m100_452' });
   const dmPrompt = calls.find((call) => call.method === 'sendMessage' && call.payload.chat_id === 452 && String(call.payload.text).includes('Memory card'))?.payload;
-  const wrong = dmPrompt.reply_markup.inline_keyboard.flat().find((item) => item.callback_data?.includes('join-answer') && item.callback_data.endsWith(':1'));
+  const wrongIndex = (bot.joinChallenges.get('-100:452').memoryCard.answerIndex + 1) % 3;
+  const wrong = dmPrompt.reply_markup.inline_keyboard.flat().find((item) => item.callback_data?.includes('join-answer') && item.callback_data.endsWith(`:${wrongIndex}`));
   await bot.handleCallbackQuery({ id: 'memory-wrong-user', from: { id: 9999, username: 'other' }, message: { chat: { id: 9999, type: 'private' }, message_id: 21 }, data: wrong.callback_data });
   assert.ok(calls.some((call) => call.method === 'answerCallbackQuery' && String(call.payload.text || '').includes('belongs to another user')));
   await bot.handleCallbackQuery({ id: 'memory-wrong', from: user, message: { chat: { id: 452, type: 'private' }, message_id: dmPrompt.message_id || 22 }, data: wrong.callback_data });
   assert.equal(bot.joinChallenges.has('-100:452'), true);
   assert.ok(!calls.some((call) => call.method === 'restrictChatMember' && call.payload.chat_id === -100 && call.payload.user_id === 452 && call.payload.until_date === 0));
   assert.ok(bot.store.all().some((event) => event.event_type === 'join_challenge_bad_attempt' && event.payload.challenge_type === 'memory_card'));
+});
+
+test('memory-card options are shuffled per challenge so the first button is not always correct', () => {
+  const { bot } = makeBot({ canBan: true, configOverrides: { joinChallenge: true } });
+  const positions = [0, 0, 0];
+  let firstButtonWins = 0;
+  const runs = 200;
+  for (let i = 0; i < runs; i += 1) {
+    const card = bot.selectMemoryCardChallenge(-100, { id: 452 });
+    const template = card.options[card.answerIndex];
+    assert.ok(template, 'answer index points at a real option');
+    positions[card.answerIndex] += 1;
+    if (card.answerIndex === 0) firstButtonWins += 1;
+  }
+  for (const count of positions) assert.ok(count > 0, `correct answer must appear in every position: ${positions}`);
+  assert.ok(firstButtonWins / runs < 0.5, `always picking the first button passed ${firstButtonWins}/${runs}`);
 });
 
 test('memory-card text fallback accepts option letters', async () => {
@@ -2748,7 +2765,8 @@ test('memory-card text fallback accepts option letters', async () => {
   const user = { id: 453, username: 'textmem', first_name: 'Text', is_bot: false };
   await bot.handleNewMembers({ chat: group, from: { id: 1, username: 'admin' }, new_chat_members: [user] });
   await bot.handleMessage({ chat: { id: 453, type: 'private' }, from: user, message_id: 1, text: '/start verify_m100_453' });
-  await bot.handleMessage({ chat: { id: 453, type: 'private' }, from: user, message_id: 2, text: 'A' });
+  const letter = 'ABC'[bot.joinChallenges.get('-100:453').memoryCard.answerIndex];
+  await bot.handleMessage({ chat: { id: 453, type: 'private' }, from: user, message_id: 2, text: letter });
   assert.equal(bot.joinChallenges.has('-100:453'), false);
   assert.ok(calls.some((call) => call.method === 'restrictChatMember' && call.payload.chat_id === -100 && call.payload.user_id === 453 && call.payload.until_date === 0));
 });

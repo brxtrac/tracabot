@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import {
   canAutonomouslyEscalate,
   combineRisk,
@@ -6904,14 +6904,18 @@ export class TelegramShieldBot {
     return { ...entry, assetUrl: this.config.joinChallengeAssetUrl };
   }
 
-  selectMemoryCardChallenge(chatId, member = {}) {
+  selectMemoryCardChallenge(_chatId, _member = {}) {
     if (this.config.joinChallengeMode !== 'memory-card') return null;
-    const bucket = Math.floor(Date.now() / Math.max(1, (this.config.joinChallengeTtlSeconds || 60) * 1000));
-    const seed = `${chatId}:${member.id}:${bucket}`;
-    let hash = 0;
-    for (const char of seed) hash = ((hash * 31) + char.charCodeAt(0)) >>> 0;
-    const template = MEMORY_CARD_CHALLENGES[hash % MEMORY_CARD_CHALLENGES.length];
-    return { ...template, options: [...template.options] };
+    // CSPRNG card choice and a per-challenge shuffle: the correct button position is
+    // unpredictable, and the shuffled answer index lives only on this pending challenge.
+    const template = MEMORY_CARD_CHALLENGES[randomInt(MEMORY_CARD_CHALLENGES.length)];
+    const correct = template.options[template.answerIndex];
+    const options = [...template.options];
+    for (let i = options.length - 1; i > 0; i -= 1) {
+      const j = randomInt(i + 1);
+      [options[i], options[j]] = [options[j], options[i]];
+    }
+    return { ...template, options, answerIndex: options.indexOf(correct) };
   }
 
   pendingChallengeFor(message) {
