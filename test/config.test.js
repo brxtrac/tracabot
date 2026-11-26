@@ -395,3 +395,14 @@ test('loadConfig defaults graph projection off and requires explicit chat consen
     DKG_AUTH_TOKEN: 'n'.repeat(32)
   }), /node-operator token/);
 });
+
+test('public campaign read limit and cache window are configurable and bounded', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.publicReadRateLimitPerHour, 600);
+  assert.equal(defaults.publicCampaignCacheMs, 30000);
+  const custom = loadConfig({ TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR: '60', TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS: '60000' });
+  assert.equal(custom.publicReadRateLimitPerHour, 60);
+  assert.equal(custom.publicCampaignCacheMs, 60000);
+  assert.throws(() => loadConfig({ TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR: '0.5' }), /TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR/);
+  assert.throws(() => loadConfig({ TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS: '10' }), /TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS/);
+});

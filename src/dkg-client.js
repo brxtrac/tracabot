@@ -30,6 +30,7 @@ const ADAPTER_PATHS = [
   '/usr/lib/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js'
 ];
 const UAL_RE = /^did:dkg:[^\s<>"']{8,}$/i;
+const SPARQL_IRI_RE = /^[a-z][a-z0-9+.-]*:[^\s<>"{}|\\^`\x00-\x1f\x7f]+$/i;
 
 /** Per-message cap on extracted wallets, domains and patterns sent to the DKG. */
 export const MAX_INDICATORS_PER_KIND = 10;
@@ -1499,8 +1500,12 @@ export class DkgClient {
    */
   async queryPublicCampaigns({ limit = 20 } = {}) {
     const max = Math.min(100, Math.max(1, Number(limit) || 20));
-    const sparql = `
-      SELECT ?g ?s ?confidence ?scamType ?created ?campaignKey ?campaignEventCount ?campaignCommunityCount ?domain ?wallet ?pattern ?communityToken ?actorIdentity ?claimLevel ?evidenceFingerprint WHERE {
+    const view = { view: 'shared-working-memory', includeSharedMemory: false };
+    // Step 1: one row per campaign. Only single-valued fields are joined here,
+    // so multi-valued indicators cannot multiply rows and push campaigns past
+    // the LIMIT.
+    const campaignSparql = `
+      SELECT ?g ?s ?confidence ?scamType ?created ?campaignKey ?campaignEventCount ?campaignCommunityCount ?communityToken ?actorIdentity ?claimLevel ?evidenceFingerprint WHERE {
         GRAPH ?g {
           ?s <${NS}eventType> "fraud_campaign" .
           OPTIONAL { ?s <${NS}confidence> ?confidence . }
@@ -1509,17 +1514,45 @@ export class DkgClient {
           OPTIONAL { ?s <${NS}campaignKey> ?campaignKey . }
           OPTIONAL { ?s <${NS}campaignEventCount> ?campaignEventCount . }
           OPTIONAL { ?s <${NS}campaignCommunityCount> ?campaignCommunityCount . }
-          OPTIONAL { ?s <${NS}scamDomain> ?domain . }
-          OPTIONAL { ?s <${NS}wallet> ?wallet . }
-          OPTIONAL { ?s <${NS}scamPattern> ?pattern . }
           OPTIONAL { ?s <${NS}communityToken> ?communityToken . }
           OPTIONAL { ?s <${NS}actorIdentity> ?actorIdentity . }
           OPTIONAL { ?s <${NS}claimLevel> ?claimLevel . }
           OPTIONAL { ?s <${NS}evidenceFingerprint> ?evidenceFingerprint . }
         }
-      } LIMIT ${max * 20}
+      } ORDER BY DESC(?created) LIMIT ${max * 5}
     `;
-    const rows = await this.queryBindings(sparql, { view: 'shared-working-memory', includeSharedMemory: false });
+    const campaignRows = await this.queryBindings(campaignSparql, view);
+    const iriOf = (value) => cleanValue(value).replace(/^<(.*)>$/, '$1');
+    const subjectOf = (binding) => iriOf(binding.s);
+    const selected = new Map();
+    for (const binding of campaignRows) {
+      const subject = subjectOf(binding);
+      if (selected.size >= max || selected.has(subject) || !SPARQL_IRI_RE.test(subject) || !SPARQL_IRI_RE.test(iriOf(binding.g))) continue;
+      if (!isProductionBindingForContext(binding, this.config.contextGraph) || !eventIdFromSource(binding.s)) continue;
+      const confidence = Math.max(0, Math.min(100, numeric(binding.confidence || '0')));
+      if (confidence < 70 && !['confirmed_scam', 'high_confidence_flag', 'admin_enforcement'].includes(publicClaimLevel(binding.claimLevel))) continue;
+      selected.set(subject, binding);
+    }
+    // Step 2: indicators for the selected campaigns, one row per indicator
+    // (UNION, not OPTIONAL), so the row count is bounded by the write-side cap.
+    // Each subject is bound to its campaign's own graph, so another graph in the
+    // same context cannot attach indicators to someone else's campaign.
+    const indicatorRows = selected.size ? await this.queryBindings(`
+      SELECT ?g ?s ?domain ?wallet ?pattern WHERE {
+        VALUES (?g ?s) { ${[...selected.entries()].map(([subject, binding]) => `(<${iriOf(binding.g)}> <${subject}>)`).join(' ')} }
+        GRAPH ?g {
+          { ?s <${NS}scamDomain> ?domain . } UNION { ?s <${NS}wallet> ?wallet . } UNION { ?s <${NS}scamPattern> ?pattern . }
+        }
+      } LIMIT ${selected.size * 3 * MAX_INDICATORS}
+    `, view) : [];
+    const rows = [...selected.values()];
+    for (const binding of indicatorRows) {
+      const campaign = selected.get(subjectOf(binding));
+      // Defence in depth: never trust an indicator row from another graph, and
+      // never let it overwrite the campaign's own graph.
+      if (!campaign || iriOf(binding.g) !== iriOf(campaign.g)) continue;
+      rows.push({ ...campaign, domain: binding.domain, wallet: binding.wallet, pattern: binding.pattern });
+    }
     const byEvent = new Map();
     for (const binding of rows) {
       if (!isProductionBindingForContext(binding, this.config.contextGraph)) continue;

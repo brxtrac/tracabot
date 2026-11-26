@@ -136,6 +136,22 @@ test('signed creator status reads reject insecure transport and redirects withou
   assert.equal(insecureCalls, 0);
 });
 
+test('creator status read keeps a path prefix in the configured base URL', async () => {
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(String(url));
+    return { ok: false, status: 404, headers: { get: () => null }, async json() { return {}; } };
+  };
+  for (const baseUrl of ['https://host.example/tracabot', 'https://host.example/tracabot/', 'https://host.example']) {
+    await fetchCreatorAttestation({ baseUrl, userId: '4242', publicKey, token: 'creator-read-token-123456', fetchImpl });
+  }
+  assert.deepEqual(urls, [
+    'https://host.example/tracabot/api/creator/attestations/telegram/4242',
+    'https://host.example/tracabot/api/creator/attestations/telegram/4242',
+    'https://host.example/api/creator/attestations/telegram/4242'
+  ]);
+});
+
 test('signed creator status reads expose fresh active, revoked, expired, and not-found states', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tracabot-creator-'));
   const storePath = join(dir, 'attestations.json');

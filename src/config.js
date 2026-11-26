@@ -353,6 +353,11 @@ export function loadConfig(env = process.env) {
   const publicPort = Number(env.TRACABOT_PUBLIC_PORT || 8787);
   const publicRateLimitPerHour = Number(env.TRACABOT_PUBLIC_RATE_LIMIT_PER_HOUR || 30);
   const publicJoinRateLimitPerHour = Number(env.TRACABOT_PUBLIC_JOIN_RATE_LIMIT_PER_HOUR || 5);
+  const publicReadRateLimitPerHour = Number(env.TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR || 600);
+  const publicCampaignCacheMs = Number(env.TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS || 30000);
+  if (!Number.isFinite(publicCampaignCacheMs) || publicCampaignCacheMs < 1000 || publicCampaignCacheMs > 600000) {
+    throw new Error('TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS must be a number from 1000 to 600000');
+  }
   const publicTrustedProxies = String(env.TRACABOT_PUBLIC_TRUSTED_PROXIES || '')
     .split(',')
     .map((value) => value.trim().replace(/^\[|\]$/g, ''))
@@ -385,7 +390,8 @@ export function loadConfig(env = process.env) {
   }
   for (const [name, value] of [
     ['TRACABOT_PUBLIC_RATE_LIMIT_PER_HOUR', publicRateLimitPerHour],
-    ['TRACABOT_PUBLIC_JOIN_RATE_LIMIT_PER_HOUR', publicJoinRateLimitPerHour]
+    ['TRACABOT_PUBLIC_JOIN_RATE_LIMIT_PER_HOUR', publicJoinRateLimitPerHour],
+    ['TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR', publicReadRateLimitPerHour]
   ]) {
     if (!Number.isFinite(value) || value < 1 || value > 10000) throw new Error(`${name} must be a number from 1 to 10000`);
   }
@@ -586,6 +592,8 @@ export function loadConfig(env = process.env) {
     publicReadDkg: parseBoolean(env.TRACABOT_PUBLIC_READ_DKG, true),
     publicRateLimitPerHour,
     publicJoinRateLimitPerHour,
+    publicReadRateLimitPerHour,
+    publicCampaignCacheMs,
     publicTrustedProxies,
     publicMaxBodyBytes,
     communityTokens
