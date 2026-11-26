@@ -96,7 +96,7 @@ export class LlmClient {
 
   async completeHttp({ system, user }) {
     const provider = this.provider();
-    const baseUrl = this.httpBaseUrl().replace(/\/$/, '');
+    const baseUrl = this.httpBaseUrl().replace(/\/+$/, '').replace(/\/v1$/i, '');
     const model = this.modelForProvider();
     try {
       const response = await postJson(`${baseUrl}/v1/chat/completions`, {

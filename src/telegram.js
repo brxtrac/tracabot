@@ -7798,7 +7798,7 @@ export class TelegramShieldBot {
         source: 'prior-community warning ban button',
         idempotencyKey: `warning-ban:${chatId}:${event.id}`
       });
-      await this.editInteractiveMessage(chatId, message.message_id, `${formatBanReply(target, '')}\nDeleted ${enforcement.deleted}/${enforcement.attempted} known messages.\n\nEvidence is being saved to TRACaBot context memory.`, [[button('↩️ Back to queue', callbackData('review-list', requester)), button('✖️ Close', callbackData('close', requester))]], { parse_mode: 'HTML' });
+      await this.editInteractiveMessage(chatId, message.message_id, `${escapeHtml(formatBanReply(target, ''))}\nDeleted ${enforcement.deleted}/${enforcement.attempted} known messages.\n\nEvidence is being saved to TRACaBot context memory.`, [[button('↩️ Back to queue', callbackData('review-list', requester)), button('✖️ Close', callbackData('close', requester))]], { parse_mode: 'HTML' });
       return true;
     }
     return false;

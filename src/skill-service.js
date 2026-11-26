@@ -306,12 +306,15 @@ export class TracabotSkillService {
     const hasAdminSignal = Boolean(input.adminVerified);
 
     // Local fast-path history (always available)
-    const priorReviews = this.store.all().filter(e =>
-      ['review_upheld', 'review_overturned', 'risk_review_needed', 'proactive_cross_group_warning'].includes(e.event_type) &&
-      (String(e.user?.id || '') === String(input.telegramUserId || '') ||
-       String(e.payload?.target?.id || '') === String(input.telegramUserId || '') ||
-       String(e.payload?.target_key || '').includes(String(input.telegramUserId || '')))
-    );
+    const targetUserId = String(input.telegramUserId || '').trim();
+    const priorReviews = targetUserId
+      ? this.store.all().filter(e =>
+          ['review_upheld', 'review_overturned', 'risk_review_needed', 'proactive_cross_group_warning'].includes(e.event_type) &&
+          (String(e.user?.id || '') === targetUserId ||
+           String(e.payload?.target?.id || '') === targetUserId ||
+           String(e.payload?.target_key || '').includes(targetUserId))
+        )
+      : [];
     let hasPriorAdminDecision = priorReviews.some(e => ['review_upheld', 'review_overturned', 'proactive_cross_group_warning'].includes(e.event_type));
 
     // Real Context Graph lookup (the key improvement for intelligent curation)
@@ -421,6 +424,16 @@ export class TracabotSkillService {
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
     const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
+    if (this.config.skillAllowUnauthenticatedWrites === false && !canWriteFromSkill(input, this.config)) {
+      return {
+        tool: 'sort_conversation_artifact',
+        risk,
+        artifactQuality: artifactQuality({ risk, text, adminVerified: false }),
+        writesDkg: false,
+        writeBlocked: true,
+        dkg: null
+      };
+    }
     const adminVerified = writeTokenValid(input, this.config) && Boolean(input.adminVerified || input.verifiedByAdmin);
     const quality = artifactQuality({ risk, text, adminVerified });
     const writeDkg = adminVerified || quality >= 70 || (input.shareLowConfidence === true && quality >= 40);
