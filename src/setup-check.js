@@ -63,6 +63,7 @@ export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versi
   const token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
   if (!nodeVersionSupported(nodeVersion)) errors.push(`Node.js ${REQUIRED_NODE_MAJOR}.${REQUIRED_NODE_MINOR}+ is required.`);
   if (!token) errors.push('TELEGRAM_BOT_TOKEN is required from BotFather.');
+  else if (token === 'your-bot-token') errors.push('TELEGRAM_BOT_TOKEN is still the .env.example placeholder; set your own BotFather HTTP API token.');
   else if (/^\d+$/.test(token)) errors.push('TELEGRAM_BOT_TOKEN is numeric only; use the BotFather HTTP API token, not the bot numeric ID.');
   else if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) warnings.push('TELEGRAM_BOT_TOKEN format is unusual; verify it is the BotFather API token.');
   for (const name of ['TRACABOT_ADMINS', 'TRACABOT_BOT_OWNER_IDS', 'TRACABOT_BOT_OWNER_ID']) {
