@@ -83,6 +83,11 @@ test('quoted .env values parse and old Node is rejected', () => {
   assert.equal(checkSetup(GOOD, { nodeVersion: '20.0.0' }).ok, false);
 });
 
+test('setup check warns that username admins grant no rights', () => {
+  const result = checkSetup({ ...GOOD, TRACABOT_ADMINS: '123456789,@alice' }, { nodeVersion: '22.20.0' });
+  assert.match(result.warnings.join(' '), /TRACABOT_ADMINS contains usernames \(@alice\)/);
+});
+
 test('setup check warns on non-loopback OpenClaw bridge URL and pre-10.1.2 Node baseline when DKG writes are enabled', () => {
   assert.equal(isLoopbackUrl('http://127.0.0.1:18789'), true);
   assert.equal(isLoopbackUrl('http://localhost:18789'), true);

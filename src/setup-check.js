@@ -65,6 +65,10 @@ export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versi
   if (!token) errors.push('TELEGRAM_BOT_TOKEN is required from BotFather.');
   else if (/^\d+$/.test(token)) errors.push('TELEGRAM_BOT_TOKEN is numeric only; use the BotFather HTTP API token, not the bot numeric ID.');
   else if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) warnings.push('TELEGRAM_BOT_TOKEN format is unusual; verify it is the BotFather API token.');
+  for (const name of ['TRACABOT_ADMINS', 'TRACABOT_BOT_OWNER_IDS', 'TRACABOT_BOT_OWNER_ID']) {
+    const usernames = String(env[name] || '').split(',').map((value) => value.trim()).filter((value) => value && !/^\d+$/.test(value));
+    if (usernames.length) warnings.push(`${name} contains usernames (${usernames.join(', ')}); they grant no admin or owner rights because Telegram usernames can be re-registered. Use numeric Telegram user IDs.`);
+  }
   if (!String(env.TRACABOT_ADMINS || '').trim()) warnings.push('TRACABOT_ADMINS is not set; live Telegram group admins still work, but add at least one numeric admin ID for predictable private operations.');
   const dkgWritesEnabled = String(env.TRACABOT_DKG_WRITES || 'true').toLowerCase() !== 'false';
   if (dkgWritesEnabled) {

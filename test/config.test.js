@@ -60,10 +60,15 @@ test('loadConfig parses community scope settings', () => {
   assert.equal(config.policyId, 'strict-v1');
 });
 
-test('loadConfig parses bot owner ids for global trust roots', () => {
-  const config = loadConfig({ TRACABOT_BOT_OWNER_IDS: '1234,@brx' });
+test('loadConfig grants owner/admin authority to numeric IDs only', () => {
+  const config = loadConfig({ TRACABOT_BOT_OWNER_IDS: '1234,@brx', TRACABOT_ADMINS: '42,@alice' });
   assert.equal(config.botOwnerIds.has('1234'), true);
-  assert.equal(config.botOwnerIds.has('brx'), true);
+  assert.equal(config.botOwnerIds.has('brx'), false);
+  assert.equal(config.adminIds.has('42'), true);
+  assert.equal(config.adminIds.has('alice'), false);
+  // Usernames survive only as protected names for impersonation detection.
+  assert.equal(config.adminUsernames.has('alice'), true);
+  assert.equal(config.adminUsernames.has('brx'), true);
 });
 
 test('loadConfig exposes optional Telegram bot username', () => {

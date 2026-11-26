@@ -408,3 +408,15 @@ test('skill service requires strong pseudonym key when DKG writes are enabled', 
   );
   assert.doesNotThrow(() => TracabotSkillService.fromEnv({ TRACABOT_DKG_WRITES: 'false' }));
 });
+
+test('skill write token is checked with a constant-time digest compare', async () => {
+  const service = new TracabotSkillService({ config: { skillWriteToken: 'correct-token-value' }, dkg: {}, store: {} });
+  await assert.rejects(
+    () => service.reviewEvent({ eventId: 'e', decision: 'upheld', writeToken: 'correct-token-valuX' }),
+    /requires authorized write token/,
+  );
+  await assert.rejects(
+    () => service.reviewEvent({ eventId: 'e', decision: 'upheld', writeToken: 'short' }),
+    /requires authorized write token/,
+  );
+});

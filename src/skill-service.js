@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { analyzeMessage } from './scam-analyzer.js';
 import { DkgClient } from './dkg-client.js';
 import { EventStore } from './store.js';
@@ -53,9 +53,15 @@ function commitReceiptId({ artifactKind = '', quality = 0, risk = {}, sourceEven
   return `commit:${randomUUID().slice(0, 8)}:${Buffer.from(basis).toString('base64url').slice(0, 16)}`;
 }
 
+function tokenDigest(value) {
+  return createHash('sha256').update(String(value)).digest();
+}
+
 function writeTokenValid(input = {}, config = {}, env = process.env) {
   const expected = env.TRACABOT_SKILL_WRITE_TOKEN || config.skillWriteToken || '';
-  return Boolean(expected && input.writeToken && String(input.writeToken) === String(expected));
+  if (!expected || !input.writeToken) return false;
+  // Constant-time compare of fixed-length digests, like public-server.js authenticate().
+  return timingSafeEqual(tokenDigest(input.writeToken), tokenDigest(expected));
 }
 
 function canWriteFromSkill(input = {}, config = {}) {
@@ -111,7 +117,7 @@ export class TracabotSkillService {
     const target = targetFromInput(input);
     const text = String(input.text || input.messageText || input.context || '').slice(0, 4096);
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
-    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
+    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...(this.config.adminUsernames || []), ...[...this.config.adminIds].filter((id) => !/^\d+$/.test(id))] }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
     return {
       tool: 'scan_target',
@@ -381,7 +387,7 @@ export class TracabotSkillService {
     const target = targetFromInput(input);
     const text = String(input.text || input.messageText || input.context || '').slice(0, 4096);
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
-    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
+    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...(this.config.adminUsernames || []), ...[...this.config.adminIds].filter((id) => !/^\d+$/.test(id))] }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
     const unsafe = Boolean(risk.is_scam || risk.confidence >= 60 || ['phishing', 'impersonation', 'giveaway', 'investment_scam'].includes(risk.scam_type));
     if (!unsafe) return { tool: 'monitor_chat_event', monitored: false, risk, writesDkg: false };
@@ -422,7 +428,7 @@ export class TracabotSkillService {
     const target = targetFromInput(input);
     const text = String(input.text || input.messageText || input.context || '').slice(0, 4096);
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
-    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
+    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...(this.config.adminUsernames || []), ...[...this.config.adminIds].filter((id) => !/^\d+$/.test(id))] }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
     if (this.config.skillAllowUnauthenticatedWrites === false && !canWriteFromSkill(input, this.config)) {
       return {
