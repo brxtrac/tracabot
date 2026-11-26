@@ -223,7 +223,7 @@ test('public campaign query is not cut off by multi-valued indicators', async ()
     const limit = Number(sparql.match(/LIMIT (\d+)/)[1]);
     const base = (campaign) => ({ g: graph, s: campaign.s, confidence: '95', scamType: 'phishing', created: campaign.created, claimLevel: 'high_confidence_flag' });
     const rows = [];
-    if (/VALUES \?s/.test(sparql)) {
+    if (/VALUES \(\?g \?s\)|VALUES \?s/.test(sparql)) {
       for (const campaign of campaigns.filter((item) => sparql.includes(`<${item.s}>`))) {
         for (const domain of campaign.domains) rows.push({ g: graph, s: campaign.s, domain });
         for (const wallet of campaign.wallets) rows.push({ g: graph, s: campaign.s, wallet });
@@ -262,6 +262,46 @@ test('public campaign query never interpolates an unsafe subject IRI', async () 
   const records = await dkg.queryPublicCampaigns({ limit: 5 });
   assert.equal(records.length, 0);
   assert.equal(queries.length, 1, 'no indicator query is built from an unsafe subject');
+});
+
+test('public campaign indicators come only from the campaign graph itself', async () => {
+  const own = 'did:dkg:context-graph:tracabot/_shared_memory';
+  const foreign = 'did:dkg:context-graph:tracabot/other-publisher';
+  const subject = 'https://tracabot.org/ontology#event/campaign-own';
+  const queries = [];
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  dkg.queryBindings = async (sparql) => {
+    queries.push(sparql);
+    if (/VALUES \(\?g \?s\)|VALUES \?s/.test(sparql)) {
+      // An engine that ignored the graph binding would also return the foreign row.
+      return [
+        { g: own, s: subject, domain: 'own-indicator.example' },
+        { g: foreign, s: subject, domain: 'planted-by-other.example' },
+        { g: foreign, s: subject, wallet: '0x00000000000000000000000000000000000000aa' }
+      ];
+    }
+    return [{ g: own, s: subject, confidence: '95', scamType: 'phishing', created: '2026-11-02T10:00:00.000Z', claimLevel: 'high_confidence_flag' }];
+  };
+  const records = await dkg.queryPublicCampaigns({ limit: 5 });
+  assert.equal(records.length, 1);
+  assert.deepEqual(records[0].indicators.domains, ['own-indicator.example']);
+  assert.deepEqual(records[0].indicators.wallets, []);
+  assert.match(queries[1], /VALUES \(\?g \?s\) \{ \(<did:dkg:context-graph:tracabot\/_shared_memory> <https:\/\/tracabot\.org\/ontology#event\/campaign-own>\) \}/);
+});
+
+test('public campaign query rejects subject or graph IRIs with control bytes', async () => {
+  for (const [s, g] of [
+    ['https://tracabot.org/ontology#event/a\u0001b', 'did:dkg:context-graph:tracabot/_shared_memory'],
+    ['https://tracabot.org/ontology#event/a\u007fb', 'did:dkg:context-graph:tracabot/_shared_memory'],
+    ['https://tracabot.org/ontology#event/ok', 'did:dkg:context-graph:tracabot/_shared_memory\u0000x']
+  ]) {
+    const dkg = new DkgClient({ contextGraph: 'tracabot' });
+    const queries = [];
+    dkg.queryBindings = async (sparql) => { queries.push(sparql); return [{ g, s, confidence: '99' }]; };
+    const records = await dkg.queryPublicCampaigns({ limit: 5 });
+    assert.equal(records.length, 0);
+    assert.equal(queries.length, 1, 'no indicator query is built from an IRI with control bytes');
+  }
 });
 
 function makeAdapterClient({ publishError = null } = {}) {

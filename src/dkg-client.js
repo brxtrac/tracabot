@@ -29,7 +29,7 @@ const ADAPTER_PATHS = [
   '/usr/lib/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js'
 ];
 const UAL_RE = /^did:dkg:[^\s<>"']{8,}$/i;
-const SPARQL_IRI_RE = /^[a-z][a-z0-9+.-]*:[^\s<>"{}|\\^`]+$/i;
+const SPARQL_IRI_RE = /^[a-z][a-z0-9+.-]*:[^\s<>"{}|\\^`\x00-\x1f\x7f]+$/i;
 
 function literal(value) {
   return JSON.stringify(String(value));
@@ -1515,11 +1515,12 @@ export class DkgClient {
       } ORDER BY DESC(?created) LIMIT ${max * 5}
     `;
     const campaignRows = await this.queryBindings(campaignSparql, view);
-    const subjectOf = (binding) => cleanValue(binding.s).replace(/^<(.*)>$/, '$1');
+    const iriOf = (value) => cleanValue(value).replace(/^<(.*)>$/, '$1');
+    const subjectOf = (binding) => iriOf(binding.s);
     const selected = new Map();
     for (const binding of campaignRows) {
       const subject = subjectOf(binding);
-      if (selected.size >= max || selected.has(subject) || !SPARQL_IRI_RE.test(subject)) continue;
+      if (selected.size >= max || selected.has(subject) || !SPARQL_IRI_RE.test(subject) || !SPARQL_IRI_RE.test(iriOf(binding.g))) continue;
       if (!isProductionBindingForContext(binding, this.config.contextGraph) || !eventIdFromSource(binding.s)) continue;
       const confidence = Math.max(0, Math.min(100, numeric(binding.confidence || '0')));
       if (confidence < 70 && !['confirmed_scam', 'high_confidence_flag', 'admin_enforcement'].includes(publicClaimLevel(binding.claimLevel))) continue;
@@ -1527,18 +1528,24 @@ export class DkgClient {
     }
     // Step 2: indicators for the selected campaigns, one row per indicator
     // (UNION, not OPTIONAL), so the row count is bounded by the write-side cap.
+    // Each subject is bound to its campaign's own graph, so another graph in the
+    // same context cannot attach indicators to someone else's campaign.
     const indicatorRows = selected.size ? await this.queryBindings(`
       SELECT ?g ?s ?domain ?wallet ?pattern WHERE {
+        VALUES (?g ?s) { ${[...selected.entries()].map(([subject, binding]) => `(<${iriOf(binding.g)}> <${subject}>)`).join(' ')} }
         GRAPH ?g {
-          VALUES ?s { ${[...selected.keys()].map((subject) => `<${subject}>`).join(' ')} }
           { ?s <${NS}scamDomain> ?domain . } UNION { ?s <${NS}wallet> ?wallet . } UNION { ?s <${NS}scamPattern> ?pattern . }
         }
-      } LIMIT ${selected.size * 3 * MAX_INDICATORS * 2}
+      } LIMIT ${selected.size * 3 * MAX_INDICATORS}
     `, view) : [];
-    const rows = [
-      ...selected.values(),
-      ...indicatorRows.filter((binding) => selected.has(subjectOf(binding))).map((binding) => ({ ...selected.get(subjectOf(binding)), ...binding }))
-    ];
+    const rows = [...selected.values()];
+    for (const binding of indicatorRows) {
+      const campaign = selected.get(subjectOf(binding));
+      // Defence in depth: never trust an indicator row from another graph, and
+      // never let it overwrite the campaign's own graph.
+      if (!campaign || iriOf(binding.g) !== iriOf(campaign.g)) continue;
+      rows.push({ ...campaign, domain: binding.domain, wallet: binding.wallet, pattern: binding.pattern });
+    }
     const byEvent = new Map();
     for (const binding of rows) {
       if (!isProductionBindingForContext(binding, this.config.contextGraph)) continue;
