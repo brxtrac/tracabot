@@ -26,6 +26,25 @@ export function nodeVersionSupported(version = process.versions.node) {
   return Number.isFinite(major) && (major > REQUIRED_NODE_MAJOR || (major === REQUIRED_NODE_MAJOR && minor >= REQUIRED_NODE_MINOR));
 }
 
+export function nodeMeetsDkg1012SecurityBaseline(version = process.versions.node) {
+  const [major, minor = 0, patch = 0] = String(version || '').replace(/^v/, '').split('.').map(Number);
+  if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) return false;
+  if (major === 22) return minor > 23 || (minor === 23 && patch >= 5);
+  if (major === 24) return minor > 22 || (minor === 22 && patch >= 3);
+  if (major === 26) return minor > 13 || (minor === 13 && patch >= 1);
+  return major > 26;
+}
+
+export function isLoopbackUrl(raw = '') {
+  try {
+    const parsed = new URL(String(raw || '').trim());
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '::1' || host === '[::1]' || host === '127.0.0.1' || host.startsWith('127.');
+  } catch {
+    return false;
+  }
+}
+
 export function envFileMode(path = '') {
   try {
     return statSync(path).mode & 0o777;
@@ -47,16 +66,24 @@ export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versi
   else if (/^\d+$/.test(token)) errors.push('TELEGRAM_BOT_TOKEN is numeric only; use the BotFather HTTP API token, not the bot numeric ID.');
   else if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) warnings.push('TELEGRAM_BOT_TOKEN format is unusual; verify it is the BotFather API token.');
   if (!String(env.TRACABOT_ADMINS || '').trim()) warnings.push('TRACABOT_ADMINS is not set; live Telegram group admins still work, but add at least one numeric admin ID for predictable private operations.');
-  if (String(env.TRACABOT_DKG_WRITES || 'true').toLowerCase() !== 'false') {
+  const dkgWritesEnabled = String(env.TRACABOT_DKG_WRITES || 'true').toLowerCase() !== 'false';
+  if (dkgWritesEnabled) {
     const key = String(env.TRACABOT_DKG_PSEUDONYM_KEY || '');
     if (Buffer.byteLength(key, 'utf8') < 32) errors.push('TRACABOT_DKG_PSEUDONYM_KEY must be at least 32 bytes when DKG writes are enabled, or set TRACABOT_DKG_WRITES=false for local-only mode.');
+    if (nodeVersionSupported(nodeVersion) && !nodeMeetsDkg1012SecurityBaseline(nodeVersion)) {
+      warnings.push('Node.js is below the DKG v10.1.2 security baseline (22.23.5, 24.22.3, or 26.13.1); upgrade Node.js before starting a DKG node.');
+    }
     warnings.push('DKG writes are enabled; verify the node, context graph and writer authorization before starting. Fresh installs should start local-only.');
   } else {
     warnings.push('DKG writes are disabled; local protection and reports work with explicitly reduced shared coverage.');
   }
   const provider = String(env.TRACABOT_LLM_PROVIDER || 'auto').toLowerCase();
-  if (provider !== 'off' && !String(env.TRACABOT_LLM_BASE_URL || '').trim() && !['auto', 'openclaw', 'openclaw-auto'].includes(provider)) {
+  const llmBaseUrl = String(env.TRACABOT_LLM_BASE_URL || '').trim();
+  if (provider !== 'off' && !llmBaseUrl && !['auto', 'openclaw', 'openclaw-auto'].includes(provider)) {
     warnings.push('LLM provider is configured without TRACABOT_LLM_BASE_URL; verify the endpoint/model or set TRACABOT_LLM_PROVIDER=off.');
+  }
+  if (['auto', 'openclaw', 'openclaw-auto'].includes(provider) && llmBaseUrl && !isLoopbackUrl(llmBaseUrl)) {
+    warnings.push('TRACABOT_LLM_BASE_URL is non-loopback; DKG v10.1.2 sends its operator token to the OpenClaw bridge only on loopback (localhost, 127.0.0.0/8, or ::1).');
   }
   if (String(env.TRACABOT_GRAPH_PROJECTION || 'false').toLowerCase() === 'true') {
     if (!String(env.TRACABOT_SHARE_CONSENT_CHATS || '').trim()) {

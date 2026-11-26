@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, chmodSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkSetup, nodeVersionSupported, parseEnvText } from '../src/setup-check.js';
+import { checkSetup, isLoopbackUrl, nodeMeetsDkg1012SecurityBaseline, nodeVersionSupported, parseEnvText } from '../src/setup-check.js';
 
 const GOOD = {
   TELEGRAM_BOT_TOKEN: '123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi',
@@ -81,4 +81,40 @@ test('quoted .env values parse and old Node is rejected', () => {
   assert.equal(nodeVersionSupported('22.20.0'), true);
   assert.equal(nodeVersionSupported('24.0.0'), true);
   assert.equal(checkSetup(GOOD, { nodeVersion: '20.0.0' }).ok, false);
+});
+
+test('setup check warns on non-loopback OpenClaw bridge URL and pre-10.1.2 Node baseline when DKG writes are enabled', () => {
+  assert.equal(isLoopbackUrl('http://127.0.0.1:18789'), true);
+  assert.equal(isLoopbackUrl('http://localhost:18789'), true);
+  assert.equal(isLoopbackUrl('http://[::1]:18789'), true);
+  assert.equal(isLoopbackUrl('http://10.0.0.5:18789'), false);
+
+  assert.equal(nodeMeetsDkg1012SecurityBaseline('22.23.4'), false);
+  assert.equal(nodeMeetsDkg1012SecurityBaseline('22.23.5'), true);
+  assert.equal(nodeMeetsDkg1012SecurityBaseline('24.22.3'), true);
+  assert.equal(nodeMeetsDkg1012SecurityBaseline('26.13.1'), true);
+
+  const nonLoopback = checkSetup({
+    ...GOOD,
+    TRACABOT_DKG_WRITES: 'true',
+    TRACABOT_DKG_PSEUDONYM_KEY: 'x'.repeat(32),
+    TRACABOT_LLM_PROVIDER: 'openclaw',
+    TRACABOT_LLM_BASE_URL: 'http://192.168.1.50:18789'
+  }, { nodeVersion: '22.23.1' });
+
+  assert.equal(nonLoopback.ok, true);
+  assert.match(nonLoopback.warnings.join(' '), /loopback/);
+  assert.match(nonLoopback.warnings.join(' '), /10\.1\.2 security baseline/);
+
+  const compliant = checkSetup({
+    ...GOOD,
+    TRACABOT_DKG_WRITES: 'true',
+    TRACABOT_DKG_PSEUDONYM_KEY: 'x'.repeat(32),
+    TRACABOT_LLM_PROVIDER: 'openclaw',
+    TRACABOT_LLM_BASE_URL: 'http://127.0.0.1:18789'
+  }, { nodeVersion: '22.23.5' });
+
+  assert.equal(compliant.ok, true);
+  assert.equal(compliant.warnings.some((item) => item.includes('loopback')), false);
+  assert.equal(compliant.warnings.some((item) => item.includes('10.1.2 security baseline')), false);
 });
