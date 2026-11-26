@@ -134,10 +134,14 @@ and the pinned checkout before running it. For a fully manual path:
 git clone https://github.com/OpenDKG/tracabot.git
 cd tracabot
 npm install
-cp .env.example .env
+[ -e .env ] || (cp .env.example .env && chmod 600 .env)
 chmod 600 .env
 node ./bin/tracabot-setup.js --check .env
 ```
+
+The guarded copy creates `.env` only when it is absent, so re-running these steps on an
+existing installation preserves `.env` byte-for-byte, including `TELEGRAM_BOT_TOKEN`,
+`TRACABOT_ADMINS` and `TRACABOT_DKG_PSEUDONYM_KEY`.
 
 Alternative after npm publication: `npm install -g tracabot`, copy `$(npm root -g)/tracabot/.env.example` into a runtime directory, and run `tracabot`. This repository is still private and has no published package release.
 
@@ -146,8 +150,14 @@ Alternative after npm publication: `npm install -g tracabot`, copy `$(npm root -
 ## Phase 4: Configure the Environment (.env)
 
 ```bash
-cp .env.example .env
+[ -e .env ] || (cp .env.example .env && chmod 600 .env)
+chmod 600 .env
 ```
+
+Never overwrite an existing `.env`: it holds the bot token, the admin IDs and
+`TRACABOT_DKG_PSEUDONYM_KEY`, and replacing it destroys the pseudonym correlation of
+already published records. Edit the existing file in place instead; `chmod 600` keeps
+it readable only by the account that runs the bot.
 
 Now edit `.env`. The following are the **minimum required + strongly recommended** settings for a first working install.
 
