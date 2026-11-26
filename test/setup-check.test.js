@@ -20,6 +20,12 @@ test('setup check accepts a local-only configuration without echoing secrets', (
   assert.equal(JSON.stringify(result).includes(GOOD.TELEGRAM_BOT_TOKEN), false);
 });
 
+test('setup check rejects the .env.example placeholder token as a blocking error', () => {
+  const placeholder = checkSetup({ ...GOOD, TELEGRAM_BOT_TOKEN: 'your-bot-token' }, { nodeVersion: '22.20.0' });
+  assert.equal(placeholder.ok, false);
+  assert.match(placeholder.errors.join(' '), /placeholder/);
+});
+
 test('setup check rejects a numeric bot ID and missing admin', () => {
   const numeric = checkSetup({ ...GOOD, TELEGRAM_BOT_TOKEN: '123456789' }, { nodeVersion: '22.20.0' });
   assert.equal(numeric.ok, false);
