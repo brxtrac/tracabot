@@ -16,6 +16,7 @@ import {
 
 const NS = 'https://tracabot.org/ontology#';
 const DCTERMS_CREATED = 'http://purl.org/dc/terms/created';
+const DCTERMS_CREATOR = 'http://purl.org/dc/terms/creator';
 const MAX_EVIDENCE_ITEMS = 12;
 const MAX_EVIDENCE_LENGTH = 500;
 const MAX_FACT_ID_LENGTH = 80;
@@ -910,7 +911,7 @@ export class DkgClient {
           : []),
         { subject, predicate: `${NS}artifactQuality`, object: literal(event.payload.artifact_quality || 0) },
         { subject, predicate: `${NS}expiresAt`, object: literal(event.payload.expires_at || '') },
-        { subject, predicate: `<${DCTERMS_CREATED}>`, object: literal(event.timestamp) }
+        { subject, predicate: DCTERMS_CREATED, object: literal(event.timestamp) }
       ]
     });
     return { name, subject, layer: 'working-memory' };
@@ -1171,7 +1172,7 @@ export class DkgClient {
     if (!normalizedUserId) return { ok: false, error: 'missing_stable_identity', evidence: [] };
     if (!this.config.dkgPseudonymKey) return { ok: false, error: 'pseudonym_key_not_configured', evidence: [] };
     const identity = pseudonym(this.pseudonymKey, 'telegram-user', normalizedUserId);
-    const sparql = `SELECT ?g ?s ?eventType ?claimId ?claimRevision ?claimState ?authorityClass ?curatorIssuer ?claimLevel ?confidence ?adminVerified ?source ?provenance ?created ?communityToken ?targetEventId ?sourceEventId ?evidenceRootId ?targetIdentity ?actorIdentity ?evidenceFingerprint ?testMode ?creator ?observedAction ?inferredFinding ?expiresAt WHERE { GRAPH ?g {
+    const sparql = `SELECT ?g ?s ?eventType ?claimId ?claimRevision ?claimState ?authorityClass ?curatorIssuer ?claimLevel ?confidence ?adminVerified ?source ?provenance ?created ?communityToken ?targetEventId ?sourceEventId ?evidenceRootId ?targetIdentity ?actorIdentity ?evidenceFingerprint ?testMode ?creator ?creatorUri ?creatorPrefixed ?observedAction ?inferredFinding ?expiresAt WHERE { GRAPH ?g {
       { ?s <${NS}actorIdentity> ${literal(identity)} . }
       UNION
       { ?s <${NS}targetIdentity> ${literal(identity)} . }
@@ -1195,7 +1196,8 @@ export class DkgClient {
       OPTIONAL { ?s <${NS}actorIdentity> ?actorIdentity . }
       OPTIONAL { ?s <${NS}evidenceFingerprint> ?evidenceFingerprint . }
       OPTIONAL { ?s <${NS}testMode> ?testMode . }
-      OPTIONAL { ?s <dcterms:creator> ?creator . }
+      OPTIONAL { ?s <${DCTERMS_CREATOR}> ?creatorUri . }
+      OPTIONAL { ?s <dcterms:creator> ?creatorPrefixed . }
       OPTIONAL { ?s <${NS}observedAction> ?observedAction . }
       OPTIONAL { ?s <${NS}inferredFinding> ?inferredFinding . }
       OPTIONAL { ?s <${NS}expiresAt> ?expiresAt . }
@@ -1227,7 +1229,7 @@ export class DkgClient {
           if (cleanValue(binding.testMode).toLowerCase() === 'true') continue;
           if (cleanValue(binding.source) === 'test-command-loop') continue;
           if (curatorBound) {
-            if (cleanValue(binding.creator) !== expectedIssuer) continue;
+            if (cleanValue(binding.creator || binding.creatorUri || binding.creatorPrefixed) !== expectedIssuer) continue;
             if (cleanValue(binding.curatorIssuer) !== expectedIssuer) continue;
             if (cleanValue(binding.authorityClass) !== 'curator_promotion') continue;
             if (!cleanValue(binding.claimId)) continue;

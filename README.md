@@ -97,7 +97,7 @@ The original `tracabot` Context Graph is public and remains queryable as Shared 
 
 ### Querying promoted records through MCP
 
-The installed DKG MCP server (`@origintrail-official/dkg-mcp`, version matching DKG 10.0.23) exposes `dkg_list_context_graphs` and `dkg_query`. `dkg_query` takes `projectId` (the context graph id), `view: "shared-working-memory"`, and raw SPARQL; known prefixes are auto-prepended. The resolved graph id and view are authoritative, so a `GRAPH ?g` pattern is constrained to that graph. This is a read path through the operator's own DKG node: another host needs its own node/subscription to see the same public SWM data, and a private local Working Memory is never returned by an SWM view.
+The installed DKG MCP server (`@origintrail-official/dkg-mcp`, DKG `>= 10.0.23`, current `10.1.2`) exposes `dkg_list_context_graphs` and `dkg_query`. `dkg_query` takes `projectId` (the context graph id), `view: "shared-working-memory"`, and raw SPARQL; known prefixes are auto-prepended. The resolved graph id and view are authoritative, so a `GRAPH ?g` pattern is constrained to that graph. This is a read path through the operator's own DKG node: another host needs its own node/subscription to see the same public SWM data, and a private local Working Memory is never returned by an SWM view. When running DKG `10.1.2+` with OpenClaw, keep the OpenClaw bridge on loopback (`127.0.0.1` / `localhost` / `::1`) and Node.js at `22.23.5`, `24.22.3`, or `26.13.1`+.
 
 Example audit query for curator-promoted records:
 
