@@ -8,6 +8,7 @@ import {
   COMMUNITY_EVIDENCE_SCHEMA,
   banEvidenceRecord,
   banWithdrawalRecord,
+  campaignEvidenceRecord,
   enqueueCommunityEvidence,
   formatCommunityCheck,
   projectCommunityEvidence,
@@ -494,4 +495,53 @@ test('test-scoped projections are marked for final-selector exclusion', async ()
   enqueueCommunityEvidence({ store, record, config: CONFIG });
   await projectCommunityEvidence({ store, dkg, config: { ...CONFIG, testMode: true }, now: Date.now() + 1000 });
   assert.equal(writes[0].payload.test_mode, true);
+});
+
+test('campaignEvidenceRecord validates exact_stable_id domain/wallet projections and rejects invalid formats', () => {
+  const validCampaign = campaignEvidenceRecord({
+    campaignKey: 'domain:www.drop-scam.example',
+    indicatorType: 'domain',
+    indicatorValue: 'www.drop-scam.example',
+    status: 'confirmed_campaign',
+    confidence: 92,
+    scamType: 'coordinated_campaign',
+    exactHostnames: ['www.drop-scam.example'],
+    wallets: ['T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb'],
+    patterns: ['coordinated-scam-campaign'],
+    independentRootCount: 2,
+    adminVerifiedCount: 1,
+    evidenceRootIds: ['root-1', 'root-2'],
+    affectedCommunityIds: ['-1001'],
+    reasons: ['2 distinct accounts promoted www.drop-scam.example'],
+    firstSeenAt: '2026-12-01T10:00:00.000Z'
+  }, { config: CONFIG });
+  assert.ok(validCampaign);
+  assert.equal(validCampaign.subject.type, 'domain');
+  assert.equal(validCampaign.subject.exact, 'www.drop-scam.example');
+  assert.equal(validCampaign.subject.identity_certainty, 'exact_stable_id');
+  assert.deepEqual(validateGraphProjection(validCampaign, { expectedIssuer: CONFIG.graphProjectionIssuer }), { ok: true, errors: [] });
+
+  const validWalletProjection = {
+    ...validCampaign,
+    claim_id: 'claim_111122223333444455556666',
+    subject: {
+      type: 'wallet',
+      exact: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
+      attributable: true,
+      identity_certainty: 'exact_stable_id'
+    }
+  };
+  assert.deepEqual(validateGraphProjection(validWalletProjection, { expectedIssuer: CONFIG.graphProjectionIssuer }), { ok: true, errors: [] });
+
+  const invalidWallet = {
+    ...validWalletProjection,
+    subject: { ...validWalletProjection.subject, exact: 'not-a-wallet' }
+  };
+  assert.equal(validateGraphProjection(invalidWallet, { expectedIssuer: CONFIG.graphProjectionIssuer }).ok, false);
+
+  const invalidDomain = {
+    ...validCampaign,
+    subject: { ...validCampaign.subject, exact: 'https://bad-host.example/path' }
+  };
+  assert.equal(validateGraphProjection(invalidDomain, { expectedIssuer: CONFIG.graphProjectionIssuer }).ok, false);
 });

@@ -406,3 +406,36 @@ test('public campaign read limit and cache window are configurable and bounded',
   assert.throws(() => loadConfig({ TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR: '0.5' }), /TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR/);
   assert.throws(() => loadConfig({ TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS: '10' }), /TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS/);
 });
+
+test('loadConfig defaults autonomous campaign enforcement off and parses valid overrides', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.autonomousCampaignAutoBan, false);
+  assert.deepEqual(defaults.autonomousAutoBanChats, []);
+  assert.equal(defaults.autonomousAutoDelete, true);
+  assert.equal(defaults.campaignMinWaveActors, 2);
+  assert.equal(defaults.campaignWaveWindowHours, 24);
+  assert.equal(defaults.campaignAutoBanMinConfidence, 85);
+  assert.deepEqual(defaults.campaignSafeDomains, []);
+
+  const configured = loadConfig({
+    TRACABOT_AUTONOMOUS_CAMPAIGN_AUTO_BAN: 'true',
+    TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS: '-100111, -100222',
+    TRACABOT_AUTONOMOUS_AUTO_DELETE: 'false',
+    TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS: '3',
+    TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS: '48',
+    TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE: '90',
+    TRACABOT_CAMPAIGN_SAFE_DOMAINS: 'safe.example, another.example'
+  });
+  assert.equal(configured.autonomousCampaignAutoBan, true);
+  assert.deepEqual(configured.autonomousAutoBanChats, ['-100111', '-100222']);
+  assert.equal(configured.autonomousAutoDelete, false);
+  assert.equal(configured.campaignMinWaveActors, 3);
+  assert.equal(configured.campaignWaveWindowHours, 48);
+  assert.equal(configured.campaignAutoBanMinConfidence, 90);
+  assert.deepEqual(configured.campaignSafeDomains, ['safe.example', 'another.example']);
+
+  assert.throws(() => loadConfig({ TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS: 'bad-chat-id' }), /TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS/);
+  assert.throws(() => loadConfig({ TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS: '1' }), /TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS/);
+  assert.throws(() => loadConfig({ TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS: '0' }), /TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS/);
+  assert.throws(() => loadConfig({ TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE: '65' }), /TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE/);
+});

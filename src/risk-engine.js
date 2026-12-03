@@ -27,7 +27,7 @@ function hasDkgEvidence(dkgIntel = {}) {
 
 function hasStrongLocalPattern(analysis = {}) {
   const evidence = (analysis.evidence || []).join('\n');
-  if (/changed identity after joining|resembles configured admin|Investment-profit testimonial lure|High-confidence gambling bonus promotion/i.test(evidence)) return true;
+  if (/changed identity after joining|resembles configured admin|Investment-profit testimonial lure|High-confidence gambling bonus promotion|Crypto funds-recovery scam lure|Trading-bot\/forex solicitation lure|Explicit seed-phrase or private-key solicitation/i.test(evidence)) return true;
   if (/Active watchlist entry/i.test(evidence)) return true;
   if (/Suspicious link or claim-link pattern/i.test(evidence) && /Crypto lure terms|Impersonation indicators|Suspicious request to move help\/support into DMs/i.test(evidence)) return true;
   return false;
@@ -81,6 +81,9 @@ export function combineRisk({ analysis, dkgIntel, threshold = 85 }) {
     patterns: dkgIntel?.patterns || [],
     dkg_backed: dkgBacked,
     strong_local_pattern: strongLocalPattern,
+    concrete_signal_count: Number(analysis.concrete_signal_count || 0),
+    warning_context: Boolean(analysis.warning_context),
+    template_fingerprint: analysis.template_fingerprint || '',
     community_verified_flag: highConfidence ? 'auto-publish-high-confidence' : ''
   };
 }

@@ -54,6 +54,19 @@ import {
 } from './community-evidence.js';
 import { resolveReviewTarget } from './review-target.js';
 import {
+  CAMPAIGN_DETECTOR_VERSION,
+  buildSuite1CampaignAdvisory,
+  detectCampaignClusters,
+  extractCampaignIndicators,
+  matchMessageToCampaigns,
+  normalizeExactHostname,
+  publicTelegramTargetRef
+} from './campaign-detector.js';
+import {
+  AUTO_BAN_POLICY_VERSION,
+  evaluateAutonomousEnforcement
+} from './auto-ban-policy.js';
+import {
   GROUP_MODE_ADMIN,
   GROUP_MODE_OBSERVER,
   groupCapabilityStatusLabel,
@@ -67,6 +80,12 @@ export const CAMPAIGN_POLICIES = Object.freeze([
     label: 'BC GAME',
     patterns: Object.freeze([...DEFAULT_KNOWN_CAMPAIGN_PATTERNS]),
     rule: 'Ban only with an exact Telegram ID trusted prior admin-ban OR an independently confirmed campaign (admin bans from at least two communities) with a shared domain or wallet. Name alone never bans. Overturned decisions are protected.'
+  }),
+  Object.freeze({
+    id: 'autonomous_scam_campaigns',
+    label: 'Autonomous Scam & Campaign Auto-Ban',
+    patterns: Object.freeze([]),
+    rule: 'Ban and clean up active scam messages or coordinated multi-account waves only with corroborated concrete indicators (multi-account exact domain/wallet/t.me target wave, admin-upheld review, or corroborated cross-community/DKG campaign). Display name, model output, single native ban, and warning/quoted context never auto-ban. Overturned decisions are protected.'
   })
 ]);
 
@@ -750,6 +769,7 @@ export class TelegramShieldBot {
     this.skillService = null;
     this.seenChats = new Map();
     this.observedUserMessages = new Map();
+    this.campaignIntelCache = new Map();
     this.pollingFailureCount = 0;
     this.lastPollingErrorLogAt = 0;
   }
@@ -898,14 +918,17 @@ export class TelegramShieldBot {
     return { attempted: ids.length, deleted, failed };
   }
 
-  async enforceConfirmedScam(chatId, target = {}, sourceMessageIds = [], effectPrefix = '', { joinProtection = false } = {}) {
+  async enforceConfirmedScam(chatId, target = {}, sourceMessageIds = [], effectPrefix = '', { joinProtection = false, autonomousEnforcement = false, deleteMessages = true } = {}) {
     if (!target?.id) return { banned: false, reason: 'missing_target_id', attempted: 0, deleted: 0, failed: 0 };
     if (target.is_bot === true || String(target.id) === String(await this.getBotId().catch(() => ''))) {
       return { banned: false, reason: 'protected_bot', attempted: 0, deleted: 0, failed: 0 };
     }
+    if (this.isBotOwner(target)) {
+      return { banned: false, reason: 'protected_owner', attempted: 0, deleted: 0, failed: 0 };
+    }
     let protectedAdmin;
     try {
-      protectedAdmin = await this.isTelegramChatAdmin(chatId, target.id, { throwOnFailure: true });
+      protectedAdmin = await this.isTelegramChatAdmin(chatId, target.id, { throwOnFailure: true, requireLiveLookup: autonomousEnforcement });
     } catch {
       return { banned: false, reason: 'admin_lookup_failed', attempted: 0, deleted: 0, failed: 0 };
     }
@@ -915,8 +938,8 @@ export class TelegramShieldBot {
     if (!await this.hasBanRights(chatId)) {
       return { banned: false, reason: 'missing_ban_rights', attempted: 0, deleted: 0, failed: 0 };
     }
-    if (joinProtection && this.joinAutoRemovalPaused(chatId)) {
-      return { banned: false, reason: 'join_auto_removal_paused', attempted: 0, deleted: 0, failed: 0 };
+    if ((joinProtection || autonomousEnforcement) && this.joinAutoRemovalPaused(chatId)) {
+      return { banned: false, reason: joinProtection ? 'join_auto_removal_paused' : 'autonomous_enforcement_paused', attempted: 0, deleted: 0, failed: 0 };
     }
     if (effectPrefix) {
       await this.callEffect('banChatMember', { chat_id: chatId, user_id: target.id }, `${effectPrefix}:ban`);
@@ -924,7 +947,9 @@ export class TelegramShieldBot {
       await this.ban(chatId, target.id);
     }
     this.store.incrementMetric?.('confirmed_scam_bans');
-    const deleted = await this.deleteKnownUserMessages(chatId, target.id, sourceMessageIds, effectPrefix);
+    const deleted = deleteMessages
+      ? await this.deleteKnownUserMessages(chatId, target.id, sourceMessageIds, effectPrefix)
+      : { attempted: 0, deleted: 0, failed: 0 };
     this.store.incrementMetric?.('message_delete_attempts', deleted.attempted);
     this.store.incrementMetric?.('messages_deleted', deleted.deleted);
     this.store.incrementMetric?.('message_delete_failures', deleted.failed);
@@ -1642,7 +1667,8 @@ export class TelegramShieldBot {
   }
 
   activeCampaignPolicy(chatId, target) {
-    return CAMPAIGN_POLICIES.find((policy) => this.chatCampaignPolicyEnabled(chatId, policy.id)
+    return CAMPAIGN_POLICIES.find((policy) => policy.patterns.length > 0
+      && this.chatCampaignPolicyEnabled(chatId, policy.id)
       && matchKnownCampaignFingerprint(target, policy.patterns));
   }
 
@@ -1653,13 +1679,17 @@ export class TelegramShieldBot {
       ...CAMPAIGN_POLICIES.map((policy) => `${policy.label}: ${this.chatCampaignPolicyEnabled(chatId, policy.id) ? 'added (on)' : 'not added (off)'}\n${policy.rule}`),
       '',
       `Global campaign enforcement: ${this.config.knownCampaignAutoBan === false ? 'disabled' : 'enabled'}.`,
+      `Global autonomous scam & campaign auto-ban: ${this.config.autonomousCampaignAutoBan ? 'enabled' : 'opt-in per chat (off globally)'}.`,
       'Explicit opt-in per chat. Only actual chat admins can add/remove policies. Enforcement also requires bot admin and ban permission.'
     ].join('\n');
   }
 
   campaignSettingsKeyboard(requesterId, chatId) {
     return [
-      ...CAMPAIGN_POLICIES.map((policy) => [button(`${this.chatCampaignPolicyEnabled(chatId, policy.id) ? 'Remove' : 'Add'} ${policy.label}`, callbackData('campaign-policy-set', requesterId, policy.id, this.chatCampaignPolicyEnabled(chatId, policy.id) ? 'off' : 'on'))]),
+      ...CAMPAIGN_POLICIES.map((policy) => {
+        const wirePolicyId = policy.id === 'autonomous_scam_campaigns' ? 'auto_scam' : policy.id;
+        return [button(`${this.chatCampaignPolicyEnabled(chatId, policy.id) ? 'Remove' : 'Add'} ${policy.label}`, callbackData('campaign-policy-set', requesterId, wirePolicyId, this.chatCampaignPolicyEnabled(chatId, policy.id) ? 'off' : 'on'))];
+      }),
       [button('Settings', callbackData('settings', requesterId))]
     ];
   }
@@ -2957,10 +2987,22 @@ export class TelegramShieldBot {
 
   async maybeRecordCampaign(message, risk) {
     if (risk.report_decision && risk.report_decision !== 'accepted') return null;
-    const campaigns = this.campaignSummary(24 * 60 * 60 * 1000).filter((campaign) => !this.store.all().some((event) => event.event_type === 'fraud_campaign' && event.payload?.campaign_key === campaign.key));
+    const priorCampaignEvents = this.store.all().filter((event) => event.event_type === 'fraud_campaign');
+    const campaigns = this.campaignSummary(24 * 60 * 60 * 1000).filter((campaign) => {
+      const prior = priorCampaignEvents.filter((event) => event.payload?.campaign_key === campaign.key);
+      if (!prior.length) return true;
+      const latest = prior.at(-1);
+      const prevCommunities = new Set(latest?.payload?.affected_community_ids || []).size;
+      const prevRoots = new Set(latest?.payload?.evidence_root_ids || latest?.payload?.related_event_ids || []).size;
+      const currentRoots = (campaign.events || []).length;
+      return (campaign.affectedCommunities?.length || 0) > prevCommunities
+        || currentRoots >= prevRoots + 2;
+    });
     const campaign = campaigns[0];
     if (!campaign) return null;
+    const campaignAdditions = this.campaignPayloadFields(campaign);
     return this.record('fraud_campaign', message, {
+      ...campaignAdditions,
       scam_type: risk.scam_type || 'campaign',
       confidence: Math.max(85, risk.confidence || 0),
       local_confidence: risk.local_confidence || risk.confidence || 0,
@@ -2987,7 +3029,24 @@ export class TelegramShieldBot {
   formatCampaigns() {
     const campaigns = this.campaignSummary(7 * 24 * 60 * 60 * 1000).slice(0, 6);
     const challengeFailures = this.challengeFailureSummary(7 * 24 * 60 * 60 * 1000).slice(0, 6);
-    if (!campaigns.length && !challengeFailures.length) return '🧬 Campaign signals\n\nNo repeated scam waves found in recent local memory.';
+    const knownKeys = new Set(campaigns.map((campaign) => campaign.key));
+    const autonomousClusters = detectCampaignClusters({
+      events: this.store.all(),
+      observedMessages: typeof this.store.recentObservedMessages === 'function'
+        ? this.store.recentObservedMessages({ since: Date.now() - 7 * 24 * 60 * 60 * 1000, limit: 400 })
+        : [],
+      waveWindowMs: Number(this.config.campaignWaveWindowHours || 24) * 60 * 60 * 1000,
+      minWaveActors: Math.max(2, Number(this.config.campaignMinWaveActors || 2)),
+      safeDomains: this.config.campaignSafeDomains,
+      ownBotUsername: this.config.telegramBotUsername
+    }).filter((cluster) => (
+      cluster.status === 'confirmed_campaign'
+      && !knownKeys.has(cluster.campaignKey)
+      && !knownKeys.has(cluster.publicCampaignKey)
+    )).slice(0, 4);
+    if (!campaigns.length && !challengeFailures.length && !autonomousClusters.length) {
+      return '🧬 Campaign signals\n\nNo repeated scam waves found in recent local memory.';
+    }
     const describeKey = (key = '') => {
       const [type, value = ''] = String(key).split(/:(.*)/s).filter(Boolean);
       const clean = value.replace(/\s+/g, ' ').trim();
@@ -2998,6 +3057,15 @@ export class TelegramShieldBot {
       if (type === 'alias') return `Repeated join alias: ${clean}`;
       if (type === 'target') return 'Repeated join challenge failures';
       return clean || key;
+    };
+    const describeCluster = (cluster) => {
+      if (cluster.indicatorType === 'domain') {
+        return `Confirmed domain wave: ${cluster.exactHostnames?.[0] || cluster.publicCampaignKey}`;
+      }
+      if (cluster.indicatorType === 'wallet') {
+        return `Confirmed wallet wave: ${cluster.indicatorValue.slice(0, 10)}…${cluster.indicatorValue.slice(-6)}`;
+      }
+      return `Confirmed ${cluster.indicatorType} campaign: ${cluster.publicCampaignKey}`;
     };
     const details = (item) => {
       const bits = [];
@@ -3014,6 +3082,10 @@ export class TelegramShieldBot {
       'Repeated patterns seen in recent local memory. Event receipts are hidden here to keep this readable.',
       '',
       ...campaigns.map((campaign) => [`• ${describeKey(campaign.key)} (${plural(campaign.events.length, 'event')})`, details(campaign)].filter(Boolean).join('\n')),
+      ...autonomousClusters.map((cluster) => [
+        `• ${describeCluster(cluster)} (${plural(cluster.distinctActorCount, 'account')}, ${cluster.confidence}% confidence)`,
+        cluster.patterns?.length ? `  tactics: ${cluster.patterns.slice(0, 2).map((p) => String(p).replace(/[_-]/g, ' ')).join(', ')}` : ''
+      ].filter(Boolean).join('\n')),
       ...challengeFailures.map((signal) => [`• ${describeKey(signal.key)} (${plural(signal.events.length, 'event')})`, details(signal)].filter(Boolean).join('\n'))
     ].join('\n');
   }
@@ -3315,6 +3387,499 @@ export class TelegramShieldBot {
       })
       .catch((error) => console.error(`Ban evidence background work failed for ${target?.id || target?.username || 'target'}: ${error instanceof Error ? error.message : String(error)}`));
     return event;
+  }
+
+  isAutonomousEnforcementEnabled(chatId = '') {
+    const key = String(chatId || '');
+    const rawAllowlist = this.config.autonomousAutoBanChats;
+    const allowlist = rawAllowlist instanceof Set
+      ? [...rawAllowlist].map(String).filter(Boolean)
+      : Array.isArray(rawAllowlist)
+        ? rawAllowlist.map(String).filter(Boolean)
+        : [];
+    if (allowlist.length && key && !allowlist.includes(key)) {
+      return false;
+    }
+    if (this.config.autonomousCampaignAutoBan === true) return true;
+    return this.chatCampaignPolicyEnabled(chatId, 'autonomous_scam_campaigns');
+  }
+
+  campaignPayloadFields(campaign = {}) {
+    const exactHostnames = [...new Set((campaign.domains || []).map((domain) => normalizeExactHostname(domain)).filter(Boolean))].slice(0, 15);
+    const wallets = Array.isArray(campaign.wallets) ? campaign.wallets : [];
+    const patterns = Array.isArray(campaign.patterns) ? campaign.patterns : [];
+    const indicatorType = exactHostnames.length
+      ? 'domain'
+      : wallets.length
+        ? 'wallet'
+        : patterns.length
+          ? 'pattern'
+          : 'other';
+    const communityCount = (campaign.affectedCommunities || []).length;
+    const rootCount = (campaign.evidenceRoots || campaign.events || []).length;
+    return {
+      exact_hostnames: exactHostnames,
+      campaign_indicator_type: indicatorType,
+      campaign_actor_count: Math.max((campaign.targets || []).length, 0),
+      campaign_status: communityCount >= 2 && rootCount >= 2 ? 'confirmed_campaign' : 'suspected_campaign'
+    };
+  }
+
+  async queryCachedCampaignIndicators(chatId = '', indicators = {}) {
+    if (!this.dkg || typeof this.dkg.queryCampaignIndicators !== 'function') return [];
+    const domains = [...new Set((indicators.exactHostnames || indicators.domains || []).filter(Boolean))].slice(0, 5);
+    const wallets = [...new Set((indicators.wallets || []).filter(Boolean))].slice(0, 5);
+    if (!domains.length && !wallets.length) return [];
+
+    const now = Date.now();
+    const cacheKey = `${domains.slice().sort().join(',')}|${wallets.slice().sort().join(',')}`;
+    const cached = this.campaignIntelCache.get(cacheKey);
+    if (cached && now - cached.timestamp < 60_000) {
+      this.campaignIntelCache.delete(cacheKey);
+      this.campaignIntelCache.set(cacheKey, cached);
+      return cached.campaigns;
+    }
+    if (!this.takeAssessToken(`campaign:${chatId || 'global'}`, this.config.assessBudgetPerChatPerMinute || 12, now)) {
+      return cached?.campaigns || [];
+    }
+    try {
+      const response = await this.dkg.queryCampaignIndicators({ domains, wallets });
+      const campaigns = response?.ok && Array.isArray(response.campaigns) ? response.campaigns : [];
+      if (this.campaignIntelCache.size >= 200) {
+        this.campaignIntelCache.delete(this.campaignIntelCache.keys().next().value);
+      }
+      this.campaignIntelCache.set(cacheKey, { timestamp: now, campaigns });
+      return campaigns;
+    } catch {
+      return [];
+    }
+  }
+
+  async detectActiveCampaigns({ chatId = '', text = '', target = {}, risk = {}, messageId = '', messageDate = 0 } = {}) {
+    const now = Date.now();
+    const indicators = extractCampaignIndicators({
+      text,
+      target,
+      risk,
+      safeDomains: this.config.campaignSafeDomains,
+      ownBotUsername: this.config.telegramBotUsername
+    });
+    const dkgCampaigns = await this.queryCachedCampaignIndicators(chatId, indicators);
+    const waveWindowHours = Number(this.config.campaignWaveWindowHours || 24);
+    const waveWindowMs = waveWindowHours * 60 * 60 * 1000;
+    const minWaveActors = Math.max(2, Number(this.config.campaignMinWaveActors || 2));
+    const observed = typeof this.store.recentObservedMessages === 'function'
+      ? this.store.recentObservedMessages({ since: now - waveWindowMs, limit: 400 })
+      : [];
+    const targetIdStr = String(target?.id || '');
+    const msgIdNum = Number(messageId || 0) || 0;
+    const hasCurrentObserved = observed.some((row) => (
+      String(row.chat_id || '') === String(chatId || '')
+      && String(row.user_id || '') === targetIdStr
+      && (msgIdNum ? Number(row.message_id || 0) === msgIdNum : row.text === text)
+    ));
+    const observedMessages = !hasCurrentObserved && text && targetIdStr
+      ? [
+          ...observed,
+          {
+            chat_id: String(chatId || ''),
+            user_id: targetIdStr,
+            message_id: msgIdNum,
+            text,
+            caption: '',
+            message_date: messageDate ? Number(messageDate) * 1000 : now,
+            observed_at: now
+          }
+        ]
+      : observed;
+
+    const allEvents = this.store.all();
+    const creatorCampaigns = allEvents
+      .filter((event) => event.event_type === 'creator_attestation' && (event.payload?.signature_verified === true || event.payload?.verified === true))
+      .map((event) => ({
+        attestationId: event.payload?.attestation_id || event.id,
+        verified: true,
+        signatureVerified: true,
+        exactHostnames: event.payload?.exact_hostnames || event.payload?.domains || [],
+        domains: event.payload?.domains || [],
+        wallets: event.payload?.wallets || [],
+        patterns: event.payload?.patterns || [],
+        communityId: event.payload?.community_id || '',
+        scamType: event.payload?.scam_type || '',
+        issuedAt: event.timestamp
+      }));
+
+    const clusters = detectCampaignClusters({
+      events: allEvents,
+      observedMessages,
+      dkgCampaigns,
+      creatorCampaigns,
+      now,
+      windowMs: 7 * 24 * 60 * 60 * 1000,
+      waveWindowMs,
+      minWaveActors,
+      safeDomains: this.config.campaignSafeDomains,
+      ownBotUsername: this.config.telegramBotUsername
+    });
+
+    const match = matchMessageToCampaigns({
+      text,
+      target,
+      risk,
+      clusters,
+      safeDomains: this.config.campaignSafeDomains,
+      ownBotUsername: this.config.telegramBotUsername
+    });
+
+    return { indicators, clusters, match };
+  }
+
+  async performConfirmedAutonomousBan(chatId, target = {}, sourceMessageIds = [], effectPrefix = '', deleteMessages = true) {
+    try {
+      return await this.enforceConfirmedScam(chatId, target, sourceMessageIds, effectPrefix, {
+        autonomousEnforcement: true,
+        deleteMessages
+      });
+    } catch {
+      return { banned: false, reason: 'ban_api_failed', attempted: 0, deleted: 0, failed: 0 };
+    }
+  }
+
+  async sweepConfirmedWaveParticipants(triggerMessage, decision, cluster, effectiveRisk, triggeringTarget) {
+    const chatId = triggerMessage?.chat?.id;
+    if (!chatId || !cluster?.waveParticipants?.length) return [];
+    const results = [];
+    const waveWindowMs = Number(this.config.campaignWaveWindowHours || 24) * 60 * 60 * 1000;
+    const sinceMs = Date.now() - waveWindowMs;
+    const alreadyBannedIds = new Set(
+      this.store.all()
+        .filter((event) => (
+          event.event_type === 'ban_executed'
+          && sameChat(event.chat?.id, chatId)
+          && Date.parse(event.timestamp || '') >= sinceMs
+          && !this.autoBanOverturned(event.id)
+        ))
+        .map((event) => String(event.payload?.target?.id || event.user?.id || ''))
+        .filter(Boolean)
+    );
+    const candidates = cluster.waveParticipants
+      .filter((participant) => (
+        String(participant.chatId) === String(chatId)
+        && participant.userId
+        && String(participant.userId) !== String(triggeringTarget?.id || '')
+        && !alreadyBannedIds.has(String(participant.userId))
+      ))
+      .slice(0, 5);
+
+    for (const participant of candidates) {
+      const targetUser = {
+        id: /^\d+$/.test(String(participant.userId)) ? Number(participant.userId) : String(participant.userId)
+      };
+      const observed = this.observedUsers.get(String(participant.userId));
+      if (observed?.username) targetUser.username = observed.username;
+      if (observed?.first_name) targetUser.first_name = observed.first_name;
+      if (this.localProtectionOverride(targetUser, chatId)?.overturned) continue;
+      if (this.isBotOwner(targetUser)) continue;
+      const effectKey = `autonomous-wave:${chatId}:${participant.userId}:${(decision.campaignKey || 'wave').slice(0, 16)}`;
+      const msgIds = decision.deleteMessages && participant.messageId ? [participant.messageId] : [];
+      const enforcement = await this.performConfirmedAutonomousBan(chatId, targetUser, msgIds, effectKey, decision.deleteMessages);
+      if (enforcement?.banned) {
+        await this.recordBanEvidenceInBackground(
+          { ...triggerMessage, from: targetUser, message_id: participant.messageId || triggerMessage.message_id },
+          targetUser,
+          { ...effectiveRisk, target: targetUser, target_key: String(participant.userId) },
+          decision.summary,
+          {
+            source: decision.source,
+            observedFrom: 'tracabot_campaign_protection',
+            adminVerified: false,
+            reasonProvided: true,
+            performedBy: { kind: 'autonomous_policy', policy_version: decision.policyVersion, campaign_key: decision.campaignKey || '' },
+            repliedMessageId: participant.messageId || '',
+            repliedMessageDeleted: enforcement.deleted > 0,
+            deletedMessageCount: enforcement.deleted || 0,
+            deleteAttemptCount: enforcement.attempted || 0,
+            idempotencyKey: effectKey
+          }
+        );
+      }
+      results.push({ userId: participant.userId, ...enforcement });
+    }
+    return results;
+  }
+
+  async executeAutonomousEnforcement(message, target = {}, risk = {}, { findingProvenance = 'target_authored', policy = null } = {}) {
+    const chatId = message.chat?.id;
+    if (!chatId || !this.isAutonomousEnforcementEnabled(chatId)) {
+      return { handled: false, action: 'observe', risk, recordedScamDetection: false };
+    }
+    const fullText = messageText(message);
+    const chatPolicy = policy || this.chatPolicy(chatId);
+    const quickIndicators = extractCampaignIndicators({
+      text: fullText,
+      target,
+      risk,
+      safeDomains: this.config.campaignSafeDomains,
+      ownBotUsername: this.config.telegramBotUsername
+    });
+
+    if (
+      Number(risk?.confidence || 0) < chatPolicy.warnThreshold
+      && !quickIndicators.campaignKeys.length
+      && !quickIndicators.templateFingerprint
+    ) {
+      return { handled: false, action: 'observe', risk, recordedScamDetection: false };
+    }
+
+    const { match } = await this.detectActiveCampaigns({
+      chatId,
+      text: fullText,
+      target,
+      risk,
+      messageId: message.message_id,
+      messageDate: message.date
+    });
+
+    const activeCluster = match.confirmedMatch || match.bestMatch;
+    let effectiveRisk = quickIndicators.warningContext
+      ? risk
+      : {
+          ...risk,
+          domains: [...new Set([...(risk.domains || []), ...quickIndicators.exactHostnames])],
+          wallets: [...new Set([...(risk.wallets || []), ...quickIndicators.wallets])],
+          telegram_targets: [...new Set([...(risk.telegram_targets || []), ...quickIndicators.telegramTargets])]
+        };
+    if (activeCluster && !quickIndicators.warningContext) {
+      const confirmed = match.confirmedMatch;
+      effectiveRisk = {
+        ...effectiveRisk,
+        ...(confirmed ? {
+          confidence: Math.max(Number(effectiveRisk.confidence || 0), Number(confirmed.confidence || 0)),
+          scam_type: (effectiveRisk.scam_type && effectiveRisk.scam_type !== 'none' && effectiveRisk.scam_type !== 'other') ? effectiveRisk.scam_type : (confirmed.scamType || 'coordinated_campaign'),
+          patterns: [...new Set([...(effectiveRisk.patterns || []), ...(confirmed.patterns || []), 'coordinated-scam-campaign'])]
+        } : {}),
+        domains: [...new Set([...(effectiveRisk.domains || []), ...(activeCluster.exactHostnames || [])])],
+        wallets: [...new Set([...(effectiveRisk.wallets || []), ...(activeCluster.wallets || [])])],
+        campaign_key: activeCluster.campaignKey,
+        public_campaign_key: activeCluster.publicCampaignKey,
+        campaign_status: activeCluster.status,
+        campaign_actor_count: activeCluster.distinctActorCount,
+        campaign_indicator_type: activeCluster.indicatorType,
+        exact_hostnames: activeCluster.exactHostnames || [],
+        evidence: [...new Set([...(effectiveRisk.evidence || []), ...(activeCluster.reasons || [])])]
+      };
+    }
+
+    const paused = this.joinAutoRemovalPaused(chatId);
+    const targetIsOwner = this.isBotOwner(target);
+    const localOverride = Boolean(this.localProtectionOverride(target, chatId)?.overturned);
+    let targetIsAdmin = false;
+    let adminLookupOk = true;
+    if (
+      target?.id
+      && /^\d{4,24}$/.test(String(target.id))
+      && target.is_bot !== true
+      && !targetIsOwner
+      && !paused
+      && !localOverride
+      && !quickIndicators.warningContext
+    ) {
+      try {
+        targetIsAdmin = await this.isTelegramChatAdmin(chatId, target.id, { throwOnFailure: true, requireLiveLookup: true });
+      } catch {
+        adminLookupOk = false;
+      }
+    }
+
+    const canBan = await this.hasBanRights(chatId).catch(() => false);
+    const canDelete = await this.hasDeleteRights(chatId).catch(() => false);
+
+    const decision = evaluateAutonomousEnforcement({
+      target,
+      text: fullText,
+      risk: effectiveRisk,
+      campaignMatch: match,
+      chatId,
+      policy: {
+        enabled: true,
+        allowedChatIds: [...(this.config.autonomousAutoBanChats || [])],
+        paused,
+        targetIsOwner,
+        adminLookupOk,
+        targetIsAdmin,
+        localOverride,
+        findingProvenance,
+        llmOnly: Boolean(effectiveRisk?.ai_generated && Number(effectiveRisk?.concrete_signal_count || 0) === 0),
+        campaignAutoBanMinConfidence: this.config.campaignAutoBanMinConfidence,
+        banThreshold: this.config.banThreshold,
+        restrictThreshold: this.config.restrictThreshold,
+        actionThreshold: this.config.actionThreshold,
+        minWaveActors: this.config.campaignMinWaveActors,
+        canBan,
+        canDelete,
+        autoDelete: this.config.autonomousAutoDelete !== false && this.config.autoDelete !== false,
+        autoRestrict: this.config.autoRestrict !== false,
+        allowActiveScamAutoBan: this.config.autoBan !== false
+      }
+    });
+
+    const skipRecordReasons = new Set([
+      'protected_admin',
+      'protected_owner',
+      'protected_bot',
+      'local_overturn_or_false_positive',
+      'warning_or_quoted_context'
+    ]);
+    if (activeCluster && !quickIndicators.warningContext && !skipRecordReasons.has(decision.reason)) {
+      const priorDetected = this.store.all().filter((event) => (
+        event.event_type === 'autonomous_campaign_detected'
+        && String(event.chat?.id || '') === String(chatId)
+        && event.payload?.campaign_key === activeCluster.campaignKey
+      )).at(-1);
+      const escalated = !priorDetected
+        || (priorDetected.payload?.campaign_status !== 'confirmed_campaign' && activeCluster.status === 'confirmed_campaign')
+        || Number(activeCluster.distinctActorCount || 0) > Number(priorDetected.payload?.campaign_actor_count || 0);
+      if (escalated) {
+        const advisory = buildSuite1CampaignAdvisory(activeCluster, { config: this.config });
+        await this.record('autonomous_campaign_detected', message, {
+          campaign_key: activeCluster.campaignKey,
+          public_campaign_key: activeCluster.publicCampaignKey,
+          campaign_status: activeCluster.status,
+          campaign_indicator_type: activeCluster.indicatorType,
+          campaign_actor_count: activeCluster.distinctActorCount,
+          exact_hostnames: activeCluster.exactHostnames || [],
+          wallets: activeCluster.wallets || [],
+          patterns: activeCluster.patterns || [],
+          confidence: activeCluster.confidence,
+          evidence_root_ids: activeCluster.evidenceRootIds || [],
+          reasons: activeCluster.reasons || [],
+          suite1_advisory: advisory,
+          local_only: true,
+          public_visibility: 'local'
+        }, { writeDkg: false });
+      }
+    }
+
+    let recordedScamDetection = false;
+    if (effectiveRisk.confidence >= chatPolicy.warnThreshold && !quickIndicators.warningContext && !skipRecordReasons.has(decision.reason)) {
+      await this.record('scam_detection', message, effectiveRisk);
+      await this.recordChannelObservation(message, effectiveRisk);
+      await this.maybeRecordCampaign(message, effectiveRisk);
+      recordedScamDetection = true;
+    }
+
+    const suppressReasons = new Set([
+      'enforcement_paused_by_admin',
+      'admin_lookup_failed',
+      'protected_admin',
+      'protected_owner',
+      'protected_bot',
+      'local_overturn_or_false_positive',
+      'warning_or_quoted_context',
+      'model_only_not_allowed'
+    ]);
+    if (suppressReasons.has(decision.reason)) {
+      if (['enforcement_paused_by_admin', 'admin_lookup_failed', 'model_only_not_allowed'].includes(decision.reason)
+        && effectiveRisk.confidence >= chatPolicy.warnThreshold) {
+        await this.record('risk_review_needed', { ...message, from: target }, {
+          ...effectiveRisk,
+          target,
+          target_key: targetKey(target),
+          autonomous_decision_reason: decision.reason,
+          policy_version: decision.policyVersion,
+          campaign_key: decision.campaignKey || '',
+          reason: decision.summary
+        }, { writeDkg: false });
+      }
+      return { handled: true, action: decision.action, decision, risk: effectiveRisk, recordedScamDetection };
+    }
+
+    if (decision.action === 'ban') {
+      const effectKey = `autonomous-ban:${chatId}:${target.id}:${decision.campaignKey ? decision.campaignKey.slice(0, 16) : (message.message_id || Date.now())}`;
+      const msgIds = decision.deleteMessages && message.message_id ? [message.message_id] : [];
+      const enforcement = await this.performConfirmedAutonomousBan(chatId, target, msgIds, effectKey, decision.deleteMessages);
+      if (enforcement.banned) {
+        await this.recordBanEvidenceInBackground(message, target, effectiveRisk, decision.summary, {
+          source: decision.source,
+          observedFrom: 'tracabot_campaign_protection',
+          adminVerified: false,
+          reasonProvided: true,
+          performedBy: { kind: 'autonomous_policy', policy_version: decision.policyVersion, campaign_key: decision.campaignKey || '' },
+          repliedMessageId: message.message_id || '',
+          repliedMessageDeleted: enforcement.deleted > 0,
+          deletedMessageCount: enforcement.deleted || 0,
+          deleteAttemptCount: enforcement.attempted || 0,
+          idempotencyKey: effectKey
+        });
+        if (decision.triggerWaveSweep && match.confirmedMatch?.waveParticipants?.length) {
+          await this.sweepConfirmedWaveParticipants(message, decision, match.confirmedMatch, effectiveRisk, target);
+        }
+        return { handled: true, action: 'ban', decision, enforcement, risk: effectiveRisk, recordedScamDetection };
+      }
+      if (decision.deleteMessages && canDelete && message.message_id && enforcement.reason === 'missing_ban_rights') {
+        await this.deleteMessage(chatId, message.message_id).catch(() => null);
+      }
+      await this.record('risk_review_needed', { ...message, from: target }, {
+        ...effectiveRisk,
+        target,
+        target_key: targetKey(target),
+        autonomous_decision_reason: enforcement.reason || 'ban_blocked',
+        policy_version: decision.policyVersion,
+        campaign_key: decision.campaignKey || '',
+        reason: decision.summary
+      }, { writeDkg: false });
+      return { handled: true, action: 'flag', decision, enforcement, risk: effectiveRisk, recordedScamDetection };
+    }
+
+    if (decision.action === 'restrict_and_review') {
+      let deleted = false;
+      if (decision.deleteMessages && message.message_id) {
+        deleted = await this.deleteMessage(chatId, message.message_id).then(() => true).catch(() => false);
+      }
+      const restricted = await this.muteMember(chatId, target.id).then(() => true).catch(() => false);
+      if (restricted) {
+        await this.record('restrict_executed', { ...message, from: target }, {
+          ...effectiveRisk,
+          target,
+          target_key: targetKey(target),
+          source: 'tracabot_campaign_protection',
+          policy_version: decision.policyVersion,
+          campaign_key: decision.campaignKey || '',
+          replied_message_deleted: deleted,
+          reason: decision.summary
+        }, { writeDkg: false });
+      }
+      await this.record('risk_review_needed', { ...message, from: target }, {
+        ...effectiveRisk,
+        target,
+        target_key: targetKey(target),
+        autonomous_decision_reason: decision.reason,
+        policy_version: decision.policyVersion,
+        campaign_key: decision.campaignKey || '',
+        reason: decision.summary
+      }, { writeDkg: false });
+      return { handled: true, action: decision.action, decision, risk: effectiveRisk, recordedScamDetection };
+    }
+
+    if (decision.action === 'delete_and_review') {
+      let deleted = false;
+      if (decision.deleteMessages && message.message_id) {
+        deleted = await this.deleteMessage(chatId, message.message_id).then(() => true).catch(() => false);
+      }
+      await this.record('risk_review_needed', { ...message, from: target }, {
+        ...effectiveRisk,
+        target,
+        target_key: targetKey(target),
+        autonomous_decision_reason: decision.reason,
+        policy_version: decision.policyVersion,
+        campaign_key: decision.campaignKey || '',
+        replied_message_deleted: deleted,
+        reason: decision.summary
+      }, { writeDkg: false });
+      return { handled: true, action: decision.action, decision, risk: effectiveRisk, recordedScamDetection };
+    }
+
+    return { handled: false, action: decision.action, decision, risk: effectiveRisk, recordedScamDetection };
   }
 
   canPublishFindingFromRisk(risk = {}) {
@@ -5797,7 +6362,10 @@ export class TelegramShieldBot {
   isAutomaticJoinBan(event = {}) {
     return event.event_type === 'ban_executed'
       && (event.payload?.source === 'silent_join_protection'
-        || event.payload?.enforcement_observed_from === 'tracabot_join_protection');
+        || event.payload?.source === 'autonomous_campaign_auto_ban'
+        || event.payload?.source === 'corroborated_scam_auto_ban'
+        || event.payload?.enforcement_observed_from === 'tracabot_join_protection'
+        || event.payload?.enforcement_observed_from === 'tracabot_campaign_protection');
   }
 
   autoBanOverturned(banId = '') {
@@ -5909,6 +6477,7 @@ export class TelegramShieldBot {
       lines.push(`• ${group.title || group.id} — ${state}`);
       lines.push(`  Mode: ${capabilities ? groupCapabilityStatusLabel(capabilities) : '⚠️ Degraded / permission lookup unavailable'}`);
       lines.push(`  Auto-remove config: ${policyEnabled ? (chatAllowed ? 'on for this group' : 'off for this group') : 'off'}; trusted layers: ${trustedLayers}`);
+      lines.push(`  Autonomous campaign auto-ban: ${this.isAutonomousEnforcementEnabled(group.id) ? (paused ? 'paused by admin' : 'opt-in enabled') : 'off'}`);
       lines.push(`  Bot rights: restrict/ban ${capabilities?.canRestrictMembers ? '✅' : '❌'}, delete ${capabilities?.canDeleteMessages ? '✅' : '❌'}; pause is separate from unban`);
       lines.push(`  Coverage: ban feed ${coverage.banCapture === 'live_chat_member' ? 'live admin' : (coverage.banCapture === 'unknown' ? 'unknown/degraded' : 'none')}; joins ${coverage.joins === 'live_chat_member_and_service' ? 'live chat_member + service messages' : (coverage.joins === 'service_messages_only' ? 'service messages only (partial)' : (coverage.joins === 'unknown' ? 'unknown/degraded' : 'none'))}`);
       lines.push(`  Messages: ${capabilities?.ordinaryMessageVisibility === 'all' ? 'all group messages' : capabilities?.ordinaryMessageVisibility === 'broader_delivery_unverified' ? 'broader delivery configured; effective coverage unverified (leave/re-add may be required)' : capabilities?.ordinaryMessageVisibility === 'limited' ? 'privacy-limited visibility' : capabilities?.ordinaryMessageVisibility === 'none' ? 'none (bot removed)' : 'unknown'}; history: never available`);
@@ -7523,7 +8092,7 @@ export class TelegramShieldBot {
         return true;
       }
       if (parsed.action === 'campaign-policy-set') {
-        const policyId = parsed.parts[1];
+        const policyId = parsed.parts[1] === 'auto_scam' ? 'autonomous_scam_campaigns' : parsed.parts[1];
         const value = parsed.parts[2];
         if (!CAMPAIGN_POLICIES.some((policy) => policy.id === policyId) || !['on', 'off'].includes(value)) {
           await this.answerCallback(query.id, 'Unknown campaign policy or setting');
@@ -8022,9 +8591,15 @@ export class TelegramShieldBot {
     const user = actorFromMessage(message);
     const policy = this.chatPolicy(message.chat?.id);
     const risk = await this.assess({ ...message, text: fullMessageText }, user, fullMessageText, { authoredByTarget: true });
-    const passiveLowRisk = !this.isDirectlyAddressed(message) && risk.confidence < policy.warnThreshold;
-    if (risk.confidence < policy.actionThreshold) {
-      await this.record('risk_check', message, risk);
+    let autonomous = null;
+    if (this.isAutonomousEnforcementEnabled(message.chat?.id)) {
+      autonomous = await this.executeAutonomousEnforcement(message, user, risk, { findingProvenance: 'target_authored', policy });
+      if (autonomous.handled) return;
+    }
+    const effectiveRisk = autonomous?.risk || risk;
+    const passiveLowRisk = !this.isDirectlyAddressed(message) && effectiveRisk.confidence < policy.warnThreshold;
+    if (effectiveRisk.confidence < policy.actionThreshold) {
+      await this.record('risk_check', message, effectiveRisk);
 
       // Phase 3: Consult artefact curator (via skill) — now graph-aware (DKG Context Graph prior admin history)
       const svc = this.skillServiceOrNull();
@@ -8039,7 +8614,7 @@ export class TelegramShieldBot {
       }
 
       if (!passiveLowRisk) await this.recordConversationArtifact(message, {
-        risk,
+        risk: effectiveRisk,
         text: message.text,
         artifactKind: 'tactic_candidate',
         conversationRole: 'observer'
@@ -8048,27 +8623,27 @@ export class TelegramShieldBot {
       // If the (now graph-aware) curator recommends admin review for this low-confidence artefact, queue it
       if (curatorDecision && curatorDecision.recommendation === 'queue_for_admin_review') {
         await this.record('risk_review_needed', message, {
-          ...risk,
+          ...effectiveRisk,
           artifact_kind: 'tactic_candidate',
           curator_recommendation: curatorDecision.recommendation,
           curator_reasoning: curatorDecision.reasoning,
           graph_history: curatorDecision.graph_history || null,
           recommended_action: 'admin_review',
-          evidence: [...(risk.evidence || []), 'artefact curator (graph-aware) recommended admin review']
+          evidence: [...(effectiveRisk.evidence || []), 'artefact curator (graph-aware) recommended admin review']
         }, { writeDkg: false });
       }
 
-      await this.recordBenignConversationFlow(message, risk);
+      await this.recordBenignConversationFlow(message, effectiveRisk);
       if (passiveLowRisk) return;
     }
-    if (risk.confidence >= policy.warnThreshold) {
-      await this.record('scam_detection', message, risk);
-      await this.recordChannelObservation(message, risk);
-      await this.maybeRecordCampaign(message, risk);
+    if (!autonomous?.recordedScamDetection && effectiveRisk.confidence >= policy.warnThreshold) {
+      await this.record('scam_detection', message, effectiveRisk);
+      await this.recordChannelObservation(message, effectiveRisk);
+      await this.maybeRecordCampaign(message, effectiveRisk);
     }
-      if (risk.confidence >= policy.restrictThreshold) {
-        if (await this.maybeAutoBanConfirmedActor(message, user, risk)) return;
-        await this.applyRiskAction(message, risk, { findingProvenance: 'target_authored' });
+      if (effectiveRisk.confidence >= policy.restrictThreshold) {
+        if (await this.maybeAutoBanConfirmedActor(message, user, effectiveRisk)) return;
+        await this.applyRiskAction(message, effectiveRisk, { findingProvenance: 'target_authored' });
       return;
     }
   }

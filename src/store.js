@@ -95,6 +95,7 @@ export class EventStore {
         message_date INTEGER,
         PRIMARY KEY (chat_id, user_id, message_id)
       ) STRICT;
+      CREATE INDEX IF NOT EXISTS observed_messages_chat_date ON observed_messages(chat_id, message_date);
       CREATE TABLE IF NOT EXISTS cooldowns (
         cooldown_key TEXT PRIMARY KEY,
         status TEXT NOT NULL,
@@ -1264,6 +1265,44 @@ export class EventStore {
       caption: String(row.caption || ''),
       has_media: Number(row.has_media) === 1,
       message_date: Number(row.message_date),
+      observed_at: row.observed_at
+    }));
+  }
+
+  recentObservedMessages({ chatId = '', since = 0, limit = 500, excludeChatIds = [] } = {}) {
+    this.maybePruneExpiredContext?.();
+    const boundedLimit = Math.min(1000, Math.max(1, Number(limit) || 500));
+    const sinceNum = Number(since) || 0;
+    const sinceSeconds = sinceNum > 1e12 ? Math.floor(sinceNum / 1000) : sinceNum;
+    const retentionCutoffIso = new Date(Date.now() - OBSERVED_MESSAGE_TTL_MS).toISOString();
+    const sinceIso = sinceSeconds > 0 ? new Date(sinceSeconds * 1000).toISOString() : '';
+    const effectiveObservedCutoff = sinceIso && sinceIso > retentionCutoffIso ? sinceIso : retentionCutoffIso;
+    const excluded = [...new Set((Array.isArray(excludeChatIds) ? excludeChatIds : []).map((value) => String(value)).filter(Boolean))];
+    const clauses = ['(observed_at >= ? OR (message_date IS NOT NULL AND message_date >= ?))', 'observed_at >= ?'];
+    const params = [effectiveObservedCutoff, sinceSeconds > 0 ? sinceSeconds : 0, retentionCutoffIso];
+    if (chatId) {
+      clauses.push('chat_id = ?');
+      params.push(String(chatId));
+    }
+    if (excluded.length) {
+      clauses.push(`chat_id NOT IN (${excluded.map(() => '?').join(', ')})`);
+      params.push(...excluded);
+    }
+    params.push(boundedLimit);
+    return this.db.prepare(`
+      SELECT chat_id, user_id, message_id, text, caption, has_media, message_date, observed_at
+      FROM observed_messages
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY COALESCE(message_date, 0) DESC, observed_at DESC, message_id DESC
+      LIMIT ?
+    `).all(...params).map((row) => ({
+      chat_id: String(row.chat_id),
+      user_id: String(row.user_id),
+      message_id: Number(row.message_id),
+      text: String(row.text || ''),
+      caption: String(row.caption || ''),
+      has_media: Number(row.has_media) === 1,
+      message_date: row.message_date ? Number(row.message_date) : 0,
       observed_at: row.observed_at
     }));
   }

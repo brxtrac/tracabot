@@ -21,6 +21,9 @@ export const PUBLIC_SCAM_TYPES = Object.freeze([
   'giveaway',
   'investment_scam',
   'gambling_promotion',
+  'crypto_recovery',
+  'trading_solicitation',
+  'coordinated_campaign',
   'dm_impersonation',
   'known_campaign',
   'admin_enforcement',
@@ -36,10 +39,14 @@ export const PUBLIC_SCAM_TYPES = Object.freeze([
 export const PUBLIC_EVIDENCE_PATTERNS = Object.freeze([
   'fake-airdrop',
   'wallet-drain',
+  'seed-phrase-theft',
   'impersonation',
   'investment-partnership-lure',
   'urgency-pressure',
   'gambling-promotion',
+  'crypto-recovery-scam',
+  'trading-bot-solicitation',
+  'coordinated-scam-campaign',
   'dm-impersonation',
   'role-impersonation',
   'solicitation-lure',
@@ -80,6 +87,7 @@ export const PUBLIC_ENFORCEMENT_ACTIONS = Object.freeze([
 export const PUBLIC_ENFORCEMENT_SOURCES = Object.freeze([
   'telegram_chat_member',
   'tracabot_join_protection',
+  'tracabot_campaign_protection',
   'telegram_bot_command',
   'automated_enforcement'
 ]);
@@ -92,6 +100,9 @@ export const PUBLIC_PROVENANCE_SOURCES = Object.freeze([
   'telegram_admin_review',
   'known_campaign_auto_ban',
   'confirmed_campaign_auto_ban',
+  'autonomous_campaign_auto_ban',
+  'corroborated_scam_auto_ban',
+  'campaign_detector',
   'manual /ban command',
   'prior-community warning ban button',
   'local_admin_review',
@@ -251,6 +262,9 @@ function normalizedWallet(value = '') {
   const wallet = text(value);
   if (/^0x[a-f0-9]{40}$/i.test(wallet)) return wallet.toLowerCase();
   if (/^(?:bc1|[13])[a-hj-np-z0-9]{25,62}$/i.test(wallet)) return wallet;
+  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(wallet) && /[0-9]/.test(wallet) && /[a-z]/.test(wallet) && /[A-Z]/.test(wallet)) {
+    return wallet;
+  }
   return '';
 }
 

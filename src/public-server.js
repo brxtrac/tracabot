@@ -14,6 +14,13 @@ import {
 import { promoteEligibleEvidence } from './evidence-promoter.js';
 import { flushFederationQueue } from './federation-client.js';
 import { createCreatorAttestation, creatorStatus, revokeCreatorAttestation } from './creator-curator.js';
+import {
+  CAMPAIGN_DETECTOR_VERSION,
+  SUITE1_ADVISORY_SCHEMA,
+  buildSuite1CampaignAdvisory,
+  normalizeExactHostname
+} from './campaign-detector.js';
+import { AUTO_BAN_POLICY_VERSION } from './auto-ban-policy.js';
 
 const SITE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'site');
 const STATIC_FILES = new Map([
@@ -373,6 +380,24 @@ function onboarding(config = {}) {
       minConfirmedRoots: config.joinMinConfirmedRoots || 1,
       failClosed: 'Graph outage, missing identity key, incomplete response, stale/retracted evidence, missing rights, or admin lookup failure produce a private flag or no action.'
     },
+    autonomousCampaignEnforcement: {
+      policyVersion: AUTO_BAN_POLICY_VERSION,
+      detectorVersion: CAMPAIGN_DETECTOR_VERSION,
+      advisorySchema: SUITE1_ADVISORY_SCHEMA,
+      mode: config.autonomousCampaignAutoBan === true ? 'global-opt-in' : 'per-chat-opt-in-or-off',
+      minWaveActors: config.campaignMinWaveActors || 2,
+      waveWindowHours: config.campaignWaveWindowHours || 24,
+      minConfidence: config.campaignAutoBanMinConfidence || 85,
+      autoDelete: config.autonomousAutoDelete !== false && config.autoDelete !== false,
+      controlsIntegration: '/controls pause/resume + auto-ban override; banned accounts can /appeal in DM',
+      neverAuthorizesAutoBan: [
+        'display name, username, alias, or similarity alone',
+        'LLM/model suspicion without deterministic concrete indicators',
+        'single uncorroborated native admin ban',
+        'warning or quoted scam discussion',
+        'generic container domains (t.me, x.com, bit.ly, github.com)'
+      ]
+    },
     creatorCurator: {
       configured: Boolean(config.creatorCuratorUrl || config.creatorCuratorPrivateKey),
       statusRead: 'Fresh, auth-token-protected, Ed25519-signed status read pinned to the configured creator public key.',
@@ -519,6 +544,14 @@ export function createPublicServer({
               publicWriteClaimTypes: ['observation', 'allegation'],
               retractions: 'review_overturned suppresses promotion and remains visible as a correction',
               creatorCuratorApproval: 'pinned Ed25519 signature plus fresh authenticated signed status; arbitrary fork source strings, booleans, ban counts, names, behavior flags, models, and Verified Memory membership alone never authorize removal',
+              autonomousCampaignEnforcement: {
+                policyVersion: AUTO_BAN_POLICY_VERSION,
+                detectorVersion: CAMPAIGN_DETECTOR_VERSION,
+                advisorySchema: SUITE1_ADVISORY_SCHEMA,
+                enabled: config.autonomousCampaignAutoBan === true,
+                advisoryMode: 'sanitized exact-host and wallet advisories; never exposes raw text, usernames, numeric IDs, or private t.me invite links',
+                controlsOverride: 'reversible via live admin /controls override or private /appeal; fails closed without live bot ban rights or admin verification'
+              },
               privateAppeals: 'banned users start a private chat and use /appeal; own local cases only; only current affected-group admins resolve; configured owners without live group admin status cannot; local overturn does not revoke the creator global record and remains through same-lineage wrappers'
             });
           }
@@ -529,7 +562,30 @@ export function createPublicServer({
               return json(res, 429, { error: 'public read rate limit reached; try later' });
             }
             let records = localPublicRecords(store, config, limit);
+            let advisories = [];
             if (pathname === '/api/public/campaigns') {
+              const localCampaignMeta = new Map();
+              for (const event of store?.all?.() || []) {
+                if (event.event_type !== 'fraud_campaign') continue;
+                const p = event.payload || {};
+                const communityCount = Math.max(
+                  Number(p.campaign_community_count || 0),
+                  Array.isArray(p.affected_community_ids) ? new Set(p.affected_community_ids).size : 0
+                );
+                const rootCount = Math.max(
+                  Number(p.campaign_event_count || 0),
+                  Array.isArray(p.evidence_root_ids) ? p.evidence_root_ids.length : 0,
+                  Array.isArray(p.related_event_ids) ? p.related_event_ids.length : 0
+                );
+                localCampaignMeta.set(publicIdFor(event), {
+                  campaignKey: publicCampaignKey(p.campaign_key || event.id),
+                  communityCount,
+                  rootCount,
+                  campaignStatus: p.campaign_status || '',
+                  indicatorType: p.campaign_indicator_type || '',
+                  exactHostnames: [...new Set((p.exact_hostnames || p.domains || []).map(normalizeExactHostname).filter(Boolean))]
+                });
+              }
               records = records.filter((record) => record.eventType === 'fraud_campaign');
               if (dkg && config.publicReadDkg !== false && typeof dkg.queryPublicCampaigns === 'function') {
                 const remote = await remoteCampaigns();
@@ -541,6 +597,66 @@ export function createPublicServer({
                   }
                 }
               }
+              records = records.map((record) => {
+                const localMeta = localCampaignMeta.get(record.publicId);
+                const exactHostnames = [...new Set([
+                  ...(record.exactHostnames || []),
+                  ...(localMeta?.exactHostnames || []),
+                  ...(record.indicators?.domains || [])
+                ].map(normalizeExactHostname).filter(Boolean))].slice(0, 15);
+                const communityCount = Math.max(
+                  Number(record.communityCount || record.affectedCommunityCount || 0),
+                  Number(localMeta?.communityCount || 0)
+                );
+                const rootCount = Math.max(
+                  Number(record.evidenceRootCount || record.campaignEventCount || record.evidenceRootRefs?.length || 0),
+                  Number(localMeta?.rootCount || 0)
+                );
+                const status = record.campaignStatus === 'confirmed_campaign'
+                  || localMeta?.campaignStatus === 'confirmed_campaign'
+                  || (communityCount >= 2 && rootCount >= 2)
+                  ? 'confirmed_campaign'
+                  : 'suspected_campaign';
+                const indicatorType = ['domain', 'wallet', 'tg_target', 'template'].includes(record.indicatorType)
+                  ? record.indicatorType
+                  : ['domain', 'wallet', 'tg_target', 'template'].includes(localMeta?.indicatorType)
+                    ? localMeta.indicatorType
+                    : exactHostnames.length
+                      ? 'domain'
+                      : (record.indicators?.wallets?.length ? 'wallet' : 'other');
+                const advisory = buildSuite1CampaignAdvisory({
+                  campaignKey: record.campaignKey || localMeta?.campaignKey || record.publicId || '',
+                  status,
+                  confidence: Number(record.confidence || 0),
+                  scamType: record.scamType,
+                  indicatorType,
+                  exactHostnames,
+                  wallets: record.indicators?.wallets || [],
+                  patterns: record.indicators?.patterns || [],
+                  distinctCommunityCount: communityCount,
+                  independentRootCount: rootCount,
+                  evidenceRootIds: record.evidenceRootRefs || [],
+                  firstSeenAt: record.createdAt || undefined,
+                  lastSeenAt: record.createdAt || undefined,
+                  dkgRootCount: record.claimLevel === 'shared_working_memory' || record.claimLevel === 'verified_memory' ? 1 : 0,
+                  creatorVerifiedCount: record.claimLevel === 'creator_curator' ? 1 : 0
+                }, { config });
+                if (advisory) advisories.push(advisory);
+                return {
+                  ...record,
+                  ...(localMeta?.campaignKey ? { campaignKey: localMeta.campaignKey } : {}),
+                  communityCount,
+                  exactHostnames,
+                  campaignStatus: status,
+                  indicatorType,
+                  suite1Advisory: advisory
+                };
+              });
+              return json(res, 200, {
+                records: records.slice(0, limit),
+                count: Math.min(records.length, limit),
+                advisories: advisories.slice(0, limit)
+              });
             }
             return json(res, 200, { records: records.slice(0, limit), count: Math.min(records.length, limit) });
           }

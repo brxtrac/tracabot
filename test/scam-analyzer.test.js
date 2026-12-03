@@ -143,3 +143,46 @@ test('does not flag warnings that quote gambling promotion copy', () => {
   assert.notEqual(result.scam_type, 'gambling_promotion');
   assert.doesNotMatch(result.evidence.join('\n'), /gambling bonus promotion/);
 });
+
+test('detects mixed-script homoglyph and zero-width obfuscated phishing links', () => {
+  const result = analyzeMessage({
+    text: 'Сlаim yоur 500 US\u200BDT аirdrop bоnus nоw at https://claim-bonus.example submit your seed phrase to verify wallet',
+    user: { username: 'airdrop_dropper' }
+  });
+  assert.equal(result.is_scam, true);
+  assert.equal(result.warning_context, false);
+  assert.ok(result.confidence >= 80);
+  assert.ok(result.concrete_signal_count >= 2);
+  assert.ok(result.template_fingerprint);
+});
+
+test('detects forex/EA trading solicitations and crypto recovery scams with concrete patterns', async () => {
+  const { extractScamPatterns } = await import('../src/message-patterns.js');
+  const tradingText = 'Guaranteed profit trading bot! My forex EA makes 300% ROI daily with VIP signals DM me for account management @fx_VIP_bot https://fx-profit.example';
+  const trading = analyzeMessage({
+    text: tradingText,
+    user: { username: 'fx_promoter' }
+  });
+  assert.equal(trading.is_scam, true);
+  assert.equal(trading.scam_type, 'trading_solicitation');
+  assert.ok(extractScamPatterns(tradingText).includes('trading-bot-solicitation'));
+
+  const recoveryText = 'Lost crypto to scammers? I can recover stolen USDT funds immediately—DM our crypto recovery specialist now at https://usdt-recovery.example';
+  const recovery = analyzeMessage({
+    text: recoveryText,
+    user: { username: 'recovery_agent' }
+  });
+  assert.equal(recovery.is_scam, true);
+  assert.equal(recovery.scam_type, 'crypto_recovery');
+  assert.ok(extractScamPatterns(recoveryText).includes('crypto-recovery-scam'));
+});
+
+test('suppresses scam classification in warning or quoted context while preserving template safety', () => {
+  const result = analyzeMessage({
+    text: 'Security alert: beware of impostors saying "recover stolen USDT funds" at https://fake-recover.example — do not send anything.',
+    user: { username: 'community_helper' }
+  });
+  assert.equal(result.warning_context, true);
+  assert.equal(result.is_scam, false);
+  assert.ok(result.confidence < 60);
+});

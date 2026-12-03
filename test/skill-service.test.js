@@ -415,8 +415,55 @@ test('skill write token is checked with a constant-time digest compare', async (
     () => service.reviewEvent({ eventId: 'e', decision: 'upheld', writeToken: 'correct-token-valuX' }),
     /requires authorized write token/,
   );
-  await assert.rejects(
+  assert.rejects(
     () => service.reviewEvent({ eventId: 'e', decision: 'upheld', writeToken: 'short' }),
     /requires authorized write token/,
   );
+});
+
+test('skill service query_campaigns returns live detected wave clusters and Suite 1 advisories without duplication', async () => {
+  const { service } = makeService();
+  service.store.append({
+    id: 'stored-camp-1',
+    event_type: 'fraud_campaign',
+    timestamp: new Date().toISOString(),
+    chat: { id: '-1001', title: 'Group 1' },
+    user: { id: '1' },
+    payload: {
+      campaign_key: 'domain:stored-scam.example',
+      related_event_ids: ['e1', 'e2'],
+      evidence_root_ids: ['e1', 'e2'],
+      affected_community_ids: ['-1001', '-1002'],
+      campaign_event_count: 2,
+      campaign_community_count: 2,
+      domains: ['stored-scam.example'],
+      wallets: [],
+      patterns: ['wallet-drain'],
+      evidence: ['Repeated across two communities']
+    }
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  service.store.rememberMessage('-1001', '2001', 10, {
+    text: 'Claim urgent airdrop reward now at https://live-wave.example',
+    date: nowSec
+  });
+  service.store.rememberMessage('-1001', '2002', 11, {
+    text: 'Hurry claim airdrop bonus at https://live-wave.example',
+    date: nowSec
+  });
+
+  const result = service.queryCampaigns();
+  assert.equal(result.tool, 'query_campaigns');
+  const stored = result.campaigns.find((item) => item.eventId === 'stored-camp-1');
+  assert.ok(stored);
+  assert.equal(stored.status, 'confirmed_campaign');
+  assert.deepEqual(stored.exactHostnames, ['stored-scam.example']);
+  assert.equal(stored.suite1Advisory?.schemaVersion, 'tracabot-suite1-campaign-advisory-v1');
+
+  const wave = result.campaigns.find((item) => item.campaignKey === 'domain:live-wave.example');
+  assert.ok(wave);
+  assert.equal(wave.status, 'confirmed_campaign');
+  assert.equal(wave.distinctActorCount, 2);
+  assert.equal(wave.suite1Advisory?.schemaVersion, 'tracabot-suite1-campaign-advisory-v1');
+  assert.equal(result.campaigns.filter((item) => item.campaignKey === 'domain:live-wave.example').length, 1);
 });

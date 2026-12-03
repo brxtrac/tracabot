@@ -523,3 +523,52 @@ test('membership request is stored again after the 24-hour window, using the inj
     await close(server);
   }
 });
+
+test('public policy, onboarding, and campaigns expose Suite 1 exact-host advisories without leaking secrets', async () => {
+  const { store, config } = makeServer({
+    autonomousCampaignAutoBan: false,
+    campaignMinWaveActors: 2,
+    campaignWaveWindowHours: 24,
+    campaignAutoBanMinConfidence: 85
+  });
+  store.append({
+    id: 'pub-camp-1',
+    event_type: 'fraud_campaign',
+    timestamp: '2026-11-21T10:00:00.000Z',
+    chat: { id: -100, title: 'SecretChatTitle' },
+    user: { id: '900112233', username: 'scammer_raw_name' },
+    dkg: { ual: 'did:dkg:context-graph:tracabot/_shared_memory' },
+    payload: {
+      confidence: 92,
+      scam_type: 'coordinated_campaign',
+      campaign_key: 'tg_target:t.me/+SecretPrivateSlug',
+      domains: ['SUB.Phish-Wave.Example.'],
+      wallets: ['T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb'],
+      patterns: ['coordinated-scam-campaign'],
+      affected_community_ids: ['comm-1', 'comm-2'],
+      evidence_root_ids: ['root-1', 'root-2'],
+      publication_status: 'shared_memory'
+    }
+  });
+  const server = createPublicServer({ store, config, autoPromote: false });
+  const base = await listen(server);
+  try {
+    const policyRes = await (await fetch(`${base}/api/public/policy`)).json();
+    assert.equal(policyRes.autonomousCampaignEnforcement.advisorySchema, 'tracabot-suite1-campaign-advisory-v1');
+
+    const onboardingRes = await (await fetch(`${base}/api/public/onboarding`)).json();
+    assert.equal(onboardingRes.autonomousCampaignEnforcement.mode, 'per-chat-opt-in-or-off');
+
+    const campaignsRes = await (await fetch(`${base}/api/public/campaigns`)).json();
+    assert.equal(campaignsRes.records.length, 1);
+    const rec = campaignsRes.records[0];
+    assert.deepEqual(rec.exactHostnames, ['sub.phish-wave.example']);
+    assert.equal(rec.campaignStatus, 'confirmed_campaign');
+    assert.equal(rec.suite1Advisory?.schemaVersion, 'tracabot-suite1-campaign-advisory-v1');
+    assert.deepEqual(rec.suite1Advisory?.exactHostnames, ['sub.phish-wave.example']);
+    assert.equal(campaignsRes.advisories.length, 1);
+    assert.doesNotMatch(JSON.stringify(campaignsRes), /SecretChatTitle|900112233|scammer_raw_name|SecretPrivateSlug/);
+  } finally {
+    await close(server);
+  }
+});

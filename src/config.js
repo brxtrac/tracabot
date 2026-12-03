@@ -3,6 +3,7 @@ import { createPublicKey } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isIP } from 'node:net';
 import { resolve } from 'node:path';
+import { normalizeExactHostname } from './campaign-detector.js';
 import { validateServiceUrl } from './secure-transport.js';
 
 const CONTEXT_GRAPH_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?:\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63})?$/;
@@ -101,6 +102,20 @@ function parseKnownCampaignPatterns(value = '') {
     .split(/[\n,|]+/)
     .map((item) => item.trim())
     .filter(Boolean);
+}
+
+function parseSafeDomains(value = '') {
+  const items = String(value || '')
+    .split(/[\s,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const normalized = [];
+  for (const item of items) {
+    const host = normalizeExactHostname(item);
+    if (!host) throw new Error(`TRACABOT_CAMPAIGN_SAFE_DOMAINS contains invalid hostname: ${item}`);
+    normalized.push(host);
+  }
+  return [...new Set(normalized)].slice(0, 50);
 }
 
 function parseCommunityTokens(value = '') {
@@ -343,6 +358,22 @@ export function loadConfig(env = process.env) {
   if (!Number.isFinite(knownCampaignMinBanRoots) || knownCampaignMinBanRoots < 1 || knownCampaignMinBanRoots > 20) {
     throw new Error('TRACABOT_KNOWN_CAMPAIGN_MIN_BAN_ROOTS must be a number from 1 to 20');
   }
+  const autonomousCampaignAutoBan = parseBoolean(env.TRACABOT_AUTONOMOUS_CAMPAIGN_AUTO_BAN, false);
+  const autonomousAutoBanChats = parseChatIdList(env.TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS || '', 'TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS');
+  const autonomousAutoDelete = parseBoolean(env.TRACABOT_AUTONOMOUS_AUTO_DELETE, true);
+  const campaignMinWaveActors = Number(env.TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS || 2);
+  if (!Number.isInteger(campaignMinWaveActors) || campaignMinWaveActors < 2 || campaignMinWaveActors > 10) {
+    throw new Error('TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS must be an integer from 2 to 10');
+  }
+  const campaignWaveWindowHours = Number(env.TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS || 24);
+  if (!Number.isFinite(campaignWaveWindowHours) || campaignWaveWindowHours < 1 || campaignWaveWindowHours > 168) {
+    throw new Error('TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS must be a number from 1 to 168');
+  }
+  const campaignAutoBanMinConfidence = Number(env.TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE || 85);
+  if (!Number.isFinite(campaignAutoBanMinConfidence) || campaignAutoBanMinConfidence < 70 || campaignAutoBanMinConfidence > 100) {
+    throw new Error('TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE must be a number from 70 to 100');
+  }
+  const campaignSafeDomains = parseSafeDomains(env.TRACABOT_CAMPAIGN_SAFE_DOMAINS || '');
   const communityTokens = parseCommunityTokens(env.TRACABOT_COMMUNITY_TOKENS || '');
   const evidenceHighConfidenceThreshold = Number(env.TRACABOT_EVIDENCE_HIGH_CONFIDENCE_THRESHOLD || 85);
   const evidenceLocalConfidenceThreshold = Number(env.TRACABOT_EVIDENCE_LOCAL_CONFIDENCE_THRESHOLD || 60);
@@ -465,6 +496,13 @@ export function loadConfig(env = process.env) {
     autoRestrict: parseBoolean(env.TRACABOT_AUTO_RESTRICT, false),
     autoBan: parseBoolean(env.TRACABOT_AUTO_BAN, false),
     knownCampaignAutoBan,
+    autonomousCampaignAutoBan,
+    autonomousAutoBanChats,
+    autonomousAutoDelete,
+    campaignMinWaveActors,
+    campaignWaveWindowHours,
+    campaignAutoBanMinConfidence,
+    campaignSafeDomains,
     // Deprecated compatibility flag. The legacy model-approved ban worker is
     // retired and never performs a sanction.
     highConfidenceAutoBan: parseBoolean(env.TRACABOT_HIGH_CONFIDENCE_AUTO_BAN, false),

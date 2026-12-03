@@ -296,6 +296,20 @@ TRACaBot clusters repeated domains, wallets, scam patterns, and message fingerpr
 
 Published campaign summaries include the campaign key, event count, affected community IDs, evidence root IDs, repeated domains, wallets, and patterns. This lets another TRACaBot instance query the same Context Graph and recognize a repeated scam wave before it spreads further.
 
+### Autonomous Scam Campaign Detection & Auto-Ban
+
+TRACaBot includes deterministic, fail-closed autonomous scam campaign detection (`src/campaign-detector.js`) and enforcement (`src/auto-ban-policy.js`). Enforcement is opt-in: enable it globally via `TRACABOT_AUTONOMOUS_CAMPAIGN_AUTO_BAN=true` (optionally scoped with `TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS`) or per group by a live Telegram admin via **Settings → Campaign policies → Autonomous Scam & Campaign Auto-Ban**.
+
+Auto-bans require corroborated concrete evidence from one or more qualifying sources:
+
+- **Local multi-account scam waves:** `>= 2` distinct non-bot numeric Telegram IDs promoting the same exact non-generic hostname, EVM/BTC/TRON wallet, `t.me/` destination, or obfuscated scam template within the wave window (`TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS`, default 24h), triggering an immediate ban and bounded wave sweep.
+- **Local admin-upheld reviews (`review_upheld`):** confirmed scam reviews with concrete indicators.
+- **Cross-community DKG campaign roots:** corroborated `fraud_campaign` / Shared Working Memory / Verified Memory roots across `>= 2` independent communities matching exact hostnames or wallets.
+- **Signed Creator-Curator attestations:** cryptographically verified (`signature_verified: true`) campaign indicators.
+- **Corroborated multi-signal active scams:** active scam messages (including mixed-script/zero-width obfuscation, seed-phrase theft, crypto-recovery lures, and trading/EA solicitations) combining `>= 3` independent deterministic signals plus a concrete indicator, or DKG-corroborated strong patterns.
+
+Display names or aliases alone, uncorroborated LLM outputs, single native admin bans without concrete fraud corroboration, warnings or quoted scam examples, retracted/overturned history, and generic container domains (`t.me`, `x.com`, `bit.ly`, `github.com`, etc.) **never** authorize an auto-ban. Every ban fails closed without live `getChatMember` admin lookup and bot ban rights, exempts admins/owners/bots, honors `/controls` pause and admin auto-ban override (`review_overturned`), supports private `/appeal`, and emits sanitized Suite 1 exact-host advisories (`tracabot-suite1-campaign-advisory-v1`).
+
 ## DKG Join Challenge
 
 TRACaBot can replace generic captcha bots with a DKG-native onboarding gate. When `TRACABOT_JOIN_CHALLENGE=true`, low-risk new members are muted until they verify with a Knowledge Asset or configured Knowledge Asset Q&A in DM, then normal chat permissions are restored.

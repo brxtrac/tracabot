@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { canonicalizeMessageText, detectGamblingPromotion } from './message-patterns.js';
+import { canonicalizeMessageText, extractScamPatterns } from './message-patterns.js';
+import { normalizeExactHostname } from './campaign-detector.js';
 import {
   CLAIM_LEVELS,
   isLocalOnlyEventType,
@@ -141,6 +142,9 @@ function normalizeContextWallet(value = '') {
   const wallet = String(value).trim();
   if (/^0x[a-f0-9]{40}$/i.test(wallet)) return wallet.toLowerCase();
   if (/^(?:bc1|[13])[a-hj-np-z0-9]{25,62}$/i.test(wallet)) return wallet;
+  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(wallet) && /[0-9]/.test(wallet) && /[a-z]/.test(wallet) && /[A-Z]/.test(wallet)) {
+    return wallet;
+  }
   return '';
 }
 
@@ -387,7 +391,7 @@ function eventTriples(event, pseudonymKey = '') {
     { subject, predicate: `${NS}urgentAdminAlert`, object: literal(event.payload?.urgent_admin_alert ? 'true' : '') },
     { subject, predicate: `${NS}restrictedUntil`, object: literal(event.payload?.restricted_until || '') },
     { subject, predicate: `${NS}actionDurationSeconds`, object: literal(event.payload?.action_duration_seconds || '') },
-    { subject, predicate: `${NS}campaignKey`, object: literal(campaignKey.startsWith('text:') ? publicCampaignKey(campaignKey) : campaignKey) },
+    { subject, predicate: `${NS}campaignKey`, object: literal(/^(?:text|template|tg_target):/.test(campaignKey) ? publicCampaignKey(campaignKey) : campaignKey) },
     { subject, predicate: `${NS}reportedAlias`, object: literal(event.payload?.reported_alias || event.payload?.reportedAlias || '') },
     { subject, predicate: `${NS}claimedRole`, object: literal(event.payload?.claimed_role || event.payload?.claimedRole || '') },
     { subject, predicate: `${NS}claimedOrganization`, object: literal(event.payload?.claimed_organization || event.payload?.claimedOrganization || '') },
@@ -447,6 +451,19 @@ function eventTriples(event, pseudonymKey = '') {
     triples.push({ subject, predicate: 'rdf:type', object: `${NS}FraudCampaign` });
     triples.push({ subject, predicate: `${NS}campaignEventCount`, object: literal(event.payload?.campaign_event_count || boundedList(event.payload?.related_event_ids || []).length) });
     triples.push({ subject, predicate: `${NS}campaignCommunityCount`, object: literal(event.payload?.campaign_community_count || boundedList(event.payload?.affected_community_ids || []).length) });
+    if (event.payload?.campaign_status) {
+      triples.push({ subject, predicate: `${NS}campaignStatus`, object: literal(String(event.payload.campaign_status).slice(0, 64)) });
+    }
+    if (Number(event.payload?.campaign_actor_count || 0) > 0) {
+      triples.push({ subject, predicate: `${NS}campaignActorCount`, object: literal(Math.max(0, Number(event.payload.campaign_actor_count))) });
+    }
+    if (event.payload?.campaign_indicator_type) {
+      triples.push({ subject, predicate: `${NS}campaignIndicatorType`, object: literal(String(event.payload.campaign_indicator_type).slice(0, 32)) });
+    }
+    for (const host of boundedList(event.payload?.exact_hostnames || [])) {
+      const normalizedHost = normalizeExactHostname(host);
+      if (normalizedHost) triples.push({ subject, predicate: `${NS}exactHostname`, object: literal(normalizedHost) });
+    }
   }
   for (const alias of boundedList(actorAliases(event.user))) {
     triples.push({ subject, predicate: `${NS}actorAlias`, object: literal(alias) });
@@ -1494,6 +1511,100 @@ export class DkgClient {
     return { events: [...byEvent.values()] };
   }
 
+  async queryCampaignIndicators({ domains = [], wallets = [] } = {}) {
+    if (this.config.dkgReads === false) return { ok: true, campaigns: [] };
+    const normalizedDomains = [...new Set((domains || []).map((d) => normalizeExactHostname(d)).filter(Boolean))].slice(0, MAX_INDICATORS_PER_KIND);
+    const normalizedWallets = [...new Set((wallets || []).map(normalizeContextWallet).filter(Boolean))].slice(0, MAX_INDICATORS_PER_KIND);
+    if (!normalizedDomains.length && !normalizedWallets.length) return { ok: true, campaigns: [] };
+
+    const domainValues = normalizedDomains.map(literal).join(' ');
+    const walletValues = normalizedWallets.map(literal).join(' ');
+    const clauses = [];
+    if (normalizedDomains.length) {
+      clauses.push(`{ VALUES ?indicator { ${domainValues} } { ?s <${NS}scamDomain> ?indicator . } UNION { ?s <${NS}exactHostname> ?indicator . } BIND("domain" AS ?kind) }`);
+    }
+    if (normalizedWallets.length) {
+      clauses.push(`{ VALUES ?indicator { ${walletValues} } ?s <${NS}wallet> ?indicator . BIND("wallet" AS ?kind) }`);
+    }
+    const sparql = `
+      SELECT ?g ?s ?indicator ?kind ?eventType ?claimLevel ?claimState ?confidence ?adminVerified ?communityToken ?campaignEventCount ?campaignCommunityCount ?created ?testMode ?eventSource ?chatId ?username WHERE {
+        GRAPH ?g {
+          ${clauses.join(' UNION ')}
+          OPTIONAL { ?s <${NS}eventType> ?eventType . }
+          OPTIONAL { ?s <${NS}claimLevel> ?claimLevel . }
+          OPTIONAL { ?s <${NS}claimState> ?claimState . }
+          OPTIONAL { ?s <${NS}confidence> ?confidence . }
+          OPTIONAL { ?s <${NS}adminVerified> ?adminVerified . }
+          OPTIONAL { ?s <${NS}communityToken> ?communityToken . }
+          OPTIONAL { ?s <${NS}campaignEventCount> ?campaignEventCount . }
+          OPTIONAL { ?s <${NS}campaignCommunityCount> ?campaignCommunityCount . }
+          OPTIONAL { ?s <${DCTERMS_CREATED}> ?created . }
+          OPTIONAL { ?s <${NS}testMode> ?testMode . }
+          OPTIONAL { ?s <${NS}source> ?eventSource . }
+          OPTIONAL { ?s <${NS}telegramChatId> ?chatId . }
+          OPTIONAL { ?s <${NS}username> ?username . }
+        }
+      } LIMIT 100
+    `;
+    try {
+      const [vm, swm] = await Promise.all([
+        this.queryBindings(sparql, { view: 'verifiable-memory', includeSharedMemory: false }),
+        this.queryBindings(sparql, { view: 'shared-working-memory', includeSharedMemory: false })
+      ]);
+      const byEvent = new Map();
+      for (const [bindings, trustLayer] of [[vm, 'verifiable_memory'], [swm, 'shared_working_memory']]) {
+        for (const binding of bindings) {
+          if (!isProductionBindingForContext(binding, this.config.contextGraph)) continue;
+          const claimState = cleanValue(binding.claimState).toLowerCase();
+          if (claimState === 'withdrawn' || claimState === 'retracted') continue;
+          const eventType = cleanValue(binding.eventType);
+          const claimLevel = publicClaimLevel(binding.claimLevel);
+          const confidence = numeric(binding.confidence || '0');
+          if (!['fraud_campaign', 'review_upheld', 'fraud_finding', 'community_evidence', 'ban_executed'].includes(eventType)) continue;
+          if (confidence < 70 && !['confirmed_scam', 'high_confidence_flag'].includes(claimLevel)) continue;
+          const eventId = eventIdFromSource(binding.s);
+          if (!eventId) continue;
+          let entry = byEvent.get(eventId);
+          if (!entry) {
+            entry = {
+              eventId,
+              eventType,
+              claimLevel: claimLevel || (confidence >= 85 ? 'high_confidence_flag' : 'observation'),
+              claimState: claimState || 'active',
+              confidence,
+              adminVerified: cleanValue(binding.adminVerified).toLowerCase() === 'true',
+              communityId: publicHmacRef(binding.communityToken),
+              eventCount: numeric(binding.campaignEventCount || '0'),
+              communityCount: numeric(binding.campaignCommunityCount || '0'),
+              domains: [],
+              exactHostnames: [],
+              wallets: [],
+              trustLayer,
+              ual: cleanValue(binding.g),
+              created: cleanValue(binding.created)
+            };
+            byEvent.set(eventId, entry);
+          }
+          const kind = cleanValue(binding.kind);
+          const indicator = cleanValue(binding.indicator);
+          if (kind === 'domain') {
+            const host = normalizeExactHostname(indicator);
+            if (host && !entry.exactHostnames.includes(host)) {
+              entry.exactHostnames.push(host);
+              entry.domains.push(host);
+            }
+          } else if (kind === 'wallet') {
+            const wallet = normalizeContextWallet(indicator);
+            if (wallet && !entry.wallets.includes(wallet)) entry.wallets.push(wallet);
+          }
+        }
+      }
+      return { ok: true, campaigns: [...byEvent.values()] };
+    } catch (error) {
+      return { ok: false, campaigns: [], error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   /**
    * Sanitized read for the public site. Returns only public campaign fields;
    * never actor usernames, raw community ids, message text, or private evidence.
@@ -1505,13 +1616,14 @@ export class DkgClient {
     // so multi-valued indicators cannot multiply rows and push campaigns past
     // the LIMIT.
     const campaignSparql = `
-      SELECT ?g ?s ?confidence ?scamType ?created ?campaignKey ?campaignEventCount ?campaignCommunityCount ?communityToken ?actorIdentity ?claimLevel ?evidenceFingerprint WHERE {
+      SELECT ?g ?s ?confidence ?scamType ?created ?campaignKey ?campaignStatus ?campaignEventCount ?campaignCommunityCount ?communityToken ?actorIdentity ?claimLevel ?evidenceFingerprint WHERE {
         GRAPH ?g {
           ?s <${NS}eventType> "fraud_campaign" .
           OPTIONAL { ?s <${NS}confidence> ?confidence . }
           OPTIONAL { ?s <${NS}scamType> ?scamType . }
           OPTIONAL { ?s <${DCTERMS_CREATED}> ?created . }
           OPTIONAL { ?s <${NS}campaignKey> ?campaignKey . }
+          OPTIONAL { ?s <${NS}campaignStatus> ?campaignStatus . }
           OPTIONAL { ?s <${NS}campaignEventCount> ?campaignEventCount . }
           OPTIONAL { ?s <${NS}campaignCommunityCount> ?campaignCommunityCount . }
           OPTIONAL { ?s <${NS}communityToken> ?communityToken . }
@@ -1538,12 +1650,12 @@ export class DkgClient {
     // Each subject is bound to its campaign's own graph, so another graph in the
     // same context cannot attach indicators to someone else's campaign.
     const indicatorRows = selected.size ? await this.queryBindings(`
-      SELECT ?g ?s ?domain ?wallet ?pattern WHERE {
+      SELECT ?g ?s ?domain ?exactHostname ?wallet ?pattern WHERE {
         VALUES (?g ?s) { ${[...selected.entries()].map(([subject, binding]) => `(<${iriOf(binding.g)}> <${subject}>)`).join(' ')} }
         GRAPH ?g {
-          { ?s <${NS}scamDomain> ?domain . } UNION { ?s <${NS}wallet> ?wallet . } UNION { ?s <${NS}scamPattern> ?pattern . }
+          { ?s <${NS}scamDomain> ?domain . } UNION { ?s <${NS}exactHostname> ?exactHostname . } UNION { ?s <${NS}wallet> ?wallet . } UNION { ?s <${NS}scamPattern> ?pattern . }
         }
-      } LIMIT ${selected.size * 3 * MAX_INDICATORS}
+      } LIMIT ${selected.size * 4 * MAX_INDICATORS}
     `, view) : [];
     const rows = [...selected.values()];
     for (const binding of indicatorRows) {
@@ -1551,7 +1663,7 @@ export class DkgClient {
       // Defence in depth: never trust an indicator row from another graph, and
       // never let it overwrite the campaign's own graph.
       if (!campaign || iriOf(binding.g) !== iriOf(campaign.g)) continue;
-      rows.push({ ...campaign, domain: binding.domain, wallet: binding.wallet, pattern: binding.pattern });
+      rows.push({ ...campaign, domain: binding.domain, exactHostname: binding.exactHostname, wallet: binding.wallet, pattern: binding.pattern });
     }
     const byEvent = new Map();
     for (const binding of rows) {
@@ -1563,6 +1675,7 @@ export class DkgClient {
       if (confidence < 70 && !['confirmed_scam', 'high_confidence_flag', 'admin_enforcement'].includes(claimLevel)) continue;
       let record = byEvent.get(eventId);
       if (!record) {
+        const rawStatus = cleanValue(binding.campaignStatus);
         record = {
           publicId: publicIdFor({ id: eventId }),
           eventType: 'fraud_campaign',
@@ -1571,8 +1684,10 @@ export class DkgClient {
           scamType: publicScamType(cleanValue(binding.scamType)),
           createdAt: publicTimestamp(binding.created),
           campaignKey: publicCampaignKey(cleanValue(binding.campaignKey)),
+          ...(rawStatus && ['confirmed_campaign', 'suspected_campaign'].includes(rawStatus) ? { campaignStatus: rawStatus } : {}),
           eventCount: Math.max(0, Math.min(1000000, numeric(binding.campaignEventCount || '0'))),
           communityCount: Math.max(0, Math.min(1000000, numeric(binding.campaignCommunityCount || '0'))),
+          exactHostnames: [],
           indicators: { domains: [], wallets: [], patterns: [] },
           actorRef: publicHmacRef(binding.actorIdentity),
           communityRef: publicHmacRef(binding.communityToken),
@@ -1583,9 +1698,11 @@ export class DkgClient {
         byEvent.set(eventId, record);
       }
       const domain = normalizeDomain(cleanValue(binding.domain));
+      const exactHostname = normalizeExactHostname(cleanValue(binding.exactHostname || binding.domain));
       const wallet = normalizeContextWallet(cleanValue(binding.wallet));
       const pattern = publicEvidencePattern(cleanValue(binding.pattern));
       if (domain && !record.indicators.domains.includes(domain)) record.indicators.domains.push(domain);
+      if (exactHostname && !record.exactHostnames.includes(exactHostname)) record.exactHostnames.push(exactHostname);
       if (wallet && !record.indicators.wallets.includes(wallet)) record.indicators.wallets.push(wallet);
       if (pattern && !record.indicators.patterns.includes(pattern)) record.indicators.patterns.push(pattern);
     }
@@ -1777,13 +1894,5 @@ export function extractDomains(text = '') {
 }
 
 export function extractPatterns(text = '') {
-  const lower = canonicalizeMessageText(text).toLowerCase();
-  const patterns = [];
-  if (/airdrop|free\s+(usdt|eth|btc)|giveaway/.test(lower)) patterns.push('fake-airdrop');
-  if (/seed phrase|private key|verify wallet|connect wallet/.test(lower)) patterns.push('wallet-drain');
-  if (/admin|support|moderator|official/.test(lower)) patterns.push('impersonation');
-  if (/institutional investment|investment partnership|\bvc\b|venture capital|serious investors?|serious partners?|collab(?:oration)?|partnership proposal/.test(lower)) patterns.push('investment-partnership-lure');
-  if (/urgent|hurry|claim now|limited/.test(lower)) patterns.push('urgency-pressure');
-  if (detectGamblingPromotion(lower).matched) patterns.push('gambling-promotion');
-  return [...new Set(patterns)];
+  return extractScamPatterns(text);
 }

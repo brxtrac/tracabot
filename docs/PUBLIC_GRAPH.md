@@ -413,7 +413,8 @@ An OriginTrail edge-node installer exists outside this repository. This project 
 - Every token maps to one community.
 - Events carry `community_id` and `policy_id` for provenance.
 - Shared DKG triples use HMAC pseudonyms instead of raw Telegram IDs and community IDs.
-- Public campaign reads return only sanitized campaign fields.
+- Public campaign reads return only sanitized campaign fields. `GET /api/public/campaigns` also emits OpenDKG Suite 1 advisories (`tracabot-suite1-campaign-advisory-v1`) carrying strict lowercase ASCII `exactHostnames` (never stripping `www.` or expanding parent/wildcard domains), normalized wallets, allowlisted pattern tags, and `tg_target_sha256:` / `template` hashed references—never raw text, usernames, numeric Telegram IDs, or private `t.me/+...` invite links.
+- `GET /api/public/policy` and `GET /api/public/onboarding` disclose `autonomousCampaignEnforcement` policy versions, opt-in posture, `/controls` + `/appeal` reversibility, and fail-closed non-qualifiers.
 - Corrections are new events; original records are not silently rewritten.
 - A joining community must opt in; there is no implicit write permission and no open membership.
 

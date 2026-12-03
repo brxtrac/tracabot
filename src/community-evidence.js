@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { normalizeExactHostname } from './campaign-detector.js';
 import { extractDomains, extractPatterns, extractWallets } from './dkg-client.js';
 
 export const COMMUNITY_EVIDENCE_SCHEMA = 'tracabot-community-evidence-v2';
@@ -438,6 +439,98 @@ export function banWithdrawalRecord({ banEvent = {}, unbanEvent = {}, config = {
   };
 }
 
+/**
+ * Convert a confirmed exact-hostname scam campaign cluster into a sanitized
+ * tracabot-community-evidence-v2 record with zero raw text, PII, or invites.
+ */
+export function campaignEvidenceRecord(cluster = {}, { config = {}, now = Date.now(), communityId = '' } = {}) {
+  if (!cluster || cluster.status !== 'confirmed_campaign') return null;
+  const hostname = normalizeExactHostname(
+    cluster.exactHostnames?.[0]
+    || (cluster.indicatorType === 'domain' ? cluster.indicatorValue : '')
+  );
+  if (!hostname || !DOMAIN_RE.test(hostname)) return null;
+  const claimId = evidenceClaimId('campaign_domain', hostname);
+  const nowIso = new Date(now).toISOString();
+  const observedAt = iso(cluster.firstSeenAt) || nowIso;
+  const domains = boundedList([hostname, ...(cluster.exactHostnames || []).map(normalizeExactHostname)], 8, 253)
+    .filter((item) => DOMAIN_RE.test(item));
+  const wallets = boundedList((cluster.wallets || []).filter((item) => WALLET_RE.test(String(item || ''))), 8, 128);
+  const patterns = boundedList(cluster.patterns || [], 8, 64);
+  const humanVerified = Number(cluster.adminVerifiedCount || 0) > 0;
+  return {
+    schema_version: COMMUNITY_EVIDENCE_SCHEMA,
+    claim_id: claimId,
+    revision: Math.max(1, Number(cluster.revision || 1)),
+    state: 'active',
+    origin: {
+      platform: 'telegram',
+      source_type: 'automated_assessment',
+      source_time: observedAt,
+      recorded_at: nowIso
+    },
+    subject: {
+      type: 'domain',
+      exact: hostname,
+      attributable: true,
+      identity_certainty: 'exact_stable_id'
+    },
+    evidence: {
+      classes: boundedList(['coordinated_scam_campaign', cluster.scamType || ''].filter(Boolean), 10),
+      reasons: boundedList(cluster.reasons || [`Confirmed scam campaign targeting ${hostname}`], 8, 240),
+      indicators: {
+        domains,
+        wallets,
+        patterns
+      },
+      content_digest: sha256(`${cluster.campaignKey || hostname}:${hostname}`).slice(0, 64),
+      safe_excerpt: '',
+      excerpt_permitted: false,
+      observed_action: 'campaign_detected',
+      inferred_finding: 'corroborated_scam_campaign',
+      root_ids: boundedList([claimId, ...(cluster.evidenceRootIds || [])], 20, 96)
+    },
+    authority: {
+      issuer: projectionIssuer(config),
+      authority_class: 'curator_promotion',
+      instance_id: bounded(config.instanceId || '', 64),
+      verification: humanVerified ? 'local_human_review' : 'automated_local',
+      admin_verified: false,
+      human_verified: humanVerified
+    },
+    scope: {
+      community_id: String(communityId || cluster.affectedCommunityIds?.[0] || config.communityId || ''),
+      policy_id: bounded(config.policyId || 'default', 64),
+      audience: COMMUNITY_EVIDENCE_AUDIENCE,
+      consent: 'explicit',
+      policy_version: COMMUNITY_EVIDENCE_SCHEMA
+    },
+    confidence: {
+      content: clamp(cluster.confidence || 0),
+      independence: clamp((cluster.independentRootCount || 0) * 25),
+      authentication: (Number(cluster.adminVerifiedCount || 0) > 0 || Number(cluster.creatorVerifiedCount || 0) > 0) ? 100 : 0,
+      source_authenticity: 100
+    },
+    coverage: {
+      partial: false,
+      prior_evidence_lookup: Number(cluster.dkgRootCount || 0) > 0 ? 'available' : 'not_checked',
+      limitations: [
+        'Sanitized exact-hostname campaign advisory for context and review; not a remote firewall rule or automatic cross-community ban instruction.',
+        'Exact hostname match only; never expands subdomains or parent domains.'
+      ]
+    },
+    freshness: {
+      observed_at: observedAt,
+      expires_at: new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString()
+    },
+    correction: {
+      corrects_claim_id: '',
+      supersedes_revision: 0,
+      reason: ''
+    }
+  };
+}
+
 function scanForbidden(value, path, errors) {
   if (value === null || value === undefined) return;
   if (Array.isArray(value)) {
@@ -484,8 +577,11 @@ export function validateGraphProjection(record = {}, { expectedIssuer = '' } = {
   if (!record.subject?.exact) errors.push('missing subject');
   if (!ALLOWED_CERTAINTY.has(record.subject?.identity_certainty)) errors.push('invalid identity_certainty');
   if (record.subject?.type === 'telegram_user' && !numeric(record.subject.exact)) errors.push('invalid telegram subject');
+  if (record.subject?.type === 'domain' && !DOMAIN_RE.test(String(record.subject.exact || ''))) errors.push('invalid domain subject');
+  if (record.subject?.type === 'wallet' && !WALLET_RE.test(String(record.subject.exact || ''))) errors.push('invalid wallet subject');
   if (record.subject?.type === 'content' && record.subject.attributable !== false) errors.push('content subject cannot be attributable');
-  if ((record.subject?.type === 'telegram_user') !== (record.subject?.identity_certainty === 'exact_stable_id')) errors.push('identity_certainty does not match subject type');
+  const exactSubject = ['telegram_user', 'domain', 'wallet'].includes(record.subject?.type);
+  if (exactSubject !== (record.subject?.identity_certainty === 'exact_stable_id')) errors.push('identity_certainty does not match subject type');
   if (!Array.isArray(record.evidence?.root_ids) || record.evidence.root_ids.length > 20) errors.push('invalid evidence.root_ids');
   if (record.evidence?.excerpt_permitted === true) {
     if (!record.evidence?.safe_excerpt) errors.push('excerpt_permitted requires safe_excerpt');

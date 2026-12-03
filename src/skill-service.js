@@ -7,6 +7,11 @@ import { combineRisk } from './risk-engine.js';
 import { LlmClient } from './llm-client.js';
 import { EVIDENCE_POLICY_VERSION, evaluateEvidence, isLocalOnlyEventType, sharingDeniedInLineage } from './evidence-policy.js';
 import { resolveReviewTarget } from './review-target.js';
+import {
+  buildSuite1CampaignAdvisory,
+  detectCampaignClusters,
+  normalizeExactHostname
+} from './campaign-detector.js';
 
 function actorAliases(user = {}) {
   return [user.username, user.first_name, [user.first_name, user.last_name].filter(Boolean).join(' ')].filter(Boolean);
@@ -211,14 +216,24 @@ export class TracabotSkillService {
   }
 
   queryCampaigns() {
+    const allEvents = this.store.all();
+    const waveWindowMs = Number(this.config?.campaignWaveWindowHours || 24) * 60 * 60 * 1000;
+    const clusters = detectCampaignClusters({
+      events: allEvents,
+      observedMessages: typeof this.store.recentObservedMessages === 'function'
+        ? this.store.recentObservedMessages({ since: Date.now() - waveWindowMs, limit: 400 })
+        : [],
+      waveWindowMs,
+      minWaveActors: Number(this.config?.campaignMinWaveActors || 2),
+      safeDomains: this.config?.campaignSafeDomains,
+      ownBotUsername: this.config?.telegramBotUsername
+    });
     const buckets = new Map();
-    for (const event of this.store.all()) {
+    for (const event of allEvents) {
       if (event.event_type !== 'fraud_campaign') continue;
       buckets.set(event.payload?.campaign_key || event.id, event);
     }
-    return {
-      tool: 'query_campaigns',
-      campaigns: [...buckets.values()].slice(-20).map((event) => ({
+    const storedCampaigns = [...buckets.values()].slice(-20).map((event) => ({
         eventId: event.id,
         key: event.payload?.campaign_key || '',
         relatedEventIds: event.payload?.related_event_ids || [],
@@ -230,7 +245,75 @@ export class TracabotSkillService {
         wallets: event.payload?.wallets || [],
         patterns: event.payload?.patterns || [],
         evidence: event.payload?.evidence || []
-      }))
+      }));
+    const clusterByKey = new Map();
+    for (const cluster of clusters) {
+      clusterByKey.set(cluster.campaignKey, cluster);
+      clusterByKey.set(cluster.publicCampaignKey, cluster);
+    }
+    const enrichedStored = storedCampaigns.map((item) => {
+      const cluster = clusterByKey.get(item.key);
+      const exactHostnames = cluster?.exactHostnames || (item.domains || []).map(normalizeExactHostname).filter(Boolean);
+      const indicatorType = cluster?.indicatorType || (exactHostnames.length ? 'domain' : item.wallets?.length ? 'wallet' : 'other');
+      const distinctCommunityCount = cluster?.distinctCommunityCount || item.communityCount || 0;
+      const status = cluster?.status || (distinctCommunityCount >= 2 ? 'confirmed_campaign' : 'suspected_campaign');
+      const advisorySource = cluster || {
+        campaignKey: item.key,
+        status,
+        confidence: item.confidence ?? (distinctCommunityCount >= 2 ? 85 : 65),
+        scamType: 'coordinated_campaign',
+        indicatorType,
+        exactHostnames,
+        wallets: item.wallets || [],
+        patterns: item.patterns || [],
+        distinctCommunityCount,
+        independentRootCount: item.eventCount || 0,
+        evidenceRootIds: item.evidenceRootIds || []
+      };
+      return {
+        ...item,
+        campaignKey: cluster?.publicCampaignKey || item.key,
+        status,
+        indicatorType,
+        exactHostnames,
+        distinctActorCount: cluster?.distinctActorCount || 0,
+        distinctCommunityCount,
+        confidence: cluster?.confidence ?? item.confidence ?? 0,
+        suite1Advisory: buildSuite1CampaignAdvisory(advisorySource, { config: this.config })
+      };
+    });
+    const seenKeys = new Set();
+    for (const item of enrichedStored) {
+      if (item.key) seenKeys.add(item.key);
+      if (item.campaignKey) seenKeys.add(item.campaignKey);
+      const matched = clusterByKey.get(item.key) || clusterByKey.get(item.campaignKey);
+      if (matched?.campaignKey) seenKeys.add(matched.campaignKey);
+      if (matched?.publicCampaignKey) seenKeys.add(matched.publicCampaignKey);
+    }
+    const derivedCampaigns = clusters
+      .filter((cluster) => !seenKeys.has(cluster.campaignKey) && !seenKeys.has(cluster.publicCampaignKey))
+      .slice(0, 20)
+      .map((cluster) => ({
+        key: cluster.publicCampaignKey,
+        campaignKey: cluster.publicCampaignKey,
+        eventCount: cluster.independentRootCount,
+        communityCount: cluster.distinctCommunityCount,
+        distinctCommunityCount: cluster.distinctCommunityCount,
+        distinctActorCount: cluster.distinctActorCount,
+        status: cluster.status,
+        indicatorType: cluster.indicatorType,
+        exactHostnames: cluster.exactHostnames,
+        domains: cluster.exactHostnames,
+        wallets: cluster.wallets,
+        patterns: cluster.patterns,
+        confidence: cluster.confidence,
+        reasons: cluster.reasons,
+        lastSeenAt: cluster.lastSeenAt,
+        suite1Advisory: buildSuite1CampaignAdvisory(cluster, { config: this.config })
+      }));
+    return {
+      tool: 'query_campaigns',
+      campaigns: [...enrichedStored, ...derivedCampaigns].slice(0, 20)
     };
   }
 
