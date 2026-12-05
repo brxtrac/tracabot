@@ -340,8 +340,21 @@ export function loadConfig(env = process.env) {
     throw new Error('TRACABOT_LLM_TIMEOUT_MS must be a number from 1000 to 120000');
   }
   const llmMaxTokens = Number(env.TRACABOT_LLM_MAX_TOKENS || 220);
-  if (!Number.isFinite(llmMaxTokens) || llmMaxTokens < 32 || llmMaxTokens > 2000) {
-    throw new Error('TRACABOT_LLM_MAX_TOKENS must be a number from 32 to 2000');
+  if (!Number.isFinite(llmMaxTokens) || llmMaxTokens < 32 || llmMaxTokens > 4096) {
+    throw new Error('TRACABOT_LLM_MAX_TOKENS must be a number from 32 to 4096');
+  }
+  const llmReasoningEffort = String(env.TRACABOT_LLM_REASONING_EFFORT || '').trim().toLowerCase();
+  if (llmReasoningEffort && !['low', 'medium', 'high'].includes(llmReasoningEffort)) {
+    throw new Error('TRACABOT_LLM_REASONING_EFFORT must be low, medium, or high');
+  }
+  const llmScamReasoning = parseBoolean(env.TRACABOT_LLM_SCAM_REASONING, false);
+  const llmScamReasoningMinConfidence = Number(env.TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE || 85);
+  if (!Number.isFinite(llmScamReasoningMinConfidence) || llmScamReasoningMinConfidence < 70 || llmScamReasoningMinConfidence > 100) {
+    throw new Error('TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE must be a number from 70 to 100');
+  }
+  const llmScamReasoningRateLimitPerMin = Number(env.TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN || 10);
+  if (!Number.isInteger(llmScamReasoningRateLimitPerMin) || llmScamReasoningRateLimitPerMin < 1 || llmScamReasoningRateLimitPerMin > 60) {
+    throw new Error('TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN must be an integer from 1 to 60');
   }
   const joinChallengeMode = /^(memory-card|qa|ual)$/i.test(env.TRACABOT_JOIN_CHALLENGE_MODE || '') ? env.TRACABOT_JOIN_CHALLENGE_MODE.toLowerCase() : 'memory-card';
   const joinChallengeQaBank = parseChallengeBank(env.TRACABOT_JOIN_CHALLENGE_QA_BANK || '');
@@ -540,10 +553,14 @@ export function loadConfig(env = process.env) {
     conversational: parseBoolean(env.TRACABOT_CONVERSATIONAL, true),
     llmProvider: env.TRACABOT_LLM_PROVIDER || 'auto',
     llmBaseUrl: env.TRACABOT_LLM_BASE_URL || '',
-    llmApiKey: env.TRACABOT_LLM_API_KEY || '',
+    llmApiKey: env.TRACABOT_LLM_API_KEY || (['opencode-go', 'opencode'].includes(String(env.TRACABOT_LLM_PROVIDER || '').trim().toLowerCase()) ? (env.OPENCODE_GO_API_KEY || '') : ''),
     llmModel: env.TRACABOT_LLM_MODEL || '',
     llmTimeoutMs,
     llmMaxTokens,
+    llmReasoningEffort,
+    llmScamReasoning,
+    llmScamReasoningMinConfidence,
+    llmScamReasoningRateLimitPerMin,
     openClawConfigPath: env.OPENCLAW_CONFIG_PATH || resolve(homedir(), '.openclaw', 'openclaw.json'),
     conversationMinConfidence,
     proactiveReplyThreshold,

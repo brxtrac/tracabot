@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { discoverOpenClawLlm } from './openclaw-config.js';
 
 const OPENCLAW_CHAT_PATHS = [
@@ -14,8 +15,12 @@ const PROVIDER_BASE_URLS = {
   direct: '',
   openai: 'https://api.openai.com',
   openrouter: 'https://openrouter.ai/api',
-  local: 'http://127.0.0.1:11434'
+  local: 'http://127.0.0.1:11434',
+  'opencode-go': 'https://opencode.ai/zen/go/v1',
+  opencode: 'https://opencode.ai/zen/go/v1'
 };
+
+const REASONING_EFFORTS = ['low', 'medium', 'high'];
 
 function withTimeout(ms = 30000) {
   const controller = new AbortController();
@@ -23,14 +28,15 @@ function withTimeout(ms = 30000) {
   return { controller, done: () => clearTimeout(timeout) };
 }
 
-async function postJson(url, body, token, timeoutMs) {
+async function postJson(url, body, token, timeoutMs, extraHeaders = {}) {
   const { controller, done } = withTimeout(timeoutMs);
   try {
     const response = await fetch(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        ...(token ? { authorization: `Bearer ${token}` } : {})
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...extraHeaders
       },
       body: JSON.stringify(body),
       signal: controller.signal
@@ -42,13 +48,36 @@ async function postJson(url, body, token, timeoutMs) {
   }
 }
 
+function contentToText(content) {
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part === 'string' ? part : part?.text || ''))
+      .filter(Boolean)
+      .join('');
+  }
+  return typeof content === 'string' ? content : '';
+}
+
 function textFromChatResponse(response) {
-  return response?.choices?.[0]?.message?.content || response?.message?.content || response?.content || response?.text || response?.reply || '';
+  const primary = contentToText(response?.choices?.[0]?.message?.content);
+  if (primary) return primary;
+  return contentToText(response?.message?.content)
+    || contentToText(response?.content)
+    || response?.text
+    || response?.reply
+    || '';
+}
+
+function resolveChatEndpoint(rawBase) {
+  if (/\/chat\/completions$/i.test(rawBase)) return rawBase;
+  if (/\/v\d+$/i.test(rawBase)) return `${rawBase}/chat/completions`;
+  return `${rawBase}/v1/chat/completions`;
 }
 
 export class LlmClient {
   constructor(config = {}) {
     this.config = config;
+    this.sessionId = String(config.llmSessionId || '').trim() || `ses_${randomUUID()}`;
   }
 
   provider() {
@@ -64,16 +93,26 @@ export class LlmClient {
   modelForProvider() {
     const provider = this.provider();
     if (this.config.llmModel) return this.config.llmModel;
+    if (provider === 'opencode-go' || provider === 'opencode') return 'deepseek-v4.1-flash';
     if (provider === '9router' || provider === 'ninerouter') return 'openai/gpt-4o-mini';
     if (provider === 'openai') return 'gpt-4o-mini';
     if (provider === 'local') return 'llama3.1';
     return 'default';
   }
 
-  async complete({ system, user }) {
+  reasoningEffort(override = '') {
+    const effort = String(
+      override
+      || this.config.llmReasoningEffort
+      || (['opencode-go', 'opencode'].includes(this.provider()) ? 'low' : '')
+    ).trim().toLowerCase();
+    return REASONING_EFFORTS.includes(effort) ? effort : '';
+  }
+
+  async complete({ system, user, maxTokens, reasoningEffort, temperature } = {}) {
     const provider = this.provider();
     if (provider === 'off') return { ok: false, provider: 'off', text: '', error: 'disabled' };
-    if (this.httpBaseUrl()) return this.completeHttp({ system, user });
+    if (this.httpBaseUrl()) return this.completeHttp({ system, user, maxTokens, reasoningEffort, temperature });
     if (['auto', 'openclaw', 'openclaw-auto'].includes(provider)) return this.completeOpenClaw({ system, user });
     return { ok: false, provider, text: '', error: 'not_configured' };
   }
@@ -87,6 +126,7 @@ export class LlmClient {
       enabled: provider !== 'off' && Boolean(baseUrl || discovered),
       transport: baseUrl ? 'openai-compatible-http' : discovered ? 'openclaw-discovery' : 'none',
       model: this.config.llmModel || discovered?.model || (baseUrl ? this.modelForProvider() : ''),
+      reasoningEffort: this.reasoningEffort(),
       apiKeyConfigured: Boolean(this.config.llmApiKey || discovered?.token),
       timeoutMs: Number(this.config.llmTimeoutMs) || 30000,
       maxTokens: Number(this.config.llmMaxTokens) || 220,
@@ -94,20 +134,54 @@ export class LlmClient {
     };
   }
 
-  async completeHttp({ system, user }) {
+  async completeHttp({ system, user, maxTokens, reasoningEffort, temperature } = {}) {
     const provider = this.provider();
-    const baseUrl = this.httpBaseUrl().replace(/\/+$/, '').replace(/\/v1$/i, '');
+    const rawBase = this.httpBaseUrl().replace(/\/+$/, '');
+    const endpoint = resolveChatEndpoint(rawBase);
     const model = this.modelForProvider();
+    const effort = this.reasoningEffort(reasoningEffort);
+    const isOpenCodeGo = provider === 'opencode-go' || provider === 'opencode' || /opencode\.ai/i.test(rawBase);
+    const explicitMaxTokens = Number(maxTokens) > 0;
+    let resolvedMaxTokens = Number(maxTokens) || Number(this.config.llmMaxTokens) || 220;
+    if (isOpenCodeGo && !explicitMaxTokens && resolvedMaxTokens < 512) resolvedMaxTokens = 512;
+    const requestedTemperature = Number(temperature);
+    const resolvedTemperature = temperature === undefined || temperature === null || temperature === '' || !Number.isFinite(requestedTemperature)
+      ? 0.2
+      : requestedTemperature;
+    const body = {
+      model,
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      temperature: resolvedTemperature,
+      max_tokens: resolvedMaxTokens
+    };
+    if (effort) body.reasoning_effort = effort;
+    const extraHeaders = isOpenCodeGo
+      ? { 'user-agent': 'opencode/2.4.4', 'x-opencode-session': this.sessionId }
+      : {};
     try {
-      const response = await postJson(`${baseUrl}/v1/chat/completions`, {
+      const response = await postJson(
+        endpoint,
+        body,
+        this.config.llmApiKey,
+        Number(this.config.llmTimeoutMs) || 30000,
+        extraHeaders
+      );
+      return {
+        ok: true,
+        provider: provider === 'auto' ? 'http-chat' : provider,
+        endpoint,
         model,
-        messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-        temperature: 0.2,
-        max_tokens: Number(this.config.llmMaxTokens) || 220
-      }, this.config.llmApiKey, Number(this.config.llmTimeoutMs) || 30000);
-      return { ok: true, provider: provider === 'auto' ? 'http-chat' : provider, endpoint: '/v1/chat/completions', model, text: textFromChatResponse(response), raw: response };
+        reasoningEffort: effort || undefined,
+        text: textFromChatResponse(response),
+        raw: response
+      };
     } catch (error) {
-      return { ok: false, provider: provider === 'auto' ? 'http-chat' : provider, error: error instanceof Error ? error.message : String(error), text: '' };
+      return {
+        ok: false,
+        provider: provider === 'auto' ? 'http-chat' : provider,
+        error: error instanceof Error ? error.message : String(error),
+        text: ''
+      };
     }
   }
 

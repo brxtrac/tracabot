@@ -323,9 +323,9 @@ test('loadConfig parses creator-curator and appeal limits', () => {
     TRACABOT_CREATOR_CURATOR_READ_TOKEN: 'creator-read-token-123456'
   };
   assert.throws(() => loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'http://creator.example' }), /HTTPS outside exact loopback/);
-  assert.throws(() => loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'https://user:pass@creator.example' }), /credentials/);
+  assert.throws(() => loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'https://[REDACTED_USER]:[REDACTED_PASS]@creator.example' }), /credentials/);
   assert.throws(() => loadConfig({ TRACABOT_CREATOR_SUBMIT_URL: 'http://creator.example/api' }), /HTTPS outside exact loopback/);
-  assert.throws(() => loadConfig({ TRACABOT_CREATOR_SUBMIT_URL: 'https://user:pass@creator.example/api' }), /credentials/);
+  assert.throws(() => loadConfig({ TRACABOT_CREATOR_SUBMIT_URL: 'https://[REDACTED_USER]:[REDACTED_PASS]@creator.example/api' }), /credentials/);
   assert.equal(loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'http://127.0.0.1:8787' }).creatorCuratorUrl, 'http://127.0.0.1:8787');
   assert.equal(loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'http://[::1]:8787' }).creatorCuratorUrl, 'http://[::1]:8787');
   assert.equal(loadConfig({ TRACABOT_CREATOR_SUBMIT_URL: 'http://127.0.0.1:8787/api/public/evidence' }).creatorSubmitUrl, 'http://127.0.0.1:8787/api/public/evidence');
@@ -438,4 +438,47 @@ test('loadConfig defaults autonomous campaign enforcement off and parses valid o
   assert.throws(() => loadConfig({ TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS: '1' }), /TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS/);
   assert.throws(() => loadConfig({ TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS: '0' }), /TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS/);
   assert.throws(() => loadConfig({ TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE: '65' }), /TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE/);
+});
+
+test('loadConfig parses LLM reasoning and scam-reasoning controls', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.llmReasoningEffort, '');
+  assert.equal(defaults.llmScamReasoning, false);
+  assert.equal(defaults.llmScamReasoningMinConfidence, 85);
+  assert.equal(defaults.llmScamReasoningRateLimitPerMin, 10);
+
+  const configured = loadConfig({
+    TRACABOT_LLM_REASONING_EFFORT: ' High ',
+    TRACABOT_LLM_SCAM_REASONING: 'true',
+    TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE: '90',
+    TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN: '25'
+  });
+  assert.equal(configured.llmReasoningEffort, 'high');
+  assert.equal(configured.llmScamReasoning, true);
+  assert.equal(configured.llmScamReasoningMinConfidence, 90);
+  assert.equal(configured.llmScamReasoningRateLimitPerMin, 25);
+
+  assert.equal(loadConfig({ TRACABOT_LLM_REASONING_EFFORT: 'low' }).llmReasoningEffort, 'low');
+  assert.equal(loadConfig({ TRACABOT_LLM_REASONING_EFFORT: 'medium' }).llmReasoningEffort, 'medium');
+  assert.throws(() => loadConfig({ TRACABOT_LLM_REASONING_EFFORT: 'extreme' }), /TRACABOT_LLM_REASONING_EFFORT must be low, medium, or high/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING: 'maybe' }), /Invalid boolean/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE: '69' }), /TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE must be a number from 70 to 100/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE: '101' }), /TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE must be a number from 70 to 100/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN: '0' }), /TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN must be an integer from 1 to 60/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN: '61' }), /TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN must be an integer from 1 to 60/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN: '2.5' }), /TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN must be an integer from 1 to 60/);
+});
+
+test('loadConfig accepts TRACABOT_LLM_MAX_TOKENS up to 4096 and validates bounds', () => {
+  assert.equal(loadConfig({}).llmMaxTokens, 220);
+  assert.equal(loadConfig({ TRACABOT_LLM_MAX_TOKENS: '4096' }).llmMaxTokens, 4096);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_MAX_TOKENS: '31' }), /TRACABOT_LLM_MAX_TOKENS must be a number from 32 to 4096/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_MAX_TOKENS: '4097' }), /TRACABOT_LLM_MAX_TOKENS must be a number from 32 to 4096/);
+});
+
+test('loadConfig falls back to OPENCODE_GO_API_KEY for OpenCode providers', () => {
+  assert.equal(loadConfig({ TRACABOT_LLM_PROVIDER: 'opencode-go', OPENCODE_GO_API_KEY: 'oc-key' }).llmApiKey, 'oc-key');
+  assert.equal(loadConfig({ TRACABOT_LLM_PROVIDER: 'opencode', OPENCODE_GO_API_KEY: 'oc-key' }).llmApiKey, 'oc-key');
+  assert.equal(loadConfig({ TRACABOT_LLM_PROVIDER: 'http', OPENCODE_GO_API_KEY: 'oc-key' }).llmApiKey, '');
+  assert.equal(loadConfig({ TRACABOT_LLM_PROVIDER: 'opencode-go', TRACABOT_LLM_API_KEY: 'explicit', OPENCODE_GO_API_KEY: 'oc-key' }).llmApiKey, 'explicit');
 });
