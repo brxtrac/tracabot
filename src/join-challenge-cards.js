@@ -283,8 +283,10 @@ export function createLiveJoinCardProvider({ dkg = null, store = null, config = 
   }
   function selectCard({ allowLive = true } = {}) {
     const fallback = Array.isArray(staticFallback) && staticFallback.length > 0 ? staticFallback : STATIC_MEMORY_CARD_CHALLENGES;
-    const pool = allowLive === true && liveCards.length > 0 ? liveCards : fallback;
+    const usingLive = allowLive === true && liveCards.length > 0;
+    const pool = usingLive ? liveCards : fallback;
     const picked = reshuffleJoinCard(pool[randomInt(pool.length)]);
+    if (!picked.source) picked.source = usingLive ? LIVE_SOURCE : STATIC_SOURCE;
     if (typeof picked.id === 'string' && picked.id.length > 14) picked.id = picked.id.slice(0, 14);
     const size = Array.isArray(picked.options) ? picked.options.length : 0;
     if (!Number.isInteger(picked.answerIndex) || picked.answerIndex < 0 || picked.answerIndex >= size) picked.answerIndex = 0;
