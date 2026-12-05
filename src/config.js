@@ -351,7 +351,7 @@ export function loadConfig(env = process.env) {
   const dkgWrites = parseBoolean(env.TRACABOT_DKG_WRITES, true);
   const dkgPseudonymKey = String(env.TRACABOT_DKG_PSEUDONYM_KEY || '');
   // Clear, high-evidence known-campaign auto-ban (SangMata renames + prior ban roots).
-  // Independent of broad TRACABOT_AUTO_BAN so BC GAME-class waves can be removed without re-enabling all classifier bans.
+  // Independent of broad TRACABOT_AUTO_BAN so corroborated ban-history campaign waves can be removed without re-enabling all classifier bans.
   const knownCampaignAutoBan = parseBoolean(env.TRACABOT_KNOWN_CAMPAIGN_AUTO_BAN, true);
   const knownCampaignMinBanRoots = Number(env.TRACABOT_KNOWN_CAMPAIGN_MIN_BAN_ROOTS || 2);
   const knownCampaignPatterns = parseKnownCampaignPatterns(env.TRACABOT_KNOWN_CAMPAIGN_PATTERNS || '');

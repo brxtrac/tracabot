@@ -178,3 +178,55 @@ test('evaluateAutonomousEnforcement Path 2 active scam ban and Path 3 restrict/d
   });
   assert.equal(uncorroboratedHigh.action, 'delete_and_review');
 });
+
+test('evaluateAutonomousEnforcement bans ban_history_alias only with active spam/scam content and never on display name alone', () => {
+  const target = { id: 7004, first_name: 'NovaBet VIP' };
+  const aliasCampaign = {
+    indicators: { domains: [], wallets: [], telegramTargets: [], templates: [], aliases: ['novabetvip'], hasScamContent: false },
+    bestMatch: {
+      campaignKey: 'ban_history_alias:novabetvip',
+      indicatorType: 'ban_history_alias',
+      indicatorValue: 'novabetvip',
+      status: 'confirmed_campaign',
+      confidence: 90,
+      banHistoryActorCount: 3,
+      evidenceRootIds: ['dkg-ban-1', 'dkg-ban-2'],
+      reasons: ['3 distinct admin-banned accounts in SWM/ban history matched this ban history alias']
+    },
+    confirmedMatch: {
+      campaignKey: 'ban_history_alias:novabetvip',
+      indicatorType: 'ban_history_alias',
+      indicatorValue: 'novabetvip',
+      status: 'confirmed_campaign',
+      confidence: 90,
+      banHistoryActorCount: 3,
+      evidenceRootIds: ['dkg-ban-1', 'dkg-ban-2'],
+      reasons: ['3 distinct admin-banned accounts in SWM/ban history matched this ban history alias']
+    }
+  };
+
+  // Name alone with no scam/spam content must NEVER ban
+  const benignDecision = evaluateAutonomousEnforcement({
+    target,
+    risk: { is_scam: false, confidence: 0, concrete_signal_count: 0, patterns: [] },
+    campaignMatch: aliasCampaign,
+    chatId: '-1001',
+    policy: BASE_POLICY
+  });
+  assert.notEqual(benignDecision.action, 'ban');
+
+  // Active spamming/scam content + learned SWM ban-history alias DOES ban without sweeping others
+  const spamDecision = evaluateAutonomousEnforcement({
+    target,
+    risk: { is_scam: true, confidence: 80, concrete_signal_count: 2, patterns: ['gambling-promotion', 'urgency-pressure'] },
+    campaignMatch: {
+      ...aliasCampaign,
+      indicators: { ...aliasCampaign.indicators, hasScamContent: true }
+    },
+    chatId: '-1001',
+    policy: BASE_POLICY
+  });
+  assert.equal(spamDecision.action, 'ban');
+  assert.equal(spamDecision.source, 'autonomous_campaign_auto_ban');
+  assert.equal(spamDecision.triggerWaveSweep, false);
+});

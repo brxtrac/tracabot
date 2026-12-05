@@ -9,7 +9,7 @@ const CONFUSABLE_CHAR_MAP = Object.freeze({
   α: 'a', Α: 'A', ε: 'e', Ε: 'E', ο: 'o', Ο: 'O', ρ: 'p', Ρ: 'P',
   τ: 't', Τ: 'T', χ: 'x', Χ: 'X'
 });
-const GAMBLING_CONTEXT = /\b(?:bc\s*games?|casino|gambl(?:e|ing)|sportsbooks?|bet(?:s|ting)?|wager(?:s|ing)?|slots?)\b/i;
+const GAMBLING_CONTEXT = /\b(?:casino|gambl(?:e|ing)|sportsbooks?|bet(?:s|ting)?|wager(?:s|ing)?|slots?|jackpots?|roulette|poker)\b/i;
 const PROMOTIONAL_OFFER = /\b(?:bonuses?|free\s+(?:money|cash|credit)|giveaways?|new\s+(?:players?|users?|customers?)|sign[ -]?up|welcome\s+(?:offers?|bonuses?)|dropping\s+\$?\s*\d|claim\s+\$?\s*\d)\b/i;
 const PRESSURE_OR_PAYMENT = /\b(?:urgent|hurry|last chance|limited|now|expires?|instant(?:ly)?|get in|hit(?:s)?\s+(?:your\s+)?wallet|funds?\s+(?:hit|arrive|credit))\b/i;
 const PROMOTIONAL_ACTION = /\b(?:claim\s+(?:the\s+)?bonus|claim\s+\$?\s*\d|sign[ -]?up\s+now|join\s+now|get\s+in\s+now|funds?\s+(?:hit|arrive|credit)(?:s)?\s+(?:your\s+)?wallet|wallet\s+instant(?:ly)?)\b/i;

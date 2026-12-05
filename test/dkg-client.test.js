@@ -420,9 +420,11 @@ test('extracts gambling promotion patterns from emoji-obfuscated offers', () => 
   assert.deepEqual(extractPatterns(text), ['gambling-promotion']);
 });
 
-test('extracts gambling promotion patterns from fullwidth campaign text', () => {
-  const text = 'ＢＣ ＧＡＭＥ bonus for new players. Claim the bonus and get in now.';
-  assert.deepEqual(extractPatterns(text), ['gambling-promotion']);
+test('extracts gambling promotion patterns from fullwidth campaign text without hardcoded brand names', () => {
+  const genericText = 'ＣＡＳＩＮＯ bonus for new players. Claim the bonus and get in now.';
+  assert.deepEqual(extractPatterns(genericText), ['gambling-promotion']);
+  const brandOnlyText = 'ＢＣ ＧＡＭＥ bonus for new players. Claim the bonus and get in now.';
+  assert.deepEqual(extractPatterns(brandOnlyText), []);
 });
 
 test('does not extract gambling promotion patterns from ordinary discussion', () => {
@@ -1820,4 +1822,124 @@ test('a write with no graph and no operation ID is stored as unconfirmed and nev
   const confirmed = await withReceipt.writeEvent({ id: 'with-receipt', event_type: 'fraud_finding', payload: { confidence: 95, local_confidence: 90 } });
   assert.equal(confirmed.share_status, 'confirmed');
   assert.equal(isPublicEvidence({ event_type: 'fraud_finding', dkg: confirmed }), true);
+});
+
+test('eventTriples writes hashed templates and tg refs without exposing raw t.me invites, and SWM queries all ban-history indicators', async () => {
+  const adapterClient = makeAdapterClient();
+  const dkg = new DkgClient({ contextGraph: 'tracabot', dkgPublishVerified: false }, { adapterClient });
+  const tplFp = 'tpl_sha256:' + 'a'.repeat(24);
+  const { publicTelegramTargetRef } = await import('../src/campaign-detector.js');
+  const tgHash = publicTelegramTargetRef('t.me/+SecretInviteXYZ');
+
+  const written = await dkg.writeEvent({
+    id: 'ban-swm-1',
+    event_type: 'ban_executed',
+    timestamp: '2026-06-01T00:00:00.000Z',
+    chat: { id: -1001, title: 'Group' },
+    user: { id: '501', first_name: 'NovaBet VIP' },
+    payload: {
+      admin_verified: true,
+      confidence: 0,
+      claim_level: 'admin_enforcement',
+      exact_hostnames: ['evil-swm.example'],
+      telegram_targets: ['t.me/+SecretInviteXYZ'],
+      template_fingerprint: tplFp,
+      ban_context: {
+        category: 'spam',
+        severity: 'medium',
+        confidence: 60,
+        observed_message_count: 1,
+        text_message_count: 1,
+        indicators: {
+          domains: ['evil-swm.example'],
+          wallets: [],
+          patterns: ['gambling-promotion'],
+          templates: [tplFp],
+          telegram_targets: [tgHash]
+        }
+      },
+      evidence: ['native admin ban']
+    }
+  });
+  const tripleStr = JSON.stringify(written.triples);
+  assert.doesNotMatch(tripleStr, /SecretInviteXYZ|NovaBet/);
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#exactHostname') && t.object === '"evil-swm.example"'));
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#templateFingerprint') && t.object === JSON.stringify(tplFp)));
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#telegramTargetRef') && t.object === JSON.stringify(tgHash)));
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#banContextTemplate') && t.object === JSON.stringify(tplFp)));
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#banContextTelegramTarget') && t.object === JSON.stringify(tgHash)));
+
+  const aliasToken = pseudonym(TEST_PSEUDONYM_KEY, 'telegram-alias', 'novabetvip');
+  const actorToken = pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '501');
+  const calls = [];
+  dkg.queryBindings = async (sparql, opts) => {
+    calls.push({ sparql, opts });
+    if (opts.view !== 'shared-working-memory') return [];
+    return [
+      {
+        g: 'did:dkg:context-graph:tracabot/_shared_memory/10',
+        s: 'https://tracabot.org/ontology#event/ban-swm-1',
+        indicator: JSON.stringify(aliasToken),
+        kind: 'alias_token',
+        eventType: 'ban_executed',
+        claimLevel: 'admin_enforcement',
+        confidence: '0',
+        adminVerified: 'true',
+        actorIdentity: actorToken
+      },
+      {
+        g: 'did:dkg:context-graph:tracabot/_shared_memory/10',
+        s: 'https://tracabot.org/ontology#event/ban-swm-1',
+        indicator: JSON.stringify(tplFp),
+        kind: 'template',
+        eventType: 'ban_executed',
+        claimLevel: 'admin_enforcement',
+        confidence: '0',
+        adminVerified: 'true',
+        actorIdentity: actorToken
+      },
+      {
+        g: 'did:dkg:context-graph:tracabot/_shared_memory/11',
+        s: 'https://tracabot.org/ontology#event/ban-swm-retracted',
+        indicator: JSON.stringify(aliasToken),
+        kind: 'alias_token',
+        eventType: 'ban_executed',
+        claimLevel: 'admin_enforcement',
+        claimState: 'retracted',
+        confidence: '0',
+        actorIdentity: 'hmac:v1:' + '9'.repeat(64)
+      }
+    ];
+  };
+  const queried = await dkg.queryCampaignIndicators({
+    domains: ['evil-swm.example'],
+    templates: [tplFp],
+    telegramTargets: ['t.me/+SecretInviteXYZ'],
+    aliases: ['NovaBet VIP']
+  });
+  assert.equal(queried.ok, true);
+  assert.equal(queried.campaigns.length, 1);
+  assert.equal(queried.campaigns[0].actorId, actorToken);
+  assert.deepEqual(queried.campaigns[0].matchedAliases, ['novabetvip']);
+  assert.deepEqual(queried.campaigns[0].templates, [tplFp]);
+  assert.match(calls[0].sparql, /banContextDomain|banContextTemplate|banContextTelegramTarget/);
+  assert.match(calls[0].sparql, /actorAliasToken/);
+
+  // HMAC aliasToken query inside queryCampaignModerationRoots
+  const modRoots = await dkg.queryCampaignModerationRoots({ fingerprints: ['NovaBet VIP'] });
+  assert.equal(modRoots.events.length, 0); // queryCampaignModerationRoots mock didn't return aliasToken; verify SPARQL includes HMAC aliasToken
+  assert.ok(calls.some((c) => c.sparql.includes('aliasToken')));
+
+  // SWM summary counts & fail-open behavior
+  dkg.queryBindings = async () => [
+    { g: 'did:dkg:context-graph:tracabot/_shared_memory/1', s: 'https://tracabot.org/ontology#event/b1', eventType: 'ban_executed', actorIdentity: 'hmac:v1:' + '1'.repeat(64), actorAliasToken: 'hmac:v1:' + 'a'.repeat(64) },
+    { g: 'did:dkg:context-graph:tracabot/_shared_memory/2', s: 'https://tracabot.org/ontology#event/b2', eventType: 'ban_executed', actorIdentity: 'hmac:v1:' + '2'.repeat(64), targetAliasToken: 'hmac:v1:' + 'a'.repeat(64) },
+    { g: 'did:dkg:context-graph:tracabot/_shared_memory/3', s: 'https://tracabot.org/ontology#event/u1', eventType: 'review_upheld', actorIdentity: 'hmac:v1:' + '3'.repeat(64) }
+  ];
+  const summary = await dkg.querySwmBanCampaignSummary({ maxAgeMs: 0 });
+  assert.equal(summary.ok, true);
+  assert.equal(summary.banCount, 2);
+  assert.equal(summary.upheldCount, 1);
+  assert.equal(summary.distinctBannedActors, 3);
+  assert.equal(summary.repeatedAliasClusters, 1);
 });

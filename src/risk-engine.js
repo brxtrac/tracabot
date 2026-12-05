@@ -101,7 +101,7 @@ export function isObviousLocalScam(risk = {}) {
   );
 }
 
-/** Normalize campaign / display labels for fingerprint matching (e.g. "BC GAME" → "bcgame"). */
+/** Normalize campaign / display labels for fingerprint matching across obfuscated variants. */
 export function normalizeCampaignLabel(value = '') {
   return String(value || '')
     .normalize('NFKC')
@@ -110,13 +110,8 @@ export function normalizeCampaignLabel(value = '') {
     .replace(/[^a-z0-9]/g, '');
 }
 
-/** Built-in high-evidence campaign name fingerprints (extend via TRACABOT_KNOWN_CAMPAIGN_PATTERNS). */
-export const DEFAULT_KNOWN_CAMPAIGN_PATTERNS = [
-  'bcgame',
-  'bc.game',
-  'bc games',
-  'bcgaming'
-].map(normalizeCampaignLabel).filter(Boolean);
+/** Built-in name patterns are empty; campaigns are learned dynamically from admin ban history & SWM (optionally extend via TRACABOT_KNOWN_CAMPAIGN_PATTERNS). */
+export const DEFAULT_KNOWN_CAMPAIGN_PATTERNS = Object.freeze([]);
 
 export function campaignLabelsFromTarget(target = {}) {
   return [
@@ -135,7 +130,7 @@ export function matchKnownCampaignFingerprint(target = {}, patterns = DEFAULT_KN
     normalized: normalizeCampaignLabel(value),
     tokens: String(value || '').normalize('NFKC').toLowerCase().match(/[a-z0-9]+/g) || []
   })).filter((label) => label.normalized);
-  const needles = (patterns?.length ? patterns : DEFAULT_KNOWN_CAMPAIGN_PATTERNS)
+  const needles = (Array.isArray(patterns) ? patterns : [])
     .map(normalizeCampaignLabel)
     .filter(Boolean);
   if (!labels.length || !needles.length) return null;

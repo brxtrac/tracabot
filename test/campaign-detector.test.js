@@ -8,6 +8,7 @@ import {
   buildSuite1CampaignAdvisory,
   detectCampaignClusters,
   extractCampaignIndicators,
+  extractLearnedBanHistoryAliases,
   matchMessageToCampaigns,
   normalizeExactHostname,
   publicTelegramTargetRef
@@ -233,4 +234,60 @@ test('detectCampaignClusters honors cross-community DKG roots, local review_uphe
   assert.deepEqual(advisory.exactHostnames, ['drop-claim.example']);
   assert.ok(advisory.evidenceRootRefs[0].startsWith('ref_'));
   assert.doesNotMatch(JSON.stringify(advisory), /SecretPrivateInvite|raw-secret-event-1/);
+});
+
+test('campaign detector learns from >=2 non-overturned SWM & local admin bans while single native ban stays suspected', () => {
+  const learned = extractLearnedBanHistoryAliases([
+    { id: 'ban-1', event_type: 'ban_executed', timestamp: new Date(NOW - 5000).toISOString(), user: { id: '1001', first_name: 'NovaBet - Promo' }, payload: { admin_verified: true } },
+    { id: 'ban-2', event_type: 'ban_executed', timestamp: new Date(NOW - 4000).toISOString(), user: { id: '1002', first_name: 'NovaBet - Bonus' }, payload: { admin_verified: true } },
+    { id: 'ban-single', event_type: 'ban_executed', timestamp: new Date(NOW - 3000).toISOString(), user: { id: '1003', first_name: 'UniquePerson' }, payload: { admin_verified: true } },
+    { id: 'ban-generic', event_type: 'ban_executed', timestamp: new Date(NOW - 2000).toISOString(), user: { id: '1004', first_name: 'Admin' }, payload: { admin_verified: true } },
+    { id: 'ban-generic-2', event_type: 'ban_executed', timestamp: new Date(NOW - 1000).toISOString(), user: { id: '1005', first_name: 'Admin' }, payload: { admin_verified: true } }
+  ], { now: NOW, minActors: 2 });
+  assert.ok(learned.some((item) => item.alias === 'novabet' && item.distinctActorCount === 2));
+  assert.equal(learned.some((item) => item.alias === 'uniqueperson'), false);
+  assert.equal(learned.some((item) => item.alias === 'admin'), false);
+
+  const singleNative = detectCampaignClusters({
+    now: NOW,
+    events: [{
+      id: 'native-1',
+      event_type: 'ban_executed',
+      timestamp: new Date(NOW - 10_000).toISOString(),
+      chat: { id: '-1001' },
+      user: { id: '2001', first_name: 'SpinHub VIP' },
+      payload: {
+        campaign_root_eligible: false,
+        admin_verified: true,
+        ban_context: { category: 'spam', indicators: { domains: ['spinhub-drop.example'], templates: ['tpl_sha256:' + 'a'.repeat(24)] } }
+      }
+    }]
+  });
+  assert.equal(singleNative.find((c) => c.campaignKey === 'domain:spinhub-drop.example')?.status, 'suspected_campaign');
+  assert.equal(singleNative.find((c) => c.campaignKey === 'ban_history_alias:spinhubvip')?.status, 'suspected_campaign');
+
+  const swmTwoBans = detectCampaignClusters({
+    now: NOW,
+    events: [{
+      id: 'overturned-local',
+      event_type: 'review_overturned',
+      timestamp: new Date(NOW - 1000).toISOString(),
+      payload: { target_event_id: 'swm-ban-retracted' }
+    }],
+    dkgCampaigns: [
+      { eventId: 'swm-ban-1', eventType: 'ban_executed', claimLevel: 'admin_enforcement', actorId: 'hmac:v1:' + '1'.repeat(64), matchedAliases: ['spinhubvip'], templates: ['tpl_sha256:' + 'b'.repeat(24)], telegramTargetRefs: ['tg_target_sha256:' + 'c'.repeat(24)], created: new Date(NOW - 40 * 86400_000).toISOString() },
+      { eventId: 'swm-ban-2', eventType: 'ban_executed', claimLevel: 'admin_enforcement', actorId: 'hmac:v1:' + '2'.repeat(64), matchedAliases: ['spinhubvip'], templates: ['tpl_sha256:' + 'b'.repeat(24)], telegramTargetRefs: ['tg_target_sha256:' + 'c'.repeat(24)], created: new Date(NOW - 20 * 86400_000).toISOString() },
+      { eventId: 'swm-ban-retracted', eventType: 'ban_executed', claimLevel: 'admin_enforcement', actorId: 'hmac:v1:' + '3'.repeat(64), matchedAliases: ['retractedwave'], created: new Date(NOW - 5000).toISOString() },
+      { eventId: 'swm-ban-retracted-2', eventType: 'ban_executed', claimLevel: 'admin_enforcement', actorId: 'hmac:v1:' + '4'.repeat(64), matchedAliases: ['retractedwave'], created: new Date(NOW - 4000).toISOString() }
+    ]
+  });
+  assert.equal(swmTwoBans.find((c) => c.campaignKey === 'template:tpl_sha256:' + 'b'.repeat(24))?.status, 'confirmed_campaign');
+  assert.equal(swmTwoBans.find((c) => c.campaignKey === 'tg_target_ref:tg_target_sha256:' + 'c'.repeat(24))?.status, 'confirmed_campaign');
+  const confirmedAlias = swmTwoBans.find((c) => c.campaignKey === 'ban_history_alias:spinhubvip');
+  assert.equal(confirmedAlias?.status, 'confirmed_campaign');
+  assert.equal(confirmedAlias?.banHistoryActorCount, 2);
+  assert.equal(swmTwoBans.find((c) => c.campaignKey === 'ban_history_alias:retractedwave')?.status, 'suspected_campaign');
+  const aliasAdvisory = buildSuite1CampaignAdvisory(confirmedAlias);
+  assert.ok(aliasAdvisory.campaignKey.startsWith('alias_sha256:'));
+  assert.doesNotMatch(JSON.stringify(aliasAdvisory), /spinhubvip/i);
 });

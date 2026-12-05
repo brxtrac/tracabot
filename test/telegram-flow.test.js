@@ -153,7 +153,7 @@ function makeBot({ canBan, trustedUserIds = [1], analyzer: analyzerOverride = nu
 
 function enableCampaignPolicy(bot, chatId = -100) {
   bot.store.append({ id: `campaign-opt-in:${chatId}`, event_type: 'campaign_policy_setting_changed',
-    chat: { id: chatId }, payload: { campaign_policy_id: 'bcgame', enabled: true } });
+    chat: { id: chatId }, payload: { campaign_policy_id: 'autonomous_scam_campaigns', enabled: true } });
 }
 
 function seedLocalReview(bot, target, chatId = -100, { overturned = false, targetEventId = 'underlying-finding' } = {}) {
@@ -221,36 +221,38 @@ test('record stamps claim levels and keeps admin bans as enforcement evidence on
   assert.equal(model.payload.claim_level, 'observation');
 });
 
-test('campaign settings add/remove persists per chat with explicit opt-in and safety text', async () => {
+test('campaign settings add/remove persists per chat with explicit opt-in and SWM/ban-history text', async () => {
   const { bot, calls, dkgWrites } = makeBot({ canBan: true });
   const chat = { id: -100, type: 'channel' };
   const panel = await openMenuPanel(bot, calls, chat, { id: 1 }, 'Settings');
   await bot.handleCallbackQuery({ id: 'campaign-menu', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(panel, 'Campaign policies').callback_data });
   const campaigns = lastPayload(calls, 'editMessageText');
-  assert.match(campaigns.text, /BC GAME: not added \(off\)/);
-  assert.match(campaigns.text, /exact Telegram ID trusted prior admin-ban OR/);
-  assert.match(campaigns.text, /shared domain or wallet/);
-  assert.match(campaigns.text, /Name alone never bans. Overturned decisions are protected/);
-  await bot.handleCallbackQuery({ id: 'campaign-add', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(campaigns, 'Add BC GAME').callback_data });
-  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'bcgame'), true);
-  assert.equal(bot.chatCampaignPolicyEnabled(-200, 'bcgame'), false);
+  assert.doesNotMatch(campaigns.text, /BC GAME/i);
+  assert.match(campaigns.text, /Autonomous Scam & Campaign Auto-Ban: ⚪ off \(opt-in\)/);
+  assert.match(campaigns.text, /Learned from SWM & admin ban history/);
+  assert.match(campaigns.text, /Display name alone, model output alone, single uncorroborated native admin bans, and warning\/quoted context never auto-ban\. Overturned decisions are protected/);
+  await bot.handleCallbackQuery({ id: 'campaign-add', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(campaigns, 'Enable Autonomous Scam & Campaign Auto-Ban').callback_data });
+  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'autonomous_scam_campaigns'), true);
+  assert.equal(bot.chatCampaignPolicyEnabled(-200, 'autonomous_scam_campaigns'), false);
+  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'bcgame'), false);
   assert.equal(bot.chatCampaignPolicyEnabled(-100, 'unknown'), false);
   const reopened = new EventStore(bot.store.path);
   assert.equal(reopened.all().at(-1).payload.enabled, true);
   reopened.db.close();
   const enabled = lastPayload(calls, 'editMessageText');
-  await bot.handleCallbackQuery({ id: 'campaign-remove', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(enabled, 'Remove BC GAME').callback_data });
-  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'bcgame'), false);
+  await bot.handleCallbackQuery({ id: 'campaign-remove', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(enabled, 'Disable Autonomous Scam & Campaign Auto-Ban').callback_data });
+  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'autonomous_scam_campaigns'), false);
   assert.equal(dkgWrites.length, 0);
 });
 
-test('campaign modifications reject configured non-chat admins, private chats and malformed policies', async () => {
+test('campaign modifications reject configured non-chat admins, private chats and malformed/removed policies', async () => {
   const { bot } = makeBot({ canBan: true, adminIds: ['2'] });
   for (const [from, chat, data] of [
-    [{ id: 2 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:2:bcgame:on'],
-    [{ id: 1 }, { id: 1, type: 'private' }, 'tc:v1:campaign-policy-set:1:bcgame:on'],
+    [{ id: 2 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:2:auto_scam:on'],
+    [{ id: 1 }, { id: 1, type: 'private' }, 'tc:v1:campaign-policy-set:1:auto_scam:on'],
+    [{ id: 1 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:1:bcgame:on'],
     [{ id: 1 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:1:unknown:on'],
-    [{ id: 1 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:1:bcgame:invalid']
+    [{ id: 1 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:1:auto_scam:invalid']
   ]) {
     await bot.handleCallbackQuery({ id: 'forged-policy', from, message: { chat, message_id: 45 }, data });
   }
@@ -266,11 +268,11 @@ test('campaign policy mutations reject cached admins after live demotion', async
     await bot.handleCallbackQuery({
       id: `demoted-admin-${value}`, from: { id: 1 },
       message: { chat: { id: -100, type: 'supergroup' }, message_id: 45 },
-      data: `tc:v1:campaign-policy-set:1:bcgame:${value}`
+      data: `tc:v1:campaign-policy-set:1:auto_scam:${value}`
     });
     assert.ok(calls.some((call) => call.method === 'getChatMember' && call.payload.user_id === 1));
     assert.equal(bot.store.all().length, before);
-    assert.equal(bot.chatCampaignPolicyEnabled(-100, 'bcgame'), value === 'off');
+    assert.equal(bot.chatCampaignPolicyEnabled(-100, 'autonomous_scam_campaigns'), value === 'off');
     assert.ok(calls.some((call) => call.method === 'answerCallbackQuery' && call.payload.text === 'Actual chat admin required'));
   }
 });
@@ -1502,9 +1504,12 @@ test('native admin ban keeps confirmed-scam gating distinct and documents reason
   assert.equal(TELEGRAM_COMMANDS.find((item) => item.command === 'ban').description.includes('automatically'), true);
 });
 
-test('chat_member identity change auto-bans opted-in known campaign with same-chat alias proof', async () => {
+test('chat_member identity change auto-bans opted-in campaign learned from admin bans with same-chat alias proof', async () => {
   const { bot, calls } = makeBot({ canBan: true });
   enableCampaignPolicy(bot, -1001532392671);
+  // Seed 2 distinct prior admin bans (4+ digit Telegram IDs) so campaign label is dynamically learned from ban history (not hardcoded)
+  bot.store.append({ id: 'prior-learned-1', event_type: 'ban_executed', timestamp: new Date().toISOString(), user: { id: '3001', first_name: 'Bc Game' }, payload: { admin_verified: true } });
+  bot.store.append({ id: 'prior-learned-2', event_type: 'ban_executed', timestamp: new Date().toISOString(), user: { id: '3002', first_name: 'Bc Game' }, payload: { admin_verified: true } });
   bot.dkg.queryAdminHistoryForActor = async () => ({
     hasPriorAdminAction: true,
     hasPriorFalsePositive: false,
@@ -1538,7 +1543,7 @@ test('chat_member identity change auto-bans opted-in known campaign with same-ch
   const check = bot.store.all().find((event) => event.event_type === 'identity_campaign_check');
   assert.equal(check.payload.identity_source_id, 94434936);
   assert.match(JSON.stringify(check.payload.evidence), /Rodasio Viela nueva -> Bc Game/);
-  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed');
+  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed' && String(event.user?.id) === '8420821339');
   assert.equal(ban.payload.admin_verified, false);
   assert.equal(ban.payload.identity_source, 'chat_member');
   assert.equal(ban.payload.identity_source_id, 94434936);
@@ -4067,7 +4072,7 @@ test('SangMata poll auto-bans BC GAME campaign with prior ban roots and notifies
 test('SangMata poll auto-bans exact mixed-case Bc Game rename with prior hard evidence', async () => {
   const { bot, calls, dkgWrites } = makeBot({
     canBan: true,
-    configOverrides: { shareConsentChats: ['-100'] },
+    configOverrides: { shareConsentChats: ['-100'], knownCampaignPatterns: ['bc game'] },
     dkgIntel: {
       riskScore: 90,
       reportsAcrossCommunities: 2,
@@ -4097,7 +4102,7 @@ test('SangMata poll auto-bans exact mixed-case Bc Game rename with prior hard ev
   });
 
   assert.ok(calls.some((call) => call.method === 'banChatMember' && String(call.payload.user_id) === '8420821339'));
-  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed' && String(event.user?.id) === '8420821339');
+  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed');
   assert.ok(ban);
   assert.equal(ban.user.sangmata.oldName, 'Rodasio Viela nueva');
   assert.equal(ban.user.sangmata.newName, 'Bc Game');
@@ -4117,6 +4122,7 @@ test('SangMata poll auto-bans exact mixed-case Bc Game rename with prior hard ev
 test('SangMata poll reuses trusted campaign DKG roots across actor IDs', async () => {
   const { bot, calls } = makeBot({
     canBan: true,
+    configOverrides: { knownCampaignPatterns: ['bc game'] },
     dkgIntel: { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [] },
     analyzer: () => ({ is_scam: false, confidence: 0, scam_type: 'unknown', evidence: [], recommended_action: 'ignore' })
   });
@@ -4152,6 +4158,7 @@ test('SangMata poll reuses trusted campaign DKG roots across actor IDs', async (
 test('actor-specific DKG overturn suppresses campaign-root auto-ban', async () => {
   const { bot, calls } = makeBot({
     canBan: true,
+    configOverrides: { knownCampaignPatterns: ['bc game'] },
     dkgIntel: { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [] }
   });
   bot.dkg.queryAdminHistoryForActor = async () => ({
@@ -4233,7 +4240,7 @@ test('SangMata-like username from a non-bot cannot auto-ban', async () => {
 });
 
 test('cross-actor local ban roots require the same current campaign fingerprint', () => {
-  const { bot } = makeBot({ canBan: true });
+  const { bot } = makeBot({ canBan: true, configOverrides: { knownCampaignPatterns: ['bc game'] } });
   const timestamp = new Date().toISOString();
   bot.store.append({ id: 'old-name-root', event_type: 'ban_executed', timestamp, user: { id: '1', first_name: 'Alice' }, payload: {} });
   bot.store.append({ id: 'short-name-root', event_type: 'ban_executed', timestamp, user: { id: '2', first_name: 'BC' }, payload: {} });

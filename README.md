@@ -298,17 +298,18 @@ Published campaign summaries include the campaign key, event count, affected com
 
 ### Autonomous Scam Campaign Detection & Auto-Ban
 
-TRACaBot includes deterministic, fail-closed autonomous scam campaign detection (`src/campaign-detector.js`) and enforcement (`src/auto-ban-policy.js`). Enforcement is opt-in: enable it globally via `TRACABOT_AUTONOMOUS_CAMPAIGN_AUTO_BAN=true` (optionally scoped with `TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS`) or per group by a live Telegram admin via **Settings → Campaign policies → Autonomous Scam & Campaign Auto-Ban**.
+TRACaBot includes deterministic, fail-closed autonomous scam campaign detection (`src/campaign-detector.js`) and enforcement (`src/auto-ban-policy.js`). Enforcement can be enabled globally via `TRACABOT_AUTONOMOUS_CAMPAIGN_AUTO_BAN=true` (optionally scoped with `TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS`) or toggled per group (including overriding the global default) by a live Telegram admin via **Settings → Campaign policies**.
 
-Auto-bans require corroborated concrete evidence from one or more qualifying sources:
+Campaigns are learned dynamically from admin ban history in Shared Working Memory (SWM) and local SQLite storage (no hardcoded campaign brands), and auto-bans require corroborated concrete evidence from one or more qualifying sources:
 
+- **SWM & local admin ban history (`>= 2` distinct banned accounts):** repeated domains, wallets, hashed `t.me/` targets (`tg_target_sha256:...`), durable spam templates (`tpl_sha256:...`), or repeated banned-account alias tokens (`actorAliasToken` / `targetAliasToken`, strictly gated on active channel spam/scam content) from past admin bans and upheld reviews.
 - **Local multi-account scam waves:** `>= 2` distinct non-bot numeric Telegram IDs promoting the same exact non-generic hostname, EVM/BTC/TRON wallet, `t.me/` destination, or obfuscated scam template within the wave window (`TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS`, default 24h), triggering an immediate ban and bounded wave sweep.
 - **Local admin-upheld reviews (`review_upheld`):** confirmed scam reviews with concrete indicators.
-- **Cross-community DKG campaign roots:** corroborated `fraud_campaign` / Shared Working Memory / Verified Memory roots across `>= 2` independent communities matching exact hostnames or wallets.
+- **Cross-community DKG campaign roots:** corroborated `fraud_campaign` / Shared Working Memory / Verified Memory roots across `>= 2` independent communities matching exact hostnames, wallets, templates, or hashed `t.me/` targets.
 - **Signed Creator-Curator attestations:** cryptographically verified (`signature_verified: true`) campaign indicators.
 - **Corroborated multi-signal active scams:** active scam messages (including mixed-script/zero-width obfuscation, seed-phrase theft, crypto-recovery lures, and trading/EA solicitations) combining `>= 3` independent deterministic signals plus a concrete indicator, or DKG-corroborated strong patterns.
 
-Display names or aliases alone, uncorroborated LLM outputs, single native admin bans without concrete fraud corroboration, warnings or quoted scam examples, retracted/overturned history, and generic container domains (`t.me`, `x.com`, `bit.ly`, `github.com`, etc.) **never** authorize an auto-ban. Every ban fails closed without live `getChatMember` admin lookup and bot ban rights, exempts admins/owners/bots, honors `/controls` pause and admin auto-ban override (`review_overturned`), supports private `/appeal`, and emits sanitized Suite 1 exact-host advisories (`tracabot-suite1-campaign-advisory-v1`).
+Display names or aliases alone (without active channel spam/scam content), uncorroborated LLM outputs, single uncorroborated native admin bans, warnings or quoted scam examples, retracted/overturned history, and generic container domains (`t.me`, `x.com`, `bit.ly`, `github.com`, etc.) **never** authorize an auto-ban. Every ban fails closed without live `getChatMember` admin lookup and bot ban rights, exempts admins/owners/bots, honors `/controls` pause and admin auto-ban override (`review_overturned`), supports private `/appeal`, and emits sanitized Suite 1 exact-host advisories (`tracabot-suite1-campaign-advisory-v1`).
 
 ## DKG Join Challenge
 

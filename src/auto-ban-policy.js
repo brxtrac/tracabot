@@ -103,10 +103,29 @@ export function evaluateAutonomousEnforcement({
   const autoDelete = policy.autoDelete === true;
   const autoRestrict = policy.autoRestrict === true;
 
+  const indicators = campaignMatch?.indicators || {};
+  const hasConcreteIndicator = Boolean(
+    (indicators.domains?.length || 0)
+    + (indicators.wallets?.length || 0)
+    + (indicators.telegramTargets?.length || 0)
+    + (indicators.templates?.length || 0)
+    + (risk?.domains?.length || 0)
+    + (risk?.wallets?.length || 0)
+  );
+
   // Path 1: Confirmed scam campaign auto-ban
   const confirmed = campaignMatch?.confirmedMatch;
   const templateScamOk = !confirmed || confirmed.indicatorType !== 'template' || risk?.is_scam === true || Number(risk?.confidence || 0) >= 60;
-  if (confirmed && confirmed.status === 'confirmed_campaign' && Number(confirmed.confidence || 0) >= minConfidence && templateScamOk) {
+  const hasSpamOrScamContent = Boolean(
+    risk?.is_scam === true
+    || Number(risk?.confidence || 0) >= 60
+    || (Array.isArray(risk?.patterns) && risk.patterns.length > 0)
+    || indicators.hasScamContent === true
+  );
+  const aliasSpamOk = !confirmed
+    || confirmed.indicatorType !== 'ban_history_alias'
+    || (hasSpamOrScamContent && (concreteSignals >= 1 || hasConcreteIndicator));
+  if (confirmed && confirmed.status === 'confirmed_campaign' && Number(confirmed.confidence || 0) >= minConfidence && templateScamOk && aliasSpamOk) {
     if (!canBan) {
       if (autoDelete && canDelete) {
         return {
@@ -145,20 +164,12 @@ export function evaluateAutonomousEnforcement({
       indicatorType: confirmed.indicatorType,
       indicatorValue: confirmed.indicatorValue,
       evidenceRootIds: (confirmed.evidenceRootIds || []).slice(0, 10),
-      triggerWaveSweep: Number(confirmed.localWaveActorCount || 0) >= minWaveActors,
-      summary: `Confirmed ${confirmed.indicatorType} scam campaign (${confirmed.reasons?.[0] || 'corroborated evidence'}).`
+      triggerWaveSweep: confirmed.indicatorType !== 'ban_history_alias' && Number(confirmed.localWaveActorCount || 0) >= minWaveActors,
+      summary: `Confirmed ${confirmed.indicatorType.replace(/_/g, ' ')} scam campaign (${confirmed.reasons?.[0] || 'corroborated evidence'}).`
     };
   }
 
   // Path 2: Corroborated active multi-signal scam auto-ban
-  const indicators = campaignMatch?.indicators || {};
-  const hasConcreteIndicator = Boolean(
-    (indicators.domains?.length || 0)
-    + (indicators.wallets?.length || 0)
-    + (indicators.telegramTargets?.length || 0)
-    + (risk?.domains?.length || 0)
-    + (risk?.wallets?.length || 0)
-  );
   const dkgCorroborated = risk?.dkg_backed === true && (risk?.dkg_evidence?.length || 0) > 0 && risk?.strong_local_pattern === true;
   const multiSignalScam = concreteSignals >= 3 && hasConcreteIndicator;
   if (policy.allowActiveScamAutoBan === true && risk?.is_scam === true && Number(risk?.confidence || 0) >= banThreshold && (dkgCorroborated || multiSignalScam)) {

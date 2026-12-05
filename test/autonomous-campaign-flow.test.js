@@ -112,7 +112,13 @@ test('default configuration keeps autonomous campaign auto-ban off in un-opted-i
 test('per-chat opt-in detects 2-account wave, auto-bans both without duplicating on 3rd wave actor, and deletes messages', async () => {
   const { bot, store, calls } = makeAutonomousBot();
   const longAdminKeyboard = bot.campaignSettingsKeyboard('1234567890123', '-1001');
-  assert.ok(longAdminKeyboard[1][0].callback_data.length <= 64);
+  for (const row of longAdminKeyboard) {
+    for (const btn of row) assert.ok(btn.callback_data.length <= 64);
+  }
+  const longSettingsKeyboard = bot.settingsKeyboard('1234567890123', '-1001');
+  for (const row of longSettingsKeyboard) {
+    for (const btn of row) assert.ok(btn.callback_data.length <= 64);
+  }
   await bot.handleCallbackQuery({
     id: 'cb-optin',
     from: { id: 1, username: 'admin' },
@@ -259,4 +265,201 @@ test('/controls override unbans autonomous ban, prevents re-ban, supports /appea
 
   await bot.handleMessage(groupMessage({ userId: 8002, messageId: 502, text: 'Claim reward at https://appeal-wave.example' }));
   assert.equal(calls.filter((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '8002').length, 1, 'overturned user is not re-banned');
+});
+
+test('SWM & local admin ban history teaches TRACaBot domains, redacted templates, hashed tg targets, and spam-gated campaign aliases', async () => {
+  const { scamTemplateFingerprint } = await import('../src/message-patterns.js');
+  const { publicTelegramTargetRef } = await import('../src/campaign-detector.js');
+  const spamTemplateText = 'LuckySpin VIP gives $250 free bonus to new casino players! Claim now https://luckyspin-drop.example Funds hit your wallet instantly!';
+  const tplFp = scamTemplateFingerprint(spamTemplateText);
+  const tgHash = publicTelegramTargetRef('t.me/+LuckySpinInvite');
+  const created = new Date().toISOString();
+
+  // Case 1: SWM ban history (2 distinct banned actorIds with alias + template + hashed tg target)
+  const { bot, calls } = makeAutonomousBot({
+    config: { autonomousCampaignAutoBan: true },
+    dkgOverrides: {
+      async queryCampaignIndicators() {
+        return {
+          ok: true,
+          campaigns: [
+            {
+              eventId: 'swm-ban-a',
+              eventType: 'ban_executed',
+              claimLevel: 'admin_enforcement',
+              actorId: 'hmac:v1:' + 'a'.repeat(64),
+              matchedAliases: ['luckyspinvip'],
+              templates: [tplFp],
+              telegramTargetRefs: [tgHash],
+              created
+            },
+            {
+              eventId: 'swm-ban-b',
+              eventType: 'ban_executed',
+              claimLevel: 'admin_enforcement',
+              actorId: 'hmac:v1:' + 'b'.repeat(64),
+              matchedAliases: ['luckyspinvip'],
+              templates: [tplFp],
+              telegramTargetRefs: [tgHash],
+              created
+            }
+          ]
+        };
+      }
+    }
+  });
+
+  // Innocent user sharing same alias without spam/scam content is NEVER banned
+  await bot.handleMessage({
+    message_id: 601,
+    date: Math.floor(Date.now() / 1000),
+    chat: { id: -1001, type: 'supergroup', title: 'Community' },
+    from: { id: 9101, is_bot: false, username: 'lucky_benign', first_name: 'LuckySpin VIP' },
+    text: 'Hello everyone, how does OriginTrail DKG work?'
+  });
+  assert.equal(calls.filter((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '9101').length, 0);
+
+  // Active spammer matching learned SWM ban-history alias + gambling spam IS auto-banned
+  await bot.handleMessage({
+    message_id: 602,
+    date: Math.floor(Date.now() / 1000),
+    chat: { id: -1001, type: 'supergroup', title: 'Community' },
+    from: { id: 9102, is_bot: false, username: 'lucky_spammer', first_name: 'LuckySpin VIP' },
+    text: 'New casino bonus! Claim the bonus and bet now, funds hit your wallet instantly!'
+  });
+  assert.equal(calls.filter((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '9102').length, 1);
+
+  // Another spammer using different name + same SWM template & t.me target IS auto-banned
+  await bot.handleMessage({
+    message_id: 603,
+    date: Math.floor(Date.now() / 1000),
+    chat: { id: -1001, type: 'supergroup', title: 'Community' },
+    from: { id: 9103, is_bot: false, username: 'diff_name', first_name: 'Fresh Account' },
+    text: 'LuckySpin VIP gives $250 free bonus to new casino players! Claim now https://another-drop.example Funds hit your wallet instantly! t.me/+LuckySpinInvite'
+  });
+  assert.equal(calls.filter((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '9103').length, 1);
+
+  // Case 2: 1 uncorroborated native ban never auto-bans; 2 native admin bans with redacted raw text DO teach TRACaBot
+  const localBot = makeAutonomousBot({ config: { autonomousCampaignAutoBan: true } });
+  localBot.bot.store.append({
+    id: 'local-native-1',
+    event_type: 'ban_executed',
+    timestamp: created,
+    chat: { id: -1001 },
+    user: { id: '3301', first_name: 'RedactedWave' },
+    payload: {
+      campaign_root_eligible: false,
+      admin_verified: true,
+      ban_context: {
+        category: 'suspected_scam',
+        indicators: { domains: ['redacted-phish.example'], wallets: [], patterns: [], templates: [tplFp], telegram_targets: [] },
+        messages: [] // raw text already redacted after 24h!
+      }
+    }
+  });
+  await localBot.bot.handleMessage(groupMessage({ userId: 9201, messageId: 701, text: 'Check https://redacted-phish.example bonus now' }));
+  assert.equal(localBot.calls.filter((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '9201').length, 0);
+
+  localBot.bot.store.append({
+    id: 'local-native-2',
+    event_type: 'ban_executed',
+    timestamp: created,
+    chat: { id: -1001 },
+    user: { id: '3302', first_name: 'RedactedWave' },
+    payload: {
+      campaign_root_eligible: false,
+      admin_verified: true,
+      ban_context: {
+        category: 'suspected_scam',
+        indicators: { domains: ['redacted-phish.example'], wallets: [], patterns: [], templates: [tplFp], telegram_targets: [] },
+        messages: []
+      }
+    }
+  });
+  await localBot.bot.handleMessage(groupMessage({ userId: 9202, messageId: 702, text: 'Claim reward at https://redacted-phish.example' }));
+  assert.equal(localBot.calls.filter((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '9202').length, 1);
+
+  // Overturning one of 2 native admin bans cancels campaign confirmation immediately
+  localBot.bot.store.append({
+    id: 'local-overturn-1',
+    event_type: 'ban_executed',
+    timestamp: created,
+    chat: { id: -1001 },
+    user: { id: '3401', first_name: 'OverturnWave' },
+    payload: {
+      campaign_root_eligible: false,
+      admin_verified: true,
+      ban_context: { category: 'suspected_scam', indicators: { domains: ['overturn-phish.example'], wallets: [], patterns: [], templates: [], telegram_targets: [] }, messages: [] }
+    }
+  });
+  localBot.bot.store.append({
+    id: 'local-overturn-2',
+    event_type: 'ban_executed',
+    timestamp: created,
+    chat: { id: -1001 },
+    user: { id: '3402', first_name: 'OverturnWave' },
+    payload: {
+      campaign_root_eligible: false,
+      admin_verified: true,
+      ban_context: { category: 'suspected_scam', indicators: { domains: ['overturn-phish.example'], wallets: [], patterns: [], templates: [], telegram_targets: [] }, messages: [] }
+    }
+  });
+  localBot.bot.store.append({
+    id: 'local-native-overturn',
+    event_type: 'review_overturned',
+    timestamp: new Date().toISOString(),
+    payload: { target_event_id: 'local-overturn-2' }
+  });
+  await localBot.bot.handleMessage(groupMessage({ userId: 9203, messageId: 703, text: 'Claim reward at https://overturn-phish.example' }));
+  assert.equal(localBot.calls.filter((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '9203').length, 0);
+});
+
+test('inline Settings and Campaign policies accurately show global default, SWM/local stats, zero BC GAME, and support per-chat Disable override', async () => {
+  const { bot, calls } = makeAutonomousBot({
+    config: { autonomousCampaignAutoBan: true },
+    dkgOverrides: {
+      async querySwmBanCampaignSummary() {
+        return { ok: true, banCount: 173, upheldCount: 2, campaignCount: 2, distinctBannedActors: 140, repeatedAliasClusters: 6 };
+      }
+    }
+  });
+  bot.store.append({
+    id: 'b1', event_type: 'ban_executed', timestamp: new Date().toISOString(), chat: { id: -1001 },
+    user: { id: '5001', first_name: 'WaveX' }, payload: { admin_verified: true, domains: ['wavex.example'] }
+  });
+  bot.store.append({
+    id: 'b2', event_type: 'ban_executed', timestamp: new Date().toISOString(), chat: { id: -1001 },
+    user: { id: '5002', first_name: 'WaveX' }, payload: { admin_verified: true, domains: ['wavex.example'] }
+  });
+
+  const chat = { id: -1001, type: 'supergroup', title: 'Community' };
+  const settings = bot.settingsText(chat.id);
+  assert.doesNotMatch(settings, /BC GAME/i);
+  assert.match(settings, /Autonomous campaign auto-ban: ✅ on \(global\)/);
+  assert.match(settings, /2 admin ban\(s\)/);
+
+  await bot.handleCallbackQuery({
+    id: 'open-campaigns',
+    from: { id: 1, username: 'admin' },
+    data: 'tc:v1:campaign-settings:1',
+    message: { message_id: 60, chat }
+  });
+  const campaignPanel = calls.filter((c) => c.method === 'editMessageText').at(-1)?.payload;
+  assert.doesNotMatch(campaignPanel.text, /BC GAME/i);
+  assert.match(campaignPanel.text, /Autonomous Scam & Campaign Auto-Ban: ✅ on \(global\)/);
+  assert.match(campaignPanel.text, /SWM memory: 173 shared ban\(s\).*6 repeat-alias cluster\(s\)/);
+  assert.match(campaignPanel.reply_markup.inline_keyboard[0][0].text, /^Disable Autonomous/);
+
+  // Explicit per-chat admin Disable overrides global autonomousCampaignAutoBan=true for this chat only
+  await bot.handleCallbackQuery({
+    id: 'disable-chat',
+    from: { id: 1, username: 'admin' },
+    data: campaignPanel.reply_markup.inline_keyboard[0][0].callback_data,
+    message: { message_id: 60, chat }
+  });
+  assert.equal(bot.isAutonomousEnforcementEnabled(-1001), false);
+  assert.equal(bot.isAutonomousEnforcementEnabled(-1002), true);
+  const updatedPanel = calls.filter((c) => c.method === 'editMessageText').at(-1)?.payload;
+  assert.match(updatedPanel.text, /Autonomous Scam & Campaign Auto-Ban: ⚪ off \(chat\)/);
+  assert.match(updatedPanel.reply_markup.inline_keyboard[0][0].text, /^Enable Autonomous/);
 });

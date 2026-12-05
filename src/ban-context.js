@@ -1,5 +1,16 @@
 import { analyzeMessage } from './scam-analyzer.js';
-import { canonicalizeMessageText } from './message-patterns.js';
+import {
+  canonicalizeMessageText,
+  deobfuscateMixedScript,
+  extractScamPatterns,
+  isWarningOrQuotedContext,
+  scamTemplateFingerprint
+} from './message-patterns.js';
+import {
+  extractTelegramTargets,
+  extractTronWallets,
+  publicTelegramTargetRef
+} from './campaign-detector.js';
 import { extractDomains, extractPatterns, extractWallets } from './dkg-client.js';
 
 export const BAN_CONTEXT_VERSION = 'tracabot-ban-context-v1';
@@ -22,18 +33,12 @@ function messageTextOf(message = {}) {
   return [message.text, message.caption].filter(Boolean).join('\n').trim();
 }
 
-function indicatorSet(messages = []) {
-  const text = messages.map(messageTextOf).join('\n');
-  return {
-    domains: [...new Set(extractDomains(text))].slice(0, 10),
-    wallets: [...new Set(extractWallets(text))].slice(0, 10),
-    patterns: [...new Set(extractPatterns(text))].slice(0, 10)
-  };
-}
-
 function classifyText(text = '') {
-  const normalized = canonicalizeMessageText(text);
+  const normalized = deobfuscateMixedScript(canonicalizeMessageText(text));
   if (!normalized) return { category: 'unknown', severity: 'unknown', confidence: 0, behavior_flags: [] };
+  if (isWarningOrQuotedContext(text)) {
+    return { category: 'unknown', severity: 'low', confidence: 0, behavior_flags: [] };
+  }
   const threat = THREAT_RE.test(normalized);
   const harassment = !threat && HARASSMENT_RE.test(normalized);
   const behaviorFlags = [...(threat ? ['threat'] : []), ...(harassment ? ['harassment'] : [])];
@@ -47,6 +52,31 @@ function classifyText(text = '') {
   if (harassment) return { category: 'behavior', severity: 'medium', confidence: 50, behavior_flags: behaviorFlags };
   if (spam) return { category: 'spam', severity: 'medium', confidence: 60, behavior_flags: behaviorFlags };
   return { category: 'unknown', severity: 'low', confidence: 0, behavior_flags: behaviorFlags };
+}
+
+function indicatorSet(messages = []) {
+  const normalizedTexts = messages
+    .map((message) => deobfuscateMixedScript(canonicalizeMessageText(messageTextOf(message))))
+    .filter(Boolean);
+  const text = normalizedTexts.join('\n');
+  const templates = [];
+  for (const message of messages) {
+    const raw = messageTextOf(message);
+    if (!raw || isWarningOrQuotedContext(raw)) continue;
+    const normalized = deobfuscateMixedScript(canonicalizeMessageText(raw));
+    const cls = classifyText(raw);
+    if (!['suspected_scam', 'spam'].includes(cls.category) && extractScamPatterns(normalized).length === 0) continue;
+    const fp = scamTemplateFingerprint(normalized);
+    if (fp && !templates.includes(fp)) templates.push(fp);
+  }
+  const telegramTargets = extractTelegramTargets(text).map((tg) => publicTelegramTargetRef(tg));
+  return {
+    domains: [...new Set(extractDomains(text))].slice(0, 10),
+    wallets: [...new Set([...extractWallets(text), ...extractTronWallets(text)])].slice(0, 10),
+    patterns: [...new Set([...extractPatterns(text), ...extractScamPatterns(text)])].slice(0, 10),
+    templates: [...new Set(templates)].slice(0, 10),
+    telegram_targets: [...new Set(telegramTargets)].slice(0, 10)
+  };
 }
 
 function repeatedSignal(messages = [], kinds = []) {
@@ -96,7 +126,7 @@ export function emptyBanContext({ reason = 'no_observed_messages', limits = BAN_
       max_messages: limits.maxMessages,
       max_age_seconds: Math.round(limits.maxAgeMs / 1000)
     },
-    indicators: { domains: [], wallets: [], patterns: [] },
+    indicators: { domains: [], wallets: [], patterns: [], templates: [], telegram_targets: [] },
     chats_observed: 0,
     messages_by_chat: [],
     source_chat_ids: [],
@@ -165,7 +195,7 @@ export function analyzeBanContext(messages = [], { limits = BAN_CONTEXT_LIMITS, 
   const behavior = classifications.filter((message) => message.category === 'behavior');
   const spam = classifications.filter((message) => message.category === 'spam');
   const campaignSignal = suspicious.length >= 2
-    && (repeatedSignal(suspicious, ['domains', 'wallets']) || duplicateText(suspicious));
+    && (repeatedSignal(suspicious, ['domains', 'wallets', 'telegram_targets']) || duplicateText(suspicious));
   if (campaignSignal) {
     result.category = 'suspected_campaign';
   } else if (suspicious.length) {

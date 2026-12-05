@@ -52,6 +52,68 @@ const BTC_WALLET_RE = /\b(?:bc1|[13])[a-zA-HJ-NP-Za-km-z]{25,62}\b/g;
 const TRON_WALLET_RE = /\bT[1-9A-HJ-NP-Za-km-z]{33}\b/g;
 const CODE_EXTENSION_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|json)$/i;
 const NUMERIC_ID_RE = /^\d{4,24}$/;
+const TEMPLATE_FP_RE = /^tpl_sha256:[a-f0-9]{12,64}$/;
+const TG_TARGET_REF_RE = /^tg_target_sha256:[a-f0-9]{12,64}$/;
+const GENERIC_ALIAS_SUFFIXES = new Set([
+  'admin', 'owner', 'mod', 'moderator', 'support', 'official', 'vip',
+  'promo', 'bonus', 'channel', 'group', 'bot', 'news', 'team', 'helper'
+]);
+const GENERIC_BAN_ALIAS_BLOCKLIST = new Set([
+  'admin', 'administrator', 'owner', 'moderator', 'support', 'official', 'telegram',
+  'deleted', 'deletedaccount', 'channel', 'group', 'member', 'members', 'crypto',
+  'bitcoin', 'ethereum', 'trading', 'trader', 'forex', 'investor', 'manager',
+  'helper', 'service', 'promo', 'promotion', 'bonus', 'signals', 'wallet',
+  'airdrop', 'giveaway', 'unknown', 'anonymous', 'guest', 'botuser', 'scammer',
+  'scamalert', 'community', 'project', 'marketing', 'verified', 'officialsupport',
+  'customersupport', 'helpdesk'
+]);
+
+function normalizeBanAliasToken(value = '') {
+  return String(value || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/^@/, '')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Extract bounded, non-generic display-name / username candidates from a target user
+ * for matching repeated admin-banned campaign waves. Rejects generic/short tokens.
+ */
+export function extractTargetAliasCandidates(target = {}) {
+  if (!target || typeof target !== 'object') return [];
+  const rawLabels = [
+    target.first_name,
+    [target.first_name, target.last_name].filter(Boolean).join(' '),
+    target.username,
+    target.sangmata?.newName,
+    target.identityChange?.newName,
+    target.label,
+    target.campaign_label
+  ].filter(Boolean);
+  const candidates = [];
+  for (const raw of rawLabels) {
+    const str = String(raw || '').trim();
+    if (!str) continue;
+    const norm = normalizeBanAliasToken(str);
+    if (norm && norm.length >= 5 && norm.length <= 40 && !/^\d+$/.test(norm) && !GENERIC_BAN_ALIAS_BLOCKLIST.has(norm)) {
+      if (!candidates.includes(norm)) candidates.push(norm);
+    }
+    const tokens = str.normalize('NFKC').toLowerCase().match(/[a-z0-9]+/g) || [];
+    if (tokens.length >= 3) {
+      const prefix2 = tokens.slice(0, 2).join('');
+      if (prefix2.length >= 5 && prefix2.length <= 40 && !/^\d+$/.test(prefix2) && !GENERIC_BAN_ALIAS_BLOCKLIST.has(prefix2)) {
+        if (!candidates.includes(prefix2)) candidates.push(prefix2);
+      }
+    } else if (tokens.length === 2 && GENERIC_ALIAS_SUFFIXES.has(tokens[1])) {
+      const stem = tokens[0];
+      if (stem.length >= 6 && stem.length <= 40 && !/^\d+$/.test(stem) && !GENERIC_BAN_ALIAS_BLOCKLIST.has(stem)) {
+        if (!candidates.includes(stem)) candidates.push(stem);
+      }
+    }
+  }
+  return candidates.slice(0, 8);
+}
 
 function sha256(value = '') {
   return createHash('sha256').update(String(value)).digest('hex');
@@ -229,21 +291,39 @@ export function extractCampaignIndicators({
     ...(Array.isArray(risk.patterns) ? risk.patterns : [])
   ].map((p) => publicEvidencePattern(p) || String(p || '').trim()).filter(Boolean))].slice(0, 10);
 
+  const promoSpamWithLink = /\b(?:buy now|limited time|promo(?:tion)?|discount code|free spins|casino|betting|bet now|referral code|bonus|giveaway|claim now|dm me|join (?:my|our|this) (?:channel|group))\b/i.test(normalizedText)
+    && (exactHostnames.length > 0 || telegramTargets.length > 0 || wallets.length > 0);
+
   const hasScamContent = !warningContext && Boolean(
     risk.is_scam
     || Number(risk.confidence || 0) >= 40
     || patterns.length > 0
+    || promoSpamWithLink
   );
 
-  const templateFingerprint = hasScamContent
-    ? (String(risk.template_fingerprint || '') || scamTemplateFingerprint(normalizedText))
-    : '';
+  const templateCandidates = [
+    ...(TEMPLATE_FP_RE.test(String(risk.template_fingerprint || '')) ? [String(risk.template_fingerprint)] : []),
+    ...(Array.isArray(risk.templates) ? risk.templates.filter((v) => TEMPLATE_FP_RE.test(String(v || ''))) : []),
+    ...(hasScamContent ? [scamTemplateFingerprint(normalizedText)] : [])
+  ].filter(Boolean);
+  const templateFingerprint = templateCandidates[0] || '';
+  const templates = [...new Set(templateCandidates)].slice(0, 10);
+
+  const telegramTargetRefs = [...new Set([
+    ...telegramTargets.map((tg) => publicTelegramTargetRef(tg)),
+    ...(Array.isArray(risk.telegram_target_refs) ? risk.telegram_target_refs.filter((v) => TG_TARGET_REF_RE.test(String(v || ''))) : []),
+    ...(Array.isArray(risk.telegram_targets) ? risk.telegram_targets.filter((v) => TG_TARGET_REF_RE.test(String(v || ''))) : [])
+  ])].slice(0, 10);
+
+  const aliases = extractTargetAliasCandidates(target);
 
   const campaignKeys = [
     ...exactHostnames.map((host) => `domain:${host}`),
     ...wallets.map((wallet) => `wallet:${wallet}`),
     ...telegramTargets.map((tg) => `tg_target:${tg}`),
-    ...(templateFingerprint ? [`template:${templateFingerprint}`] : [])
+    ...telegramTargetRefs.map((ref) => `tg_target_ref:${ref}`),
+    ...templates.map((tpl) => `template:${tpl}`),
+    ...((hasScamContent && !warningContext) ? aliases.map((alias) => `ban_history_alias:${alias}`) : [])
   ];
 
   return {
@@ -251,8 +331,11 @@ export function extractCampaignIndicators({
     domains: exactHostnames,
     wallets,
     telegramTargets,
+    telegramTargetRefs,
+    aliases,
     patterns,
     templateFingerprint,
+    templates,
     warningContext,
     hasScamContent,
     campaignKeys: [...new Set(campaignKeys)],
@@ -270,8 +353,10 @@ function keyMeta(campaignKey = '') {
 }
 
 function publicKeyForCluster(campaignKey = '') {
-  const { indicatorType } = keyMeta(campaignKey);
+  const { indicatorType, indicatorValue } = keyMeta(campaignKey);
   if (indicatorType === 'tg_target') return publicTelegramTargetRef(campaignKey);
+  if (indicatorType === 'tg_target_ref') return indicatorValue;
+  if (indicatorType === 'ban_history_alias') return `alias_sha256:${sha256(`tracabot:ban-alias:v1\0${indicatorValue}`).slice(0, 24)}`;
   if (indicatorType === 'template' || indicatorType === 'text') return publicCampaignKey(campaignKey);
   return campaignKey;
 }
@@ -315,6 +400,7 @@ function addSignalToBucket(buckets, campaignKey, signal) {
       roots: new Map(),
       actorIds: new Set(),
       waveActorIds: new Set(),
+      banHistoryActorIds: new Set(),
       communityIds: new Set(),
       exactHostnames: new Set(),
       wallets: new Set(),
@@ -325,6 +411,7 @@ function addSignalToBucket(buckets, campaignKey, signal) {
       adminVerifiedCount: 0,
       creatorVerifiedCount: 0,
       dkgRootCount: 0,
+      swmBanCount: 0,
       corroboratedRootCount: 0,
       firstSeenMs: 0,
       lastSeenMs: 0
@@ -339,6 +426,7 @@ function addSignalToBucket(buckets, campaignKey, signal) {
   if (signal.actorId) {
     bucket.actorIds.add(signal.actorId);
     if (signal.countsAsWaveActor) bucket.waveActorIds.add(signal.actorId);
+    if (signal.countsAsBanHistoryActor) bucket.banHistoryActorIds.add(signal.actorId);
   }
   if (signal.communityId) bucket.communityIds.add(String(signal.communityId));
   if (signal.syntheticCommunities > 0) {
@@ -367,6 +455,7 @@ function addSignalToBucket(buckets, campaignKey, signal) {
     if (signal.adminVerified) bucket.adminVerifiedCount += 1;
     if (signal.creatorVerified) bucket.creatorVerifiedCount += 1;
     if (signal.dkgRoot) bucket.dkgRootCount += 1;
+    if (signal.swmBanRoot) bucket.swmBanCount += 1;
   } else if (rootKey && bucket.roots.has(rootKey)) {
     const existing = bucket.roots.get(rootKey);
     if (signal.adminVerified && !existing.adminVerified) {
@@ -385,7 +474,70 @@ function addSignalToBucket(buckets, campaignKey, signal) {
 }
 
 /**
- * Cluster local events, recent observed wave messages, DKG campaign roots, and
+ * Derive repeated non-generic banned-account aliases from non-retracted admin
+ * ban / upheld review history. Single bans never qualify; requires >= minActors.
+ */
+export function extractLearnedBanHistoryAliases(events = [], {
+  now = Date.now(),
+  windowMs = 90 * 24 * 60 * 60 * 1000,
+  minActors = 2
+} = {}) {
+  const allEvents = Array.isArray(events) ? events : [];
+  const retracted = retractedEventIds(allEvents);
+  const threshold = Math.max(2, Number(minActors) || 2);
+  const byAlias = new Map();
+
+  for (const event of allEvents) {
+    if (!event?.id || !event.event_type) continue;
+    const p = event.payload || {};
+    if (p.test_mode === true || p.source === 'test-command-loop') continue;
+    if (eventLineageIds(event).some((id) => retracted.has(id))) continue;
+    const ts = eventMs(p.occurred_at || event.timestamp);
+    if (ts && now - ts > windowMs) continue;
+
+    const isBan = event.event_type === 'ban_executed' && p.admin_verified === true;
+    const isUpheld = event.event_type === 'review_upheld'
+      && (p.admin_verified === true || p.local_approval === true || p.review_decision === 'upheld');
+    if (!isBan && !isUpheld) continue;
+
+    const targetObj = p.reviewed_target || p.target || (event.event_type === 'review_upheld' ? {} : event.user) || {};
+    const actorId = targetObj?.is_bot === true ? '' : numericId(targetObj?.id);
+    if (!actorId) continue;
+
+    const candidates = extractTargetAliasCandidates(targetObj);
+    if (!candidates.length) continue;
+    const communityId = String(p.community_id || p.target_chat_id || event.chat?.id || '');
+    for (const alias of candidates) {
+      let entry = byAlias.get(alias);
+      if (!entry) {
+        entry = { alias, actors: new Set(), eventIds: new Set(), communities: new Set(), lastSeenMs: 0 };
+        byAlias.set(alias, entry);
+      }
+      entry.actors.add(actorId);
+      entry.eventIds.add(String(event.id));
+      if (communityId) entry.communities.add(communityId);
+      if (ts > entry.lastSeenMs) entry.lastSeenMs = ts;
+    }
+  }
+
+  return [...byAlias.values()]
+    .filter((entry) => entry.actors.size >= threshold)
+    .map((entry) => ({
+      alias: entry.alias,
+      distinctActorCount: entry.actors.size,
+      banCount: entry.eventIds.size,
+      communityCount: entry.communities.size,
+      lastSeenAt: entry.lastSeenMs ? new Date(entry.lastSeenMs).toISOString() : ''
+    }))
+    .sort((a, b) => (
+      b.distinctActorCount - a.distinctActorCount
+      || b.banCount - a.banCount
+      || a.alias.localeCompare(b.alias)
+    ));
+}
+
+/**
+ * Cluster local events, recent observed wave messages, DKG/SWM campaign roots, and
  * creator-curator indicators into evidence-backed scam campaigns.
  */
 export function detectCampaignClusters({
@@ -395,6 +547,7 @@ export function detectCampaignClusters({
   creatorCampaigns = [],
   now = Date.now(),
   windowMs = 7 * 24 * 60 * 60 * 1000,
+  banHistoryWindowMs = 90 * 24 * 60 * 60 * 1000,
   waveWindowMs = 24 * 60 * 60 * 1000,
   minWaveActors = 2,
   safeDomains = [],
@@ -406,6 +559,7 @@ export function detectCampaignClusters({
   const retracted = retractedEventIds(allEvents);
   const buckets = new Map();
   const minActors = Math.max(2, Number(minWaveActors) || 2);
+  const effectiveBanWindowMs = Math.max(windowMs, Number(banHistoryWindowMs) || 90 * 24 * 60 * 60 * 1000);
 
   for (const event of allEvents) {
     if (!event?.id || !event.event_type) continue;
@@ -414,13 +568,15 @@ export function detectCampaignClusters({
     if (p.test_mode === true || p.source === 'test-command-loop') continue;
     const lineage = eventLineageIds(event);
     if (lineage.some((id) => retracted.has(id))) continue;
+    const isBanHistoryEvent = event.event_type === 'ban_executed' || event.event_type === 'review_upheld';
     const ts = eventMs(p.occurred_at || event.timestamp);
-    if (ts && now - ts > windowMs) continue;
+    if (ts && now - ts > (isBanHistoryEvent ? effectiveBanWindowMs : windowMs)) continue;
 
     let eligible = false;
     let corroborated = false;
     let adminVerified = false;
     let countsAsWaveActor = false;
+    let countsAsBanHistoryActor = false;
     let sourceRisk = p;
     let textSource = [p.message_text, p.normalized_text, ...(Array.isArray(p.evidence) ? p.evidence : [])].filter(Boolean).join('\n');
 
@@ -429,16 +585,20 @@ export function detectCampaignClusters({
         eligible = true;
         corroborated = true;
         adminVerified = true;
+        countsAsBanHistoryActor = true;
         const parent = p.target_event_id ? byId.get(String(p.target_event_id)) : null;
         if (parent?.payload) {
+          const parentCtx = parent.payload.ban_context?.indicators || {};
+          const ctx = p.ban_context?.indicators || {};
           sourceRisk = {
             ...parent.payload,
             ...p,
-            domains: [...(p.domains || []), ...(parent.payload.domains || [])],
-            wallets: [...(p.wallets || []), ...(parent.payload.wallets || [])],
-            patterns: [...(p.patterns || []), ...(parent.payload.patterns || [])],
+            domains: [...(p.domains || []), ...(parent.payload.domains || []), ...(ctx.domains || []), ...(parentCtx.domains || [])],
+            wallets: [...(p.wallets || []), ...(parent.payload.wallets || []), ...(ctx.wallets || []), ...(parentCtx.wallets || [])],
+            patterns: [...(p.patterns || []), ...(parent.payload.patterns || []), ...(ctx.patterns || []), ...(parentCtx.patterns || [])],
+            templates: [...(p.templates || []), ...(parent.payload.templates || []), ...(ctx.templates || []), ...(parentCtx.templates || [])],
             exact_hostnames: [...(p.exact_hostnames || []), ...(parent.payload.exact_hostnames || [])],
-            telegram_targets: [...(p.telegram_targets || []), ...(parent.payload.telegram_targets || [])]
+            telegram_targets: [...(p.telegram_targets || []), ...(parent.payload.telegram_targets || []), ...(ctx.telegram_targets || []), ...(parentCtx.telegram_targets || [])]
           };
           textSource = [
             textSource,
@@ -466,22 +626,45 @@ export function detectCampaignClusters({
         countsAsWaveActor = true;
       }
     } else if (event.event_type === 'ban_executed') {
+      const ctx = p.ban_context || {};
+      const ctxInd = ctx.indicators || {};
+      const ctxHasIndicators = ['suspected_scam', 'suspected_campaign', 'spam'].includes(ctx.category)
+        && ((ctxInd.domains?.length || 0) + (ctxInd.wallets?.length || 0) + (ctxInd.templates?.length || 0) + (ctxInd.telegram_targets?.length || 0) > 0);
       if (p.campaign_root_eligible === false) {
-        const ctx = p.ban_context || {};
-        const ctxDomains = ctx.indicators?.domains || [];
-        const ctxWallets = ctx.indicators?.wallets || [];
-        if (['suspected_scam', 'suspected_campaign'].includes(ctx.category) && (ctxDomains.length || ctxWallets.length)) {
+        if (ctxHasIndicators) {
           eligible = true;
           corroborated = false;
-          sourceRisk = { domains: ctxDomains, wallets: ctxWallets, patterns: ctx.indicators?.patterns || [] };
+          sourceRisk = {
+            domains: ctxInd.domains || [],
+            wallets: ctxInd.wallets || [],
+            patterns: ctxInd.patterns || [],
+            templates: ctxInd.templates || [],
+            telegram_targets: ctxInd.telegram_targets || []
+          };
+          textSource = '';
+        } else if (p.admin_verified === true) {
+          eligible = true;
+          corroborated = false;
+          sourceRisk = {};
           textSource = '';
         }
+        countsAsBanHistoryActor = p.admin_verified === true || ctxHasIndicators;
       } else if (p.warning_context !== true) {
         eligible = true;
         corroborated = true;
-        // Native/explicit bans only count as admin-verified campaign roots when concrete indicators exist
         adminVerified = p.admin_verified === true;
         countsAsWaveActor = p.source === 'autonomous_campaign_auto_ban';
+        countsAsBanHistoryActor = p.admin_verified === true;
+        if (ctxInd.domains?.length || ctxInd.wallets?.length || ctxInd.templates?.length || ctxInd.telegram_targets?.length) {
+          sourceRisk = {
+            ...p,
+            domains: [...(p.domains || []), ...(ctxInd.domains || [])],
+            wallets: [...(p.wallets || []), ...(ctxInd.wallets || [])],
+            patterns: [...(p.patterns || []), ...(ctxInd.patterns || [])],
+            templates: [...(p.templates || []), ...(ctxInd.templates || [])],
+            telegram_targets: [...(p.telegram_targets || []), ...(ctxInd.telegram_targets || [])]
+          };
+        }
       }
     }
     if (!eligible) continue;
@@ -496,10 +679,20 @@ export function detectCampaignClusters({
       ownBotUsername
     });
     if (indicators.warningContext) continue;
-    const keys = event.event_type === 'ban_executed' && p.campaign_root_eligible === false
-      ? indicators.campaignKeys.filter((key) => key.startsWith('domain:') || key.startsWith('wallet:'))
-      : indicators.campaignKeys;
-    if (!keys.length) continue;
+
+    const technicalKeys = indicators.campaignKeys.filter((key) => !key.startsWith('ban_history_alias:'));
+    const nativeFilteredTech = event.event_type === 'ban_executed' && p.campaign_root_eligible === false
+      ? technicalKeys.filter((key) => (
+        key.startsWith('domain:')
+        || key.startsWith('wallet:')
+        || key.startsWith('template:')
+        || key.startsWith('tg_target_ref:')
+      ))
+      : technicalKeys;
+    const banAliasKeys = countsAsBanHistoryActor && actorId
+      ? extractTargetAliasCandidates(targetObj).map((alias) => `ban_history_alias:${alias}`)
+      : [];
+    if (!nativeFilteredTech.length && !banAliasKeys.length) continue;
 
     const rootKey = String(p.source_event_id || p.target_event_id || event.id);
     const communityId = String(p.community_id || p.target_chat_id || event.chat?.id || '');
@@ -511,11 +704,12 @@ export function detectCampaignClusters({
       observedAtMs: ts || now
     } : null;
 
-    for (const key of keys) {
+    for (const key of nativeFilteredTech) {
       addSignalToBucket(buckets, key, {
         rootKey,
         actorId,
         countsAsWaveActor: countsAsWaveActor && Boolean(actorId),
+        countsAsBanHistoryActor: countsAsBanHistoryActor && Boolean(actorId),
         communityId,
         corroborated,
         adminVerified,
@@ -528,6 +722,26 @@ export function detectCampaignClusters({
         patterns: indicators.patterns,
         scamType: p.scam_type || '',
         waveParticipant
+      });
+    }
+    for (const aliasKey of banAliasKeys) {
+      addSignalToBucket(buckets, aliasKey, {
+        rootKey: `banalias:${event.id}`,
+        actorId,
+        countsAsWaveActor: false,
+        countsAsBanHistoryActor: true,
+        communityId,
+        corroborated: false,
+        adminVerified: false,
+        creatorVerified: false,
+        dkgRoot: false,
+        timestampMs: ts || now,
+        exactHostnames: [],
+        wallets: [],
+        telegramTargets: [],
+        patterns: indicators.patterns,
+        scamType: p.scam_type || '',
+        waveParticipant: null
       });
     }
   }
@@ -551,11 +765,12 @@ export function detectCampaignClusters({
     if (indicators.warningContext || !indicators.hasScamContent || !indicators.campaignKeys.length) continue;
     const chatId = String(msg.chat_id ?? msg.chatId ?? msg.chat?.id ?? '');
     const messageId = Number(msg.message_id ?? msg.messageId ?? 0) || 0;
-    for (const key of indicators.campaignKeys) {
+    for (const key of indicators.campaignKeys.filter((k) => !k.startsWith('ban_history_alias:'))) {
       addSignalToBucket(buckets, key, {
         rootKey: `wave:${chatId}:${userId}:${messageId || ts || sha256(text).slice(0, 12)}`,
         actorId: userId,
         countsAsWaveActor: true,
+        countsAsBanHistoryActor: false,
         communityId: chatId,
         corroborated: true,
         adminVerified: false,
@@ -575,34 +790,77 @@ export function detectCampaignClusters({
   for (const remote of dkgCampaigns || []) {
     if (!remote) continue;
     if (remote.claimState === 'withdrawn' || remote.retracted === true) continue;
-    const hostList = [...(remote.exactHostnames || []), ...(remote.domains || []), ...(remote.indicators?.domains || [])]
+    if (remote.eventId && retracted.has(String(remote.eventId))) continue;
+    const hostList = [...(remote.exactHostnames || []), ...(remote.domains || []), ...(remote.banContextDomains || []), ...(remote.indicators?.domains || [])]
       .map((host) => normalizeExactHostname(host))
       .filter((host) => host && !isSafeHostname(host, safeSet));
-    const walletList = [...(remote.wallets || []), ...(remote.indicators?.wallets || [])]
+    const walletList = [...(remote.wallets || []), ...(remote.banContextWallets || []), ...(remote.indicators?.wallets || [])]
       .map(normalizeWalletAddress)
       .filter(Boolean);
-    const keys = [
+    const templateList = [remote.templateFingerprint, ...(remote.templates || []), ...(remote.banContextTemplates || [])]
+      .map((v) => String(v || '').trim())
+      .filter((v) => TEMPLATE_FP_RE.test(v));
+    const tgRefList = [...(remote.telegramTargetRefs || []), ...(remote.banContextTelegramTargets || [])]
+      .map((v) => String(v || '').trim())
+      .filter((v) => TG_TARGET_REF_RE.test(v));
+    const aliasList = [...(remote.matchedAliases || [])]
+      .map(normalizeBanAliasToken)
+      .filter((a) => a && a.length >= 5 && a.length <= 40 && !/^\d+$/.test(a) && !GENERIC_BAN_ALIAS_BLOCKLIST.has(a));
+    const techKeys = [
       ...hostList.map((host) => `domain:${host}`),
-      ...walletList.map((wallet) => `wallet:${wallet}`)
+      ...walletList.map((wallet) => `wallet:${wallet}`),
+      ...templateList.map((tpl) => `template:${tpl}`),
+      ...tgRefList.map((ref) => `tg_target_ref:${ref}`)
     ];
-    if (!keys.length) continue;
+    const aliasKeys = aliasList.map((alias) => `ban_history_alias:${alias}`);
+    if (!techKeys.length && !aliasKeys.length) continue;
+
+    const isSwmBan = remote.eventType === 'ban_executed'
+      || remote.eventType === 'review_upheld'
+      || (remote.eventType === 'community_evidence' && remote.claimLevel === 'admin_enforcement');
     const ts = eventMs(remote.created || remote.createdAt);
-    if (ts && now - ts > windowMs) continue;
-    const remoteId = String(remote.eventId || remote.publicId || remote.claimId || sha256(JSON.stringify(keys)).slice(0, 16));
+    if (ts && now - ts > (isSwmBan ? effectiveBanWindowMs : windowMs)) continue;
+    const remoteId = String(remote.eventId || remote.publicId || remote.claimId || sha256(JSON.stringify([...techKeys, ...aliasKeys])).slice(0, 16));
+    const remoteActorId = String(remote.actorId || remote.targetIdentity || remote.actorIdentity || '').trim();
     const corroborated = remote.claimLevel !== 'admin_enforcement' && remote.eventType !== 'ban_executed'
       ? true
       : remote.adminVerified === true;
-    for (const key of [...new Set(keys)]) {
+
+    for (const key of [...new Set(techKeys)]) {
       addSignalToBucket(buckets, key, {
         rootKey: `dkg:${remoteId}`,
-        actorId: '',
+        actorId: remoteActorId,
         countsAsWaveActor: false,
+        countsAsBanHistoryActor: isSwmBan && Boolean(remoteActorId),
         communityId: String(remote.communityId || remote.communityRef || ''),
         syntheticCommunities: Number(remote.communityCount || 0) >= 2 && !remote.communityId ? Number(remote.communityCount) : 0,
         corroborated,
         adminVerified: false,
         creatorVerified: false,
         dkgRoot: true,
+        swmBanRoot: isSwmBan,
+        timestampMs: ts || now,
+        exactHostnames: hostList,
+        wallets: walletList,
+        telegramTargets: [],
+        patterns: remote.patterns || remote.indicators?.patterns || [],
+        scamType: remote.scamType || remote.scam_type || ''
+      });
+    }
+    for (const aliasKey of [...new Set(aliasKeys)]) {
+      if (!isSwmBan || !remoteActorId) continue;
+      addSignalToBucket(buckets, aliasKey, {
+        rootKey: `dkg-alias:${remoteId}`,
+        actorId: remoteActorId,
+        countsAsWaveActor: false,
+        countsAsBanHistoryActor: true,
+        communityId: String(remote.communityId || remote.communityRef || ''),
+        syntheticCommunities: 0,
+        corroborated: false,
+        adminVerified: false,
+        creatorVerified: false,
+        dkgRoot: true,
+        swmBanRoot: true,
         timestampMs: ts || now,
         exactHostnames: hostList,
         wallets: walletList,
@@ -631,6 +889,7 @@ export function detectCampaignClusters({
         rootKey: `creator:${creatorId}`,
         actorId: '',
         countsAsWaveActor: false,
+        countsAsBanHistoryActor: false,
         communityId: String(creator.communityId || 'creator-curator'),
         corroborated: true,
         adminVerified: false,
@@ -651,18 +910,25 @@ export function detectCampaignClusters({
     const independentRootCount = bucket.roots.size;
     if (!independentRootCount) continue;
     const localWaveActorCount = bucket.waveActorIds.size;
+    const banHistoryActorCount = bucket.banHistoryActorIds.size;
     const distinctActorCount = bucket.actorIds.size;
     const distinctCommunityCount = bucket.communityIds.size;
-    const isStrongRemoteType = bucket.indicatorType === 'domain' || bucket.indicatorType === 'wallet';
-    const confirmed = bucket.adminVerifiedCount >= 1
-      || bucket.creatorVerifiedCount >= 1
-      || localWaveActorCount >= minActors
-      || (distinctCommunityCount >= 2 && bucket.corroboratedRootCount >= 2 && isStrongRemoteType);
+    const isStrongRemoteType = ['domain', 'wallet', 'template', 'tg_target_ref'].includes(bucket.indicatorType);
+    const confirmed = bucket.indicatorType === 'ban_history_alias'
+      ? banHistoryActorCount >= minActors
+      : (
+        bucket.adminVerifiedCount >= 1
+        || bucket.creatorVerifiedCount >= 1
+        || localWaveActorCount >= minActors
+        || banHistoryActorCount >= minActors
+        || (distinctCommunityCount >= 2 && bucket.corroboratedRootCount >= 2 && isStrongRemoteType)
+      );
     const status = confirmed ? 'confirmed_campaign' : 'suspected_campaign';
 
     let confidence = 55
       + Math.min(30, bucket.corroboratedRootCount * 15)
       + Math.min(20, Math.max(0, distinctActorCount - 1) * 10)
+      + Math.min(20, Math.max(0, banHistoryActorCount - 1) * 15)
       + ((bucket.adminVerifiedCount > 0 || bucket.creatorVerifiedCount > 0) ? 15 : 0)
       + (distinctCommunityCount >= 2 ? 10 : 0);
     confidence = confirmed ? Math.max(85, Math.min(100, confidence)) : Math.max(0, Math.min(79, confidence));
@@ -670,10 +936,13 @@ export function detectCampaignClusters({
     const scamType = [...bucket.scamTypes.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || 'coordinated_campaign';
     const reasons = [];
     if (localWaveActorCount >= minActors) {
-      reasons.push(`${localWaveActorCount} distinct accounts promoted the same ${bucket.indicatorType} indicator`);
+      reasons.push(`${localWaveActorCount} distinct accounts promoted the same ${bucket.indicatorType.replace(/_/g, ' ')} indicator`);
+    }
+    if (banHistoryActorCount >= minActors) {
+      reasons.push(`${banHistoryActorCount} distinct admin-banned accounts in SWM/ban history matched this ${bucket.indicatorType.replace(/_/g, ' ')}`);
     }
     if (bucket.adminVerifiedCount >= 1) {
-      reasons.push(`${bucket.adminVerifiedCount} upheld local admin review(s) corroborated this ${bucket.indicatorType}`);
+      reasons.push(`${bucket.adminVerifiedCount} upheld local admin review(s) corroborated this ${bucket.indicatorType.replace(/_/g, ' ')}`);
     }
     if (bucket.creatorVerifiedCount >= 1) {
       reasons.push(`${bucket.creatorVerifiedCount} verified creator-curator indicator(s) matched`);
@@ -682,7 +951,7 @@ export function detectCampaignClusters({
       reasons.push(`Observed across ${distinctCommunityCount} independent communities with ${bucket.corroboratedRootCount} corroborated roots`);
     }
     if (!reasons.length) {
-      reasons.push(`Single-root ${bucket.indicatorType} signal awaiting independent corroboration`);
+      reasons.push(`Single-root ${bucket.indicatorType.replace(/_/g, ' ')} signal awaiting independent corroboration`);
     }
 
     clusters.push({
@@ -697,6 +966,8 @@ export function detectCampaignClusters({
       distinctActorCount,
       distinctActorIds: [...bucket.actorIds],
       localWaveActorCount,
+      banHistoryActorCount,
+      swmBanCount: bucket.swmBanCount,
       distinctCommunityCount,
       affectedCommunityIds: [...bucket.communityIds],
       independentRootCount,
@@ -721,6 +992,7 @@ export function detectCampaignClusters({
     (b.status === 'confirmed_campaign' ? 1 : 0) - (a.status === 'confirmed_campaign' ? 1 : 0)
     || b.confidence - a.confidence
     || b.localWaveActorCount - a.localWaveActorCount
+    || b.banHistoryActorCount - a.banHistoryActorCount
     || b.corroboratedRootCount - a.corroboratedRootCount
     || a.campaignKey.localeCompare(b.campaignKey)
   ));
@@ -745,13 +1017,23 @@ export function matchMessageToCampaigns({
       confirmedMatch: null
     };
   }
+  const typePriority = {
+    domain: 6,
+    wallet: 5,
+    tg_target: 4,
+    tg_target_ref: 3,
+    template: 2,
+    ban_history_alias: 1
+  };
   const byKey = new Map((clusters || []).map((cluster) => [cluster.campaignKey, cluster]));
   const matches = indicators.campaignKeys
     .map((key) => byKey.get(key))
     .filter(Boolean)
     .sort((a, b) => (
       (b.status === 'confirmed_campaign' ? 1 : 0) - (a.status === 'confirmed_campaign' ? 1 : 0)
+      || (typePriority[b.indicatorType] || 0) - (typePriority[a.indicatorType] || 0)
       || b.confidence - a.confidence
+      || (b.banHistoryActorCount || 0) - (a.banHistoryActorCount || 0)
       || b.corroboratedRootCount - a.corroboratedRootCount
     ));
   const bestMatch = matches[0] || null;
@@ -782,7 +1064,7 @@ export function buildSuite1CampaignAdvisory(cluster = {}, { config = {}, now = D
   const exactHostnames = [...new Set((cluster.exactHostnames || []).map(normalizeExactHostname).filter(Boolean))].slice(0, 15);
   const wallets = [...new Set((cluster.wallets || []).map(normalizeWalletAddress).filter(Boolean))].slice(0, 10);
   const patterns = [...new Set((cluster.patterns || []).map((p) => publicEvidencePattern(p)).filter(Boolean))].slice(0, 10);
-  const safeIndicatorType = ['domain', 'wallet', 'tg_target', 'template'].includes(cluster.indicatorType)
+  const safeIndicatorType = ['domain', 'wallet', 'tg_target', 'tg_target_ref', 'template'].includes(cluster.indicatorType)
     ? cluster.indicatorType
     : 'other';
 

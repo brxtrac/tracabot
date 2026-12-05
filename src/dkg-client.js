@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { canonicalizeMessageText, extractScamPatterns } from './message-patterns.js';
-import { normalizeExactHostname } from './campaign-detector.js';
+import { normalizeExactHostname, publicTelegramTargetRef } from './campaign-detector.js';
 import {
   CLAIM_LEVELS,
   isLocalOnlyEventType,
@@ -32,6 +32,8 @@ const ADAPTER_PATHS = [
 ];
 const UAL_RE = /^did:dkg:[^\s<>"']{8,}$/i;
 const SPARQL_IRI_RE = /^[a-z][a-z0-9+.-]*:[^\s<>"{}|\\^`\x00-\x1f\x7f]+$/i;
+const TEMPLATE_FP_RE = /^tpl_sha256:[a-f0-9]{12,64}$/;
+const TG_TARGET_REF_RE = /^tg_target_sha256:[a-f0-9]{12,64}$/;
 
 /** Per-message cap on extracted wallets, domains and patterns sent to the DKG. */
 export const MAX_INDICATORS_PER_KIND = 10;
@@ -144,6 +146,26 @@ function normalizeContextWallet(value = '') {
   if (/^(?:bc1|[13])[a-hj-np-z0-9]{25,62}$/i.test(wallet)) return wallet;
   if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(wallet) && /[0-9]/.test(wallet) && /[a-z]/.test(wallet) && /[A-Z]/.test(wallet)) {
     return wallet;
+  }
+  return '';
+}
+
+function normalizeTemplateFingerprint(value = '') {
+  const fp = cleanValue(value).trim();
+  return TEMPLATE_FP_RE.test(fp) ? fp : '';
+}
+
+function normalizeTelegramTargetRef(value = '') {
+  const raw = cleanValue(value).trim();
+  if (!raw) return '';
+  if (TG_TARGET_REF_RE.test(raw)) return raw;
+  const stripped = raw.replace(/^https?:\/\//i, '');
+  if (/^(?:t\.me|telegram\.me)\/.+/i.test(stripped)) {
+    const canonical = stripped.replace(/^telegram\.me\//i, 't.me/');
+    const normalized = canonical.startsWith('t.me/+') || /^t\.me\/joinchat\//i.test(canonical)
+      ? canonical
+      : canonical.toLowerCase();
+    return publicTelegramTargetRef(normalized);
   }
   return '';
 }
@@ -552,6 +574,24 @@ function eventTriples(event, pseudonymKey = '') {
     triples.push({ subject: domainSubject, predicate: 'rdf:type', object: `${NS}ScamDomain` });
     triples.push({ subject: domainSubject, predicate: `${NS}domainName`, object: literal(normalized) });
   }
+  for (const host of boundedList(event.payload?.exact_hostnames || [])) {
+    const exact = normalizeExactHostname(host);
+    if (exact) triples.push({ subject, predicate: `${NS}exactHostname`, object: literal(exact) });
+  }
+  const templateValues = [...new Set([
+    event.payload?.template_fingerprint,
+    ...(Array.isArray(event.payload?.templates) ? event.payload.templates : [])
+  ].map(normalizeTemplateFingerprint).filter(Boolean))].slice(0, MAX_INDICATORS);
+  for (const templateFp of templateValues) {
+    triples.push({ subject, predicate: `${NS}templateFingerprint`, object: literal(templateFp) });
+  }
+  const telegramRefs = [...new Set([
+    ...(Array.isArray(event.payload?.telegram_target_refs) ? event.payload.telegram_target_refs : []),
+    ...(Array.isArray(event.payload?.telegram_targets) ? event.payload.telegram_targets : [])
+  ].map(normalizeTelegramTargetRef).filter(Boolean))].slice(0, MAX_INDICATORS);
+  for (const tgRef of telegramRefs) {
+    triples.push({ subject, predicate: `${NS}telegramTargetRef`, object: literal(tgRef) });
+  }
   for (const pattern of boundedList(event.payload?.patterns || [])) {
     const publicPattern = publicEvidencePattern(pattern);
     if (!publicPattern) continue;
@@ -573,6 +613,14 @@ function eventTriples(event, pseudonymKey = '') {
   for (const pattern of boundedList(contextIndicators.patterns || [])) {
     const normalized = publicEvidencePattern(pattern);
     if (normalized) triples.push({ subject, predicate: `${NS}banContextPattern`, object: literal(normalized) });
+  }
+  for (const templateFp of boundedList(contextIndicators.templates || [])) {
+    const normalized = normalizeTemplateFingerprint(templateFp);
+    if (normalized) triples.push({ subject, predicate: `${NS}banContextTemplate`, object: literal(normalized) });
+  }
+  for (const tgTarget of boundedList(contextIndicators.telegram_targets || contextIndicators.telegramTargets || [])) {
+    const normalized = normalizeTelegramTargetRef(tgTarget);
+    if (normalized) triples.push({ subject, predicate: `${NS}banContextTelegramTarget`, object: literal(normalized) });
   }
   for (const flag of publicBehaviorFlags(event.payload?.ban_context?.behavior_flags || [], 5)) {
     triples.push({ subject, predicate: `${NS}banContextBehaviorFlag`, object: literal(flag) });
@@ -676,6 +724,7 @@ export class DkgClient {
     this.projectionAdapterClient = projectionAdapterClient;
     this.adapterLoader = adapterLoader;
     this.queryDisabledUntil = 0;
+    this._swmBanSummaryCache = { value: null, expiresAt: 0 };
   }
 
   async client() {
@@ -1459,22 +1508,43 @@ export class DkgClient {
       'campaignKey',
       'sangmataNewName'
     ].map((predicate) => `{ ?s <${NS}${predicate}> ?campaignLabel . }`);
+    const tokenToFp = new Map();
+    if (this.pseudonymKey) {
+      for (const fp of needles) {
+        const token = pseudonym(this.pseudonymKey, 'telegram-alias', fp);
+        if (token) tokenToFp.set(token, fp);
+      }
+    }
+    const labelBranch = `
+      {
+        ${labelClauses.join(' UNION ')}
+        VALUES ?campaignFingerprint { ${fingerprintValues} }
+        FILTER(REPLACE(REPLACE(LCASE(STR(?campaignLabel)), "^alias:", ""), "[^a-z0-9]", "") = ?campaignFingerprint)
+      }
+    `;
+    const tokenBranch = tokenToFp.size
+      ? ` UNION {
+        VALUES ?aliasToken { ${[...tokenToFp.keys()].map(literal).join(' ')} }
+        { ?s <${NS}actorAliasToken> ?aliasToken . } UNION { ?s <${NS}targetAliasToken> ?aliasToken . }
+      }`
+      : '';
     const sparql = `
-      SELECT ?g ?s ?eventType ?confidence ?campaignLabel ?adminVerified ?testMode ?created ?communityId ?domain ?wallet WHERE {
+      SELECT ?g ?s ?eventType ?confidence ?campaignLabel ?aliasToken ?claimState ?adminVerified ?testMode ?created ?communityId ?domain ?wallet WHERE {
         GRAPH ?g {
-          ${labelClauses.join(' UNION ')}
-          VALUES ?campaignFingerprint { ${fingerprintValues} }
-          FILTER(REPLACE(REPLACE(LCASE(STR(?campaignLabel)), "^alias:", ""), "[^a-z0-9]", "") = ?campaignFingerprint)
+          ${labelBranch}${tokenBranch}
           OPTIONAL { ?s <${NS}eventType> ?eventType . }
           OPTIONAL { ?s <${NS}confidence> ?confidence . }
+          OPTIONAL { ?s <${NS}claimState> ?claimState . }
           OPTIONAL { ?s <${NS}adminVerified> ?adminVerified . }
-           OPTIONAL { ?s <${NS}testMode> ?testMode . }
-           OPTIONAL { ?s <${NS}communityId> ?communityId . }
-           OPTIONAL { ?s <${NS}scamDomain> ?domain . }
-           OPTIONAL { ?s <${NS}wallet> ?wallet . }
+          OPTIONAL { ?s <${NS}testMode> ?testMode . }
+          OPTIONAL { ?s <${NS}communityId> ?communityId . }
+          OPTIONAL { ?s <${NS}scamDomain> ?domain . }
+          OPTIONAL { ?s <${NS}banContextDomain> ?domain . }
+          OPTIONAL { ?s <${NS}wallet> ?wallet . }
+          OPTIONAL { ?s <${NS}banContextWallet> ?wallet . }
           OPTIONAL { ?s <${DCTERMS_CREATED}> ?created . }
         }
-      } LIMIT 100
+      } LIMIT 150
     `;
     const [vm, swm] = await Promise.all([
       this.queryBindings(sparql, { view: 'verifiable-memory', includeSharedMemory: false }),
@@ -1484,20 +1554,24 @@ export class DkgClient {
     for (const [bindings, trustLayer] of [[vm, 'verifiable_memory'], [swm, 'admin_reviewed_shared_memory']]) {
       for (const binding of bindings) {
         if (!isProductionBindingForContext(binding, this.config.contextGraph)) continue;
+        const claimState = cleanValue(binding.claimState).toLowerCase();
+        if (claimState === 'retracted' || claimState === 'withdrawn') continue;
         const eventType = cleanValue(binding.eventType);
         const confidence = numeric(binding.confidence || '0');
         const adminVerified = cleanValue(binding.adminVerified).toLowerCase() === 'true';
-        const matchedFingerprint = normalizeCampaignFingerprint(binding.campaignLabel);
+        const matchedFingerprint = tokenToFp.get(cleanValue(binding.aliasToken))
+          || normalizeCampaignFingerprint(binding.campaignLabel);
         const eventId = eventIdFromSource(binding.s);
         if (!eventId || !needles.has(matchedFingerprint)) continue;
-        if (!['ban_executed', 'review_upheld'].includes(eventType) || confidence < 70) continue;
+        if (!['ban_executed', 'review_upheld'].includes(eventType)) continue;
         if (trustLayer !== 'verifiable_memory' && !adminVerified) continue;
+        if (confidence < 70 && !(eventType === 'ban_executed' && adminVerified)) continue;
         if (byEvent.has(eventId)) continue;
         byEvent.set(eventId, {
           eventId,
           eventType,
           confidence,
-          campaignLabel: cleanValue(binding.campaignLabel),
+          campaignLabel: cleanValue(binding.campaignLabel) || matchedFingerprint,
           matchedFingerprint,
           adminVerified,
           communityId: cleanValue(binding.communityId),
@@ -1511,23 +1585,48 @@ export class DkgClient {
     return { events: [...byEvent.values()] };
   }
 
-  async queryCampaignIndicators({ domains = [], wallets = [] } = {}) {
+  async queryCampaignIndicators({ domains = [], wallets = [], templates = [], telegramTargets = [], aliases = [] } = {}) {
     if (this.config.dkgReads === false) return { ok: true, campaigns: [] };
     const normalizedDomains = [...new Set((domains || []).map((d) => normalizeExactHostname(d)).filter(Boolean))].slice(0, MAX_INDICATORS_PER_KIND);
     const normalizedWallets = [...new Set((wallets || []).map(normalizeContextWallet).filter(Boolean))].slice(0, MAX_INDICATORS_PER_KIND);
-    if (!normalizedDomains.length && !normalizedWallets.length) return { ok: true, campaigns: [] };
+    const normalizedTemplates = [...new Set((templates || []).map(normalizeTemplateFingerprint).filter(Boolean))].slice(0, MAX_INDICATORS_PER_KIND);
+    const normalizedTgRefs = [...new Set((telegramTargets || []).map(normalizeTelegramTargetRef).filter(Boolean))].slice(0, MAX_INDICATORS_PER_KIND);
+    const aliasTokenMap = new Map();
+    if (this.pseudonymKey) {
+      for (const alias of (aliases || []).slice(0, MAX_INDICATORS_PER_KIND)) {
+        const cleanAlias = String(alias || '').normalize('NFKC').toLowerCase().replace(/^@/, '').replace(/[^a-z0-9]/g, '');
+        if (!cleanAlias || cleanAlias.length < 5 || cleanAlias.length > 40 || /^\d+$/.test(cleanAlias)) continue;
+        const token = pseudonym(this.pseudonymKey, 'telegram-alias', cleanAlias);
+        if (token) aliasTokenMap.set(token, cleanAlias);
+      }
+    }
+    if (!normalizedDomains.length && !normalizedWallets.length && !normalizedTemplates.length && !normalizedTgRefs.length && !aliasTokenMap.size) {
+      return { ok: true, campaigns: [] };
+    }
 
-    const domainValues = normalizedDomains.map(literal).join(' ');
-    const walletValues = normalizedWallets.map(literal).join(' ');
     const clauses = [];
     if (normalizedDomains.length) {
-      clauses.push(`{ VALUES ?indicator { ${domainValues} } { ?s <${NS}scamDomain> ?indicator . } UNION { ?s <${NS}exactHostname> ?indicator . } BIND("domain" AS ?kind) }`);
+      const domainValues = normalizedDomains.map(literal).join(' ');
+      clauses.push(`{ VALUES ?indicator { ${domainValues} } { ?s <${NS}scamDomain> ?indicator . } UNION { ?s <${NS}exactHostname> ?indicator . } UNION { ?s <${NS}banContextDomain> ?indicator . } BIND("domain" AS ?kind) }`);
     }
     if (normalizedWallets.length) {
-      clauses.push(`{ VALUES ?indicator { ${walletValues} } ?s <${NS}wallet> ?indicator . BIND("wallet" AS ?kind) }`);
+      const walletValues = normalizedWallets.map(literal).join(' ');
+      clauses.push(`{ VALUES ?indicator { ${walletValues} } { ?s <${NS}wallet> ?indicator . } UNION { ?s <${NS}banContextWallet> ?indicator . } BIND("wallet" AS ?kind) }`);
+    }
+    if (normalizedTemplates.length) {
+      const tplValues = normalizedTemplates.map(literal).join(' ');
+      clauses.push(`{ VALUES ?indicator { ${tplValues} } { ?s <${NS}templateFingerprint> ?indicator . } UNION { ?s <${NS}banContextTemplate> ?indicator . } BIND("template" AS ?kind) }`);
+    }
+    if (normalizedTgRefs.length) {
+      const tgValues = normalizedTgRefs.map(literal).join(' ');
+      clauses.push(`{ VALUES ?indicator { ${tgValues} } { ?s <${NS}telegramTargetRef> ?indicator . } UNION { ?s <${NS}banContextTelegramTarget> ?indicator . } BIND("tg_target" AS ?kind) }`);
+    }
+    if (aliasTokenMap.size) {
+      const aliasTokens = [...aliasTokenMap.keys()].map(literal).join(' ');
+      clauses.push(`{ VALUES ?indicator { ${aliasTokens} } { ?s <${NS}actorAliasToken> ?indicator . } UNION { ?s <${NS}targetAliasToken> ?indicator . } BIND("alias_token" AS ?kind) }`);
     }
     const sparql = `
-      SELECT ?g ?s ?indicator ?kind ?eventType ?claimLevel ?claimState ?confidence ?adminVerified ?communityToken ?campaignEventCount ?campaignCommunityCount ?created ?testMode ?eventSource ?chatId ?username WHERE {
+      SELECT ?g ?s ?indicator ?kind ?eventType ?claimLevel ?claimState ?confidence ?adminVerified ?communityToken ?actorIdentity ?targetIdentity ?banContextCategory ?scamPattern ?banContextPattern ?campaignEventCount ?campaignCommunityCount ?created ?testMode ?eventSource ?chatId ?username WHERE {
         GRAPH ?g {
           ${clauses.join(' UNION ')}
           OPTIONAL { ?s <${NS}eventType> ?eventType . }
@@ -1536,6 +1635,11 @@ export class DkgClient {
           OPTIONAL { ?s <${NS}confidence> ?confidence . }
           OPTIONAL { ?s <${NS}adminVerified> ?adminVerified . }
           OPTIONAL { ?s <${NS}communityToken> ?communityToken . }
+          OPTIONAL { ?s <${NS}actorIdentity> ?actorIdentity . }
+          OPTIONAL { ?s <${NS}targetIdentity> ?targetIdentity . }
+          OPTIONAL { ?s <${NS}banContextCategory> ?banContextCategory . }
+          OPTIONAL { ?s <${NS}scamPattern> ?scamPattern . }
+          OPTIONAL { ?s <${NS}banContextPattern> ?banContextPattern . }
           OPTIONAL { ?s <${NS}campaignEventCount> ?campaignEventCount . }
           OPTIONAL { ?s <${NS}campaignCommunityCount> ?campaignCommunityCount . }
           OPTIONAL { ?s <${DCTERMS_CREATED}> ?created . }
@@ -1544,7 +1648,7 @@ export class DkgClient {
           OPTIONAL { ?s <${NS}telegramChatId> ?chatId . }
           OPTIONAL { ?s <${NS}username> ?username . }
         }
-      } LIMIT 100
+      } LIMIT 200
     `;
     try {
       const [vm, swm] = await Promise.all([
@@ -1561,24 +1665,32 @@ export class DkgClient {
           const claimLevel = publicClaimLevel(binding.claimLevel);
           const confidence = numeric(binding.confidence || '0');
           if (!['fraud_campaign', 'review_upheld', 'fraud_finding', 'community_evidence', 'ban_executed'].includes(eventType)) continue;
-          if (confidence < 70 && !['confirmed_scam', 'high_confidence_flag'].includes(claimLevel)) continue;
+          const isBanRoot = eventType === 'ban_executed' || claimLevel === 'admin_enforcement';
+          if (!isBanRoot && confidence < 70 && !['confirmed_scam', 'high_confidence_flag'].includes(claimLevel)) continue;
           const eventId = eventIdFromSource(binding.s);
           if (!eventId) continue;
           let entry = byEvent.get(eventId);
           if (!entry) {
+            const actorIdentity = publicHmacRef(binding.targetIdentity) || publicHmacRef(binding.actorIdentity);
             entry = {
               eventId,
               eventType,
-              claimLevel: claimLevel || (confidence >= 85 ? 'high_confidence_flag' : 'observation'),
+              claimLevel: claimLevel || (isBanRoot ? 'admin_enforcement' : (confidence >= 85 ? 'high_confidence_flag' : 'observation')),
               claimState: claimState || 'active',
               confidence,
               adminVerified: cleanValue(binding.adminVerified).toLowerCase() === 'true',
               communityId: publicHmacRef(binding.communityToken),
+              actorId: actorIdentity,
+              banContextCategory: publicBanContextCategory(binding.banContextCategory || ''),
               eventCount: numeric(binding.campaignEventCount || '0'),
               communityCount: numeric(binding.campaignCommunityCount || '0'),
               domains: [],
               exactHostnames: [],
               wallets: [],
+              templates: [],
+              telegramTargetRefs: [],
+              matchedAliases: [],
+              patterns: [],
               trustLayer,
               ual: cleanValue(binding.g),
               created: cleanValue(binding.created)
@@ -1596,12 +1708,104 @@ export class DkgClient {
           } else if (kind === 'wallet') {
             const wallet = normalizeContextWallet(indicator);
             if (wallet && !entry.wallets.includes(wallet)) entry.wallets.push(wallet);
+          } else if (kind === 'template') {
+            const fp = normalizeTemplateFingerprint(indicator);
+            if (fp && !entry.templates.includes(fp)) entry.templates.push(fp);
+          } else if (kind === 'tg_target') {
+            const ref = normalizeTelegramTargetRef(indicator);
+            if (ref && !entry.telegramTargetRefs.includes(ref)) entry.telegramTargetRefs.push(ref);
+          } else if (kind === 'alias_token') {
+            const alias = aliasTokenMap.get(indicator);
+            if (alias && !entry.matchedAliases.includes(alias)) entry.matchedAliases.push(alias);
+          }
+          for (const pat of [publicEvidencePattern(binding.scamPattern || ''), publicEvidencePattern(binding.banContextPattern || '')].filter(Boolean)) {
+            if (!entry.patterns.includes(pat)) entry.patterns.push(pat);
           }
         }
       }
       return { ok: true, campaigns: [...byEvent.values()] };
     } catch (error) {
       return { ok: false, campaigns: [], error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  async querySwmBanCampaignSummary({ maxAgeMs = 120_000 } = {}) {
+    const empty = {
+      ok: false,
+      banCount: 0,
+      upheldCount: 0,
+      campaignCount: 0,
+      distinctBannedActors: 0,
+      repeatedAliasClusters: 0
+    };
+    if (this.config.dkgReads === false) return { ...empty, ok: true };
+    const now = Date.now();
+    if (this._swmBanSummaryCache?.value && now < this._swmBanSummaryCache.expiresAt) {
+      return this._swmBanSummaryCache.value;
+    }
+    const sparql = `
+      SELECT ?g ?s ?eventType ?claimLevel ?claimState ?actorIdentity ?targetIdentity ?actorAliasToken ?targetAliasToken ?testMode ?eventSource ?chatId ?username WHERE {
+        GRAPH ?g {
+          VALUES ?eventType { "ban_executed" "review_upheld" "fraud_campaign" "community_evidence" }
+          ?s <${NS}eventType> ?eventType .
+          OPTIONAL { ?s <${NS}claimLevel> ?claimLevel . }
+          OPTIONAL { ?s <${NS}claimState> ?claimState . }
+          OPTIONAL { ?s <${NS}actorIdentity> ?actorIdentity . }
+          OPTIONAL { ?s <${NS}targetIdentity> ?targetIdentity . }
+          OPTIONAL { ?s <${NS}actorAliasToken> ?actorAliasToken . }
+          OPTIONAL { ?s <${NS}targetAliasToken> ?targetAliasToken . }
+          OPTIONAL { ?s <${NS}testMode> ?testMode . }
+          OPTIONAL { ?s <${NS}source> ?eventSource . }
+          OPTIONAL { ?s <${NS}telegramChatId> ?chatId . }
+          OPTIONAL { ?s <${NS}username> ?username . }
+        }
+      } LIMIT 500
+    `;
+    try {
+      const bindings = await this.queryBindings(sparql, { view: 'shared-working-memory', includeSharedMemory: false });
+      const banIds = new Set();
+      const upheldIds = new Set();
+      const campaignIds = new Set();
+      const bannedActors = new Set();
+      const aliasActors = new Map();
+      for (const binding of bindings) {
+        if (!isProductionBindingForContext(binding, this.config.contextGraph)) continue;
+        const claimState = cleanValue(binding.claimState).toLowerCase();
+        if (claimState === 'withdrawn' || claimState === 'retracted') continue;
+        const eventId = eventIdFromSource(binding.s);
+        if (!eventId) continue;
+        const eventType = cleanValue(binding.eventType);
+        const claimLevel = publicClaimLevel(binding.claimLevel);
+        if (eventType === 'fraud_campaign') {
+          campaignIds.add(eventId);
+          continue;
+        }
+        if (eventType === 'review_upheld') upheldIds.add(eventId);
+        const isBanEvent = eventType === 'ban_executed'
+          || (eventType === 'community_evidence' && claimLevel === 'admin_enforcement');
+        if (isBanEvent) banIds.add(eventId);
+        if (isBanEvent || eventType === 'review_upheld') {
+          const actorToken = publicHmacRef(binding.targetIdentity) || publicHmacRef(binding.actorIdentity);
+          if (actorToken) bannedActors.add(actorToken);
+          for (const aliasToken of [publicHmacRef(binding.targetAliasToken), publicHmacRef(binding.actorAliasToken)].filter(Boolean)) {
+            if (!aliasActors.has(aliasToken)) aliasActors.set(aliasToken, new Set());
+            aliasActors.get(aliasToken).add(actorToken || eventId);
+          }
+        }
+      }
+      const repeatedAliasClusters = [...aliasActors.values()].filter((set) => set.size >= 2).length;
+      const summary = {
+        ok: true,
+        banCount: banIds.size,
+        upheldCount: upheldIds.size,
+        campaignCount: campaignIds.size,
+        distinctBannedActors: bannedActors.size,
+        repeatedAliasClusters
+      };
+      this._swmBanSummaryCache = { value: summary, expiresAt: now + Math.max(5_000, Number(maxAgeMs) || 120_000) };
+      return summary;
+    } catch {
+      return empty;
     }
   }
 

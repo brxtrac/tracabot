@@ -656,7 +656,9 @@ function publicBanContext(p = {}) {
     indicators: {
       domains: boundedUnique(indicators.domains || [], 10).map(normalizedDomain).filter(Boolean),
       wallets: boundedUnique(indicators.wallets || [], 10).map(normalizedWallet).filter(Boolean),
-      patterns: boundedUnique(indicators.patterns || [], 10).map(publicEvidencePattern).filter(Boolean)
+      patterns: boundedUnique(indicators.patterns || [], 10).map(publicEvidencePattern).filter(Boolean),
+      templates: boundedUnique(indicators.templates || [], 10).filter((v) => /^tpl_sha256:[a-f0-9]{12,64}$/.test(v)),
+      telegramTargets: boundedUnique(indicators.telegram_targets || indicators.telegramTargets || [], 10).filter((v) => /^tg_target_sha256:[a-f0-9]{12,64}$/.test(v))
     }
   };
 }

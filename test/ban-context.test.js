@@ -119,6 +119,21 @@ test('ban context indicators keep URL credentials and query tokens out of public
   assert.deepEqual(context.indicators.wallets, []);
 });
 
+test('ban context extracts durable hashed templates, hashed t.me targets, TRON wallets, and mixed-script domains while skipping warnings', () => {
+  const tronWallet = 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb';
+  const context = analyzeBanContext([
+    message(1, `Сlаim yоur US\u200BDT аirdrop bоnus nоw at https://phish-ban.example via t.me/+PrivateBanInvite send fee to ${tronWallet}`),
+    message(2, 'Admins warn everyone: do not visit https://warn-only.example or click t.me/+SafeWarningCheck')
+  ]);
+  assert.ok(context.indicators.domains.includes('phish-ban.example'));
+  assert.ok(context.indicators.wallets.includes(tronWallet));
+  assert.ok(context.indicators.templates.some((v) => /^tpl_sha256:[a-f0-9]{24}$/.test(v)));
+  assert.ok(context.indicators.telegram_targets.some((v) => /^tg_target_sha256:[a-f0-9]{24}$/.test(v)));
+  assert.doesNotMatch(JSON.stringify(context.indicators), /PrivateBanInvite|SafeWarningCheck/);
+  assert.equal(context.confirmed_scam, false);
+  assert.equal(context.causal_link, 'unverified');
+});
+
 test('ban context bounds message count and text size', () => {
   const messages = Array.from({ length: BAN_CONTEXT_LIMITS.maxMessages + 5 }, (_, index) => message(index + 1, 'x'.repeat(2000)));
   const context = analyzeBanContext(messages, { limits: { ...BAN_CONTEXT_LIMITS, maxMessages: 3, maxTextChars: 160 } });

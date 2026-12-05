@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   canAutonomouslyEscalate,
   combineRisk,
+  DEFAULT_KNOWN_CAMPAIGN_PATTERNS,
   displayName,
   evaluateKnownCampaignAutoBan,
   formatDkgReference,
@@ -44,53 +45,56 @@ test('combines DKG evidence with local analysis and triggers admin review thresh
   assert.equal(canAutonomouslyEscalate(risk), true);
 });
 
-test('known campaign fingerprints match BC GAME style labels', () => {
+test('known campaign fingerprints have no hardcoded defaults and match explicitly supplied or learned labels', () => {
+  assert.deepEqual(DEFAULT_KNOWN_CAMPAIGN_PATTERNS, []);
+  assert.equal(matchKnownCampaignFingerprint({ first_name: 'BC GAME' }), null);
   assert.equal(normalizeCampaignLabel('BC GAME'), 'bcgame');
-  assert.equal(normalizeCampaignLabel('Bc Game'), 'bcgame');
-  const hit = matchKnownCampaignFingerprint({ first_name: 'BC GAME', sangmata: { oldName: 'qqq', newName: 'BC GAME' } });
-  assert.equal(hit.pattern, 'bcgame');
+  assert.equal(normalizeCampaignLabel('NovaBet'), 'novabet');
+  const hit = matchKnownCampaignFingerprint({ first_name: 'NovaBet', sangmata: { oldName: 'qqq', newName: 'NovaBet' } }, ['novabet']);
+  assert.equal(hit.pattern, 'novabet');
   assert.equal(matchKnownCampaignFingerprint({
     first_name: 'Bc Game',
     sangmata: { oldName: 'Rodasio Viela nueva', newName: 'Bc Game' }
-  })?.pattern, 'bcgame');
-  assert.equal(matchKnownCampaignFingerprint({ first_name: 'Totally Normal User' }), null);
+  }, ['bc game'])?.pattern, 'bcgame');
+  assert.equal(matchKnownCampaignFingerprint({ first_name: 'Totally Normal User' }, ['novabet', 'bcgame']), null);
 });
 
-test('known campaign fingerprints normalize fullwidth BC GAME labels', () => {
+test('known campaign fingerprints normalize fullwidth learned labels', () => {
   assert.equal(normalizeCampaignLabel('ＢＣ ＧＡＭＥ'), 'bcgame');
-  assert.ok(matchKnownCampaignFingerprint({ first_name: 'ＢＣ ＧＡＭＥ' }));
+  assert.ok(matchKnownCampaignFingerprint({ first_name: 'ＢＣ ＧＡＭＥ' }, ['bcgame']));
 });
 
 test('known campaign fingerprints reject labels shorter than the campaign pattern', () => {
   for (const first_name of ['B', 'C', 'BC', 'Game']) {
-    assert.equal(matchKnownCampaignFingerprint({ first_name }), null);
+    assert.equal(matchKnownCampaignFingerprint({ first_name }, ['bcgame']), null);
   }
 });
 
 test('known campaign fingerprints reject embedded campaign substrings', () => {
   for (const first_name of ['abcgame', 'bcgamechanger', 'notbcgame']) {
-    assert.equal(matchKnownCampaignFingerprint({ first_name }), null);
+    assert.equal(matchKnownCampaignFingerprint({ first_name }, ['bcgame']), null);
   }
-  assert.ok(matchKnownCampaignFingerprint({ first_name: 'Official BC GAME Bonus' }));
+  assert.ok(matchKnownCampaignFingerprint({ first_name: 'Official BC GAME Bonus' }, ['bcgame']));
 });
 
 test('known campaign fingerprints only match current identity labels', () => {
   assert.equal(matchKnownCampaignFingerprint({
     first_name: 'Alice',
-    sangmata: { oldName: 'BC GAME', newName: 'Alice' }
-  }), null);
+    sangmata: { oldName: 'NovaBet', newName: 'Alice' }
+  }, ['novabet']), null);
   assert.equal(matchKnownCampaignFingerprint({
     first_name: 'Alice',
-    identityChange: { oldName: 'BC GAME', newName: 'Alice' }
-  }), null);
+    identityChange: { oldName: 'NovaBet', newName: 'Alice' }
+  }, ['novabet']), null);
 });
 
 test('evaluateKnownCampaignAutoBan requires fingerprint plus ban roots', () => {
-  const target = { id: '99', first_name: 'BC GAME', sangmata: { oldName: 'x', newName: 'BC GAME' } };
+  const target = { id: '99', first_name: 'NovaBet', sangmata: { oldName: 'x', newName: 'NovaBet' } };
   const risk = { confidence: 90, dkg_backed: true, dkg_evidence: [{ eventId: 'prior' }] };
   assert.equal(evaluateKnownCampaignAutoBan({
     target,
     risk,
+    patterns: ['novabet'],
     localBanRoots: 2,
     dkgBanRoots: 0,
     minBanRoots: 2,
@@ -99,12 +103,14 @@ test('evaluateKnownCampaignAutoBan requires fingerprint plus ban roots', () => {
   assert.equal(evaluateKnownCampaignAutoBan({
     target: { id: '99', first_name: 'Normal' },
     risk,
+    patterns: ['novabet'],
     localBanRoots: 5,
     minBanRoots: 2
   }).eligible, false);
   assert.equal(evaluateKnownCampaignAutoBan({
     target,
     risk: { confidence: 40, dkg_backed: false },
+    patterns: ['novabet'],
     localBanRoots: 1,
     dkgBanRoots: 0,
     minBanRoots: 2
@@ -112,6 +118,7 @@ test('evaluateKnownCampaignAutoBan requires fingerprint plus ban roots', () => {
   assert.equal(evaluateKnownCampaignAutoBan({
     target,
     risk,
+    patterns: ['novabet'],
     localBanRoots: 2,
     enabled: false
   }).eligible, false);
