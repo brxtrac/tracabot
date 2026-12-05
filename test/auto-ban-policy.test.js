@@ -179,6 +179,48 @@ test('evaluateAutonomousEnforcement Path 2 active scam ban and Path 3 restrict/d
   assert.equal(uncorroboratedHigh.action, 'delete_and_review');
 });
 
+test('evaluateAutonomousEnforcement fails closed for uncorroborated fallback and bans corroborated fallback with concrete indicators', () => {
+  const target = { id: 7005 };
+
+  const uncorroborated = evaluateAutonomousEnforcement({
+    target,
+    risk: {
+      is_scam: true,
+      confidence: 95,
+      concrete_signal_count: 2,
+      domains: ['scam-fx.example'],
+      patterns: ['phishing-link', 'urgency-pressure'],
+      llm_fallback_used: true,
+      llm_corroborated: false
+    },
+    campaignMatch: null,
+    chatId: '-1001',
+    policy: BASE_POLICY
+  });
+  assert.notEqual(uncorroborated.action, 'ban');
+  assert.equal(uncorroborated.action, 'flag');
+  assert.equal(uncorroborated.reason, 'uncorroborated_llm_fallback_not_allowed');
+
+  const corroborated = evaluateAutonomousEnforcement({
+    target,
+    risk: {
+      is_scam: true,
+      confidence: 90,
+      concrete_signal_count: 1,
+      domains: ['scam-fx.example'],
+      patterns: ['phishing-link'],
+      llm_fallback_used: true,
+      llm_corroborated: true
+    },
+    campaignMatch: null,
+    chatId: '-1001',
+    policy: BASE_POLICY
+  });
+  assert.equal(corroborated.action, 'ban');
+  assert.equal(corroborated.source, 'corroborated_scam_auto_ban');
+  assert.equal(corroborated.summary, 'High-confidence active scam confirmed by corroborated fallback analysis and concrete indicators.');
+});
+
 test('evaluateAutonomousEnforcement bans ban_history_alias only with active spam/scam content and never on display name alone', () => {
   const target = { id: 7004, first_name: 'NovaBet VIP' };
   const aliasCampaign = {

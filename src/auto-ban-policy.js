@@ -172,7 +172,17 @@ export function evaluateAutonomousEnforcement({
   // Path 2: Corroborated active multi-signal scam auto-ban
   const dkgCorroborated = risk?.dkg_backed === true && (risk?.dkg_evidence?.length || 0) > 0 && risk?.strong_local_pattern === true;
   const multiSignalScam = concreteSignals >= 3 && hasConcreteIndicator;
-  if (policy.allowActiveScamAutoBan === true && risk?.is_scam === true && Number(risk?.confidence || 0) >= banThreshold && (dkgCorroborated || multiSignalScam)) {
+  const llmCorroborated = risk?.llm_corroborated === true && risk?.llm_fallback_used === true && hasConcreteIndicator && concreteSignals >= 1;
+  if (risk?.llm_fallback_used === true && risk?.llm_corroborated !== true) {
+    return {
+      ...base,
+      action: 'flag',
+      reason: 'uncorroborated_llm_fallback_not_allowed',
+      evidenceRootIds: (risk?.dkg_evidence || []).map((item) => item?.eventId).filter(Boolean).slice(0, 10),
+      summary: 'Fallback model analysis was not corroborated by concrete indicators; autonomous ban is not allowed.'
+    };
+  }
+  if (policy.allowActiveScamAutoBan === true && risk?.is_scam === true && Number(risk?.confidence || 0) >= banThreshold && (dkgCorroborated || multiSignalScam || llmCorroborated)) {
     if (!canBan) {
       if (autoDelete && canDelete) {
         return {
@@ -200,9 +210,11 @@ export function evaluateAutonomousEnforcement({
       source: 'corroborated_scam_auto_ban',
       confidence: Number(risk.confidence || 0),
       evidenceRootIds: (risk?.dkg_evidence || []).map((item) => item?.eventId).filter(Boolean).slice(0, 10),
-      summary: dkgCorroborated
-        ? 'High-confidence active scam corroborated by DKG Shared Memory evidence.'
-        : 'High-confidence active scam with multiple independent deterministic signals and concrete indicator.'
+      summary: llmCorroborated
+        ? 'High-confidence active scam confirmed by corroborated fallback analysis and concrete indicators.'
+        : dkgCorroborated
+          ? 'High-confidence active scam corroborated by DKG Shared Memory evidence.'
+          : 'High-confidence active scam with multiple independent deterministic signals and concrete indicator.'
     };
   }
 

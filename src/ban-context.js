@@ -29,8 +29,40 @@ function bounded(value = '', max = BAN_CONTEXT_LIMITS.maxTextChars) {
   return String(value || '').slice(0, max);
 }
 
+function entityUrls(message = {}) {
+  const urls = [];
+  const seen = new Set();
+  for (const source of [message.entities, message.caption_entities]) {
+    if (!Array.isArray(source)) continue;
+    for (const entity of source) {
+      if (!entity || typeof entity !== 'object') continue;
+      if (typeof entity.url !== 'string') continue;
+      const url = entity.url.trim();
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      urls.push(url);
+    }
+  }
+  return urls;
+}
+
+function boundedEntities(value, max = BAN_CONTEXT_LIMITS.maxTextChars) {
+  if (!Array.isArray(value)) return [];
+  const entities = [];
+  const seen = new Set();
+  for (const entity of value) {
+    if (!entity || typeof entity !== 'object') continue;
+    if (typeof entity.url !== 'string') continue;
+    const url = bounded(entity.url.trim(), max);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    entities.push({ type: typeof entity.type === 'string' ? entity.type : '', url });
+  }
+  return entities;
+}
+
 function messageTextOf(message = {}) {
-  return [message.text, message.caption].filter(Boolean).join('\n').trim();
+  return [message.text, message.caption, ...entityUrls(message)].filter(Boolean).join('\n').trim();
 }
 
 function classifyText(text = '') {
@@ -144,13 +176,17 @@ export function analyzeBanContext(messages = [], { limits = BAN_CONTEXT_LIMITS, 
     .map((message) => {
       const text = bounded(message.text, limits.maxTextChars);
       const caption = bounded(message.caption, limits.maxTextChars);
-      const classification = classifyText(messageTextOf({ text, caption }));
+      const entities = boundedEntities(message.entities, limits.maxTextChars);
+      const caption_entities = boundedEntities(message.caption_entities, limits.maxTextChars);
+      const classification = classifyText(messageTextOf({ text, caption, entities, caption_entities }));
       return {
         chat_id: message.chat_id ? String(message.chat_id) : '',
         message_id: Number(message.message_id),
         date: message.message_date ? new Date(Number(message.message_date) * 1000).toISOString() : '',
         text,
         caption,
+        entities,
+        caption_entities,
         has_media: message.has_media === true || Number(message.has_media) === 1,
         category: classification.category,
         severity: classification.severity,

@@ -2,6 +2,7 @@ import {
   canonicalizeMessageText,
   deobfuscateMixedScript,
   detectGamblingPromotion,
+  detectMultilingualScamOffer,
   detectTradingOrRecoveryScam,
   isWarningOrQuotedContext,
   scamTemplateFingerprint
@@ -67,6 +68,7 @@ function adminImpersonationMatches(user = {}) {
 export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
   const normalizedText = deobfuscateMixedScript(canonicalizeMessageText(text));
   const warningContext = isWarningOrQuotedContext(text);
+  const multilingualOffer = warningContext ? { matched: false, kind: '', patterns: [], warning: warningContext } : detectMultilingualScamOffer(normalizedText);
   const evidence = [];
   const urgency = warningContext ? [] : matchesWholeTerm(normalizedText, URGENCY);
   const lures = warningContext ? [] : matchesAny(normalizedText, CRYPTO_LURES);
@@ -100,6 +102,13 @@ export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
     score += 35;
     concreteSignalCount += 1;
     evidence.push('Explicit seed-phrase or private-key solicitation');
+  }
+  if (!warningContext && multilingualOffer.matched) {
+    score += multilingualOffer.patterns.includes('seed-phrase-theft') ? 75 : 70;
+    concreteSignalCount += 1;
+    evidence.push(multilingualOffer.patterns.includes('seed-phrase-theft')
+      ? 'Explicit multilingual seed-phrase/private-key solicitation'
+      : 'Multilingual scam offer with concrete delivery vector');
   }
   if (impersonation.length) {
     score += 25;
@@ -175,10 +184,10 @@ export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
             ? 'giveaway'
             : links.length
               ? 'phishing'
-              : 'other';
+              : multilingualOffer.kind || 'other';
   const isScam = confidence >= 70;
   const recommendedAction = confidence >= 90 ? 'ban' : confidence >= 70 ? 'warn' : 'ignore';
-  const templateFingerprint = !warningContext && score >= 40 ? scamTemplateFingerprint(normalizedText) : '';
+  const templateFingerprint = !warningContext && (score >= 40 || multilingualOffer.matched) ? scamTemplateFingerprint(normalizedText) : '';
 
   return {
     is_scam: isScam,
