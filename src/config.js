@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { createPublicKey } from 'node:crypto';
+import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isIP } from 'node:net';
 import { resolve } from 'node:path';
@@ -24,13 +24,13 @@ function readOptionalFile(path = '') {
   return readFileSync(resolved, 'utf8');
 }
 
-function assertEd25519KeyMaterial(value = '', label = 'creator curator key') {
+function assertEd25519KeyMaterial(value = '', label = 'creator curator key', { requirePrivate = false } = {}) {
   if (!value) return;
   let key;
   try {
-    key = createPublicKey(value);
+    key = requirePrivate ? createPrivateKey(value) : createPublicKey(value);
   } catch {
-    throw new Error(`${label} must be a valid PEM key`);
+    throw new Error(`${label} must be a valid${requirePrivate ? ' private' : ''} PEM key`);
   }
   if (key.asymmetricKeyType !== 'ed25519') {
     throw new Error(`${label} must be an Ed25519 key`);
@@ -39,11 +39,15 @@ function assertEd25519KeyMaterial(value = '', label = 'creator curator key') {
 
 function readLocalDkgToken() {
   const tokenPath = resolve(homedir(), '.dkg', 'auth.token');
-  if (!existsSync(tokenPath)) return '';
-  return readFileSync(tokenPath, 'utf8')
-    .split('\n')
-    .map((line) => line.trim())
-    .find((line) => line && !line.startsWith('#')) || '';
+  try {
+    if (!existsSync(tokenPath)) return '';
+    return readFileSync(tokenPath, 'utf8')
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line && !line.startsWith('#')) || '';
+  } catch {
+    return '';
+  }
 }
 
 function parseChallengeBank(value = '') {
@@ -279,7 +283,7 @@ export function loadConfig(env = process.env) {
   const creatorCuratorPrivateKey = String(env.TRACABOT_CREATOR_CURATOR_PRIVATE_KEY || '').trim()
     || readOptionalFile(env.TRACABOT_CREATOR_CURATOR_PRIVATE_KEY_PATH);
   assertEd25519KeyMaterial(creatorCuratorPublicKey, 'TRACABOT_CREATOR_CURATOR_PUBLIC_KEY');
-  assertEd25519KeyMaterial(creatorCuratorPrivateKey, 'TRACABOT_CREATOR_CURATOR_PRIVATE_KEY');
+  assertEd25519KeyMaterial(creatorCuratorPrivateKey, 'TRACABOT_CREATOR_CURATOR_PRIVATE_KEY', { requirePrivate: true });
   const creatorCuratorToken = String(env.TRACABOT_CREATOR_CURATOR_TOKEN || '').trim();
   if (creatorCuratorToken && creatorCuratorToken.length < 16) {
     throw new Error('TRACABOT_CREATOR_CURATOR_TOKEN must be at least 16 characters when configured');
@@ -630,8 +634,16 @@ export function loadConfig(env = process.env) {
     graphProjectionAuthToken,
     pendingReviewNotifications: parseBoolean(env.TRACABOT_PENDING_REVIEW_NOTIFICATIONS, true),
     pendingReviewNotificationIntervalHours,
-    dailySafeTipIntervalHours: Number(env.TRACABOT_DAILY_SAFE_TIP_INTERVAL_HOURS ?? 0),
-    artefactReviewThreshold: Number(env.TRACABOT_ARTEFACT_REVIEW_THRESHOLD || 70),
+    dailySafeTipIntervalHours: (() => {
+      const value = Number(env.TRACABOT_DAILY_SAFE_TIP_INTERVAL_HOURS ?? 0);
+      if (!Number.isFinite(value) || value < 0) throw new Error('TRACABOT_DAILY_SAFE_TIP_INTERVAL_HOURS must be a non-negative number');
+      return value;
+    })(),
+    artefactReviewThreshold: (() => {
+      const value = Number(env.TRACABOT_ARTEFACT_REVIEW_THRESHOLD ?? 70);
+      if (!Number.isFinite(value) || value < 0 || value > 100) throw new Error('TRACABOT_ARTEFACT_REVIEW_THRESHOLD must be a number from 0 to 100');
+      return value;
+    })(),
     proactiveAlertCrossGroup: parseBoolean(env.TRACABOT_PROACTIVE_ALERT_CROSS_GROUP, true),
     skillAllowUnauthenticatedWrites: parseBoolean(env.TRACABOT_SKILL_ALLOW_UNAUTHENTICATED_WRITES, false),
     evidenceHighConfidenceThreshold,

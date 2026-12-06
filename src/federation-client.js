@@ -132,23 +132,38 @@ async function postOnce({ config, submission, queueId, fetchImpl, timeoutMs }) {
  * Retry queued opt-in submissions. Never throws; bot protection keeps running
  * when the creator endpoint is unreachable. Disabling opt-in stops new sends.
  */
-export async function flushFederationQueue({ store, config = {}, fetchImpl = globalThis.fetch, now = Date.now(), limit = 10 } = {}) {
+export async function flushFederationQueue({ store, config = {}, fetchImpl = globalThis.fetch, now = null, limit = 10 } = {}) {
   if (!store) throw new Error('flushFederationQueue requires store');
   if (!configured(config)) return { disabled: true, sent: 0, failed: 0, skipped: 0 };
   if (typeof fetchImpl !== 'function') return { disabled: true, sent: 0, failed: 0, skipped: 0, error: 'fetch_unavailable' };
   const events = store.all();
+  const explicitNow = Number.isFinite(now);
+  const currentNow = () => (explicitNow ? now : Date.now());
+  const outcomesByQueueId = new Map();
+  for (const event of events) {
+    const qid = event?.payload?.queue_id || '';
+    if (!qid) continue;
+    let bucket = outcomesByQueueId.get(qid);
+    if (!bucket) {
+      bucket = { sent: null, failure: null, abandoned: null };
+      outcomesByQueueId.set(qid, bucket);
+    }
+    if (event.event_type === FEDERATION_SENT_TYPE) bucket.sent = event;
+    else if (event.event_type === FEDERATION_FAILED_TYPE) bucket.failure = event;
+    else if (event.event_type === FEDERATION_ABANDONED_TYPE) bucket.abandoned = event;
+  }
   const queuedAll = events
     .filter((event) => event.event_type === FEDERATION_QUEUE_TYPE)
     .sort((a, b) => Date.parse(a.timestamp || '') - Date.parse(b.timestamp || ''));
   const pending = queuedAll.filter((event) => {
     const queueId = event.payload?.queue_id || '';
     if (!queueId) return false;
-    const outcome = latestOutcome(events, queueId);
+    const outcome = outcomesByQueueId.get(queueId);
     if (outcome?.sent || outcome?.abandoned) return false;
     const attempts = Number(outcome?.failure?.payload?.attempts || 0);
     if (attempts >= MAX_ATTEMPTS) return false;
     const retryAt = Date.parse(outcome?.failure?.payload?.retry_at || '');
-    return !(Number.isFinite(retryAt) && retryAt > now);
+    return !(Number.isFinite(retryAt) && retryAt > currentNow());
   });
   const queued = pending.slice(0, Math.max(1, Number(limit) || 10));
   let sent = 0;
@@ -159,7 +174,7 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
   for (const event of queued) {
     const queueId = event.payload?.queue_id || '';
     if (!queueId) continue;
-    const outcome = latestOutcome(events, queueId);
+    const outcome = outcomesByQueueId.get(queueId) || latestOutcome(events, queueId);
     const attempts = Number(outcome?.failure?.payload?.attempts || 0);
     try {
       const response = await postOnce({
@@ -169,10 +184,11 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
         fetchImpl,
         timeoutMs: Math.max(1000, Number(config.creatorSubmitTimeoutMs) || 15000)
       });
+      const sentAt = currentNow();
       store.append({
         id: `federation-sent:${queueId}:${attempts + 1}`,
         event_type: FEDERATION_SENT_TYPE,
-        timestamp: new Date(now).toISOString(),
+        timestamp: new Date(sentAt).toISOString(),
         local_only: true,
         payload: {
           queue_id: queueId,
@@ -184,6 +200,7 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
       });
       sent += 1;
     } catch (error) {
+      const failAt = currentNow();
       const nextAttempts = attempts + 1;
       const backoffMs = Math.min(60 * 60 * 1000, 30000 * (2 ** Math.min(6, nextAttempts)));
       const status = Number(error?.status) || 0;
@@ -193,7 +210,7 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
       store.append({
         id: `federation-failed:${queueId}:${nextAttempts}`,
         event_type: FEDERATION_FAILED_TYPE,
-        timestamp: new Date(now).toISOString(),
+        timestamp: new Date(failAt).toISOString(),
         local_only: true,
         payload: {
           queue_id: queueId,
@@ -201,7 +218,7 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
           status,
           permanent,
           error: message,
-          ...(giveUp ? {} : { retry_at: new Date(now + backoffMs).toISOString() }),
+          ...(giveUp ? {} : { retry_at: new Date(failAt + backoffMs).toISOString() }),
           evidence: [giveUp
             ? 'Creator endpoint rejected the submission; it will not be retried.'
             : 'Creator endpoint unavailable or rejected the submission; retry is bounded.']
@@ -214,7 +231,7 @@ export async function flushFederationQueue({ store, config = {}, fetchImpl = glo
         store.append({
           id: `federation-abandoned:${queueId}`,
           event_type: FEDERATION_ABANDONED_TYPE,
-          timestamp: new Date(now).toISOString(),
+          timestamp: new Date(failAt).toISOString(),
           local_only: true,
           payload: {
             queue_id: queueId,

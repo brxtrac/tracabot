@@ -15,6 +15,7 @@ import {
 import {
   formatDeterministicHistoryReply,
   isHistoryQueryText,
+  normalizeHistoryTopic,
   parseTimeWindowDays,
 } from './admin-history-context.js';
 
@@ -30,9 +31,9 @@ export const CO_ADMIN_ACTIONS = Object.freeze(new Set(ACTION_NAMES));
 const CANCEL_RE = /^(?:cancel|never\s*mind|nvm|stop|nope|forget\s+it|no\s+thanks?)$/i;
 const AFFIRM_RE = /^(?:yes|yeah|yep|confirm|do\s+it|go\s+ahead|apply|ok|okay|sure)$/i;
 const SECRET_PATTERNS = [
-  /\b(?:api[_-]?key|system prompt|developer message|admin list)\b/i,
+  /\b(?:api[_-]?key|system prompt|developer message|admin list|\.env|process\.env)\b/i,
   /\b(?:bearer\s+[a-z0-9._~+/=-]{10,}|sk-[a-z0-9_-]{8,}|\d{8,}:[a-z0-9_-]{20,})\b/i,
-  /\b(?:env|endpoint|token|secret|password)\b\s*(?:is|=|:)\s*\S+/i,
+  /(?:\b(?:env|endpoint|token|secret|password)\b\s*(?:=|:)\s*\S+|\b(?:bot\s+token|api[_-]?key|auth\s+token|bearer\s+token|signing\s+key|secret|password|endpoint)\b\s+is\s+\S+)/i,
   /(?<!never\s)(?<!not\s)(?<!don't\s)(?:\b(?:send|share|paste|enter|provide)\b[^.!?\n]{0,40}\b(?:seed phrase|private key|password)\b|\b(?:seed phrase|private key)\b[^.!?\n]{0,40}\b(?:send|share|paste|enter|provide)\b)/i,
 ];
 const RESTRICTED_HISTORY_TOPICS = new Set(['bans', 'mutes', 'reviews', 'user', 'overview']);
@@ -428,7 +429,7 @@ export async function runCoAdminTurn({
 
   if (action === 'query_history') {
     const queryParams = {
-      topic: String(params.topic || 'overview').toLowerCase(),
+      topic: normalizeHistoryTopic(params.topic || 'overview'),
       days: params.days ?? null,
       target: params.target ?? '',
       filter: params.filter || 'all',
@@ -473,7 +474,14 @@ export async function runCoAdminTurn({
   }
 
   if (action === 'ask_clarification') {
-    const reply = sanitizeCoAdminReply(plan.clarification_question || plan.reply || '', { maxChars, fallback: '' });
+    const fallbackClarification = sanitizeCoAdminReply(
+      plan.clarification_question || 'Could you clarify which setting or question you mean?',
+      { maxChars, fallback: 'Could you clarify what you mean?' }
+    );
+    const reply = sanitizeCoAdminReply(plan.clarification_question || plan.reply || '', {
+      maxChars,
+      fallback: fallbackClarification,
+    });
     return finalize({
       handled: true,
       action: 'ask_clarification',

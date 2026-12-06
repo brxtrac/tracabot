@@ -29,9 +29,13 @@ function withTimeout(ms = 30000) {
 }
 
 async function postJson(url, body, token, timeoutMs, extraHeaders = {}) {
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported LLM endpoint protocol: ${parsed.protocol}`);
+  }
   const { controller, done } = withTimeout(timeoutMs);
   try {
-    const response = await fetch(url, {
+    const response = await fetch(parsed.href, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -39,9 +43,13 @@ async function postJson(url, body, token, timeoutMs, extraHeaders = {}) {
         ...extraHeaders
       },
       body: JSON.stringify(body),
+      redirect: 'manual',
       signal: controller.signal
     });
-    if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => null);
+      throw new Error(`${response.status} ${response.statusText}`);
+    }
     return await response.json();
   } finally {
     done();
@@ -113,7 +121,9 @@ export class LlmClient {
     const provider = this.provider();
     if (provider === 'off') return { ok: false, provider: 'off', text: '', error: 'disabled' };
     if (this.httpBaseUrl()) return this.completeHttp({ system, user, maxTokens, reasoningEffort, temperature });
-    if (['auto', 'openclaw', 'openclaw-auto'].includes(provider)) return this.completeOpenClaw({ system, user });
+    if (['auto', 'openclaw', 'openclaw-auto'].includes(provider)) {
+      return this.completeOpenClaw({ system, user, maxTokens, reasoningEffort, temperature });
+    }
     return { ok: false, provider, text: '', error: 'not_configured' };
   }
 
@@ -140,7 +150,16 @@ export class LlmClient {
     const endpoint = resolveChatEndpoint(rawBase);
     const model = this.modelForProvider();
     const effort = this.reasoningEffort(reasoningEffort);
-    const isOpenCodeGo = provider === 'opencode-go' || provider === 'opencode' || /opencode\.ai/i.test(rawBase);
+    let rawHost = '';
+    try {
+      rawHost = new URL(rawBase).hostname.toLowerCase();
+    } catch {
+      rawHost = '';
+    }
+    const isOpenCodeGo = provider === 'opencode-go'
+      || provider === 'opencode'
+      || rawHost === 'opencode.ai'
+      || rawHost.endsWith('.opencode.ai');
     const explicitMaxTokens = Number(maxTokens) > 0;
     let resolvedMaxTokens = Number(maxTokens) || Number(this.config.llmMaxTokens) || 220;
     if (isOpenCodeGo && !explicitMaxTokens && resolvedMaxTokens < 512) resolvedMaxTokens = 512;
@@ -185,21 +204,29 @@ export class LlmClient {
     }
   }
 
-  async completeOpenClaw({ system, user }) {
+  async completeOpenClaw({ system, user, maxTokens: maxTokensArg, reasoningEffort, temperature } = {}) {
     const discovered = discoverOpenClawLlm(this.config);
     if (!discovered) return { ok: false, provider: 'openclaw-auto', text: '', error: 'not_configured' };
     const base = discovered.baseUrl.replace(/\/$/, '');
-    const maxTokens = Number(this.config.llmMaxTokens) || 220;
+    const maxTokens = Number(maxTokensArg) || Number(this.config.llmMaxTokens) || 220;
+    const requestedTemperature = Number(temperature);
+    const resolvedTemperature = temperature === undefined || temperature === null || temperature === '' || !Number.isFinite(requestedTemperature)
+      ? 0.2
+      : requestedTemperature;
+    const effort = this.reasoningEffort(reasoningEffort);
     const timeoutMs = Number(this.config.llmTimeoutMs) || 30000;
+    const deadline = Date.now() + timeoutMs;
     if (discovered.provider === 'openclaw-model-provider') {
       try {
         const model = String(discovered.model || 'default').replace(/^[^/]+\//, '');
-        const response = await postJson(`${base}/chat/completions`, {
+        const payload = {
           model,
           messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-          temperature: 0.2,
+          temperature: resolvedTemperature,
           max_tokens: maxTokens
-        }, discovered.token, timeoutMs);
+        };
+        if (effort) payload.reasoning_effort = effort;
+        const response = await postJson(`${base}/chat/completions`, payload, discovered.token, timeoutMs);
         return { ok: true, provider: discovered.provider, endpoint: '/chat/completions', text: textFromChatResponse(response), raw: response };
       } catch (error) {
         return { ok: false, provider: discovered.provider, error: error instanceof Error ? error.message : String(error), text: '' };
@@ -208,12 +235,15 @@ export class LlmClient {
     const body = {
       model: discovered.model || 'default',
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-      temperature: 0.2,
+      temperature: resolvedTemperature,
       max_tokens: maxTokens
     };
+    if (effort) body.reasoning_effort = effort;
     for (const path of OPENCLAW_CHAT_PATHS) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
       try {
-        const response = await postJson(`${base}${path}`, body, discovered.token, timeoutMs);
+        const response = await postJson(`${base}${path}`, body, discovered.token, remaining);
         const text = textFromChatResponse(response);
         if (text) return { ok: true, provider: 'openclaw-auto', endpoint: path, text, raw: response };
       } catch {

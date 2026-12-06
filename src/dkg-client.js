@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonicalizeMessageText, extractScamPatterns } from './message-patterns.js';
 import { normalizeExactHostname, publicTelegramTargetRef } from './campaign-detector.js';
@@ -30,7 +31,7 @@ const ADAPTER_PATHS = [
   '/usr/lib/node_modules/@origintrail-official/dkg/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js',
   '/usr/lib/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js'
 ];
-const UAL_RE = /^did:dkg:[^\s<>"']{8,}$/i;
+const UAL_RE = /^did:dkg:[A-Za-z0-9._:/-]{8,256}$/i;
 const SPARQL_IRI_RE = /^[a-z][a-z0-9+.-]*:[^\s<>"{}|\\^`\x00-\x1f\x7f]+$/i;
 const TEMPLATE_FP_RE = /^tpl_sha256:[a-f0-9]{12,64}$/;
 const TG_TARGET_REF_RE = /^tg_target_sha256:[a-f0-9]{12,64}$/;
@@ -71,14 +72,16 @@ function normalizeCampaignFingerprint(value = '') {
 }
 
 function actorAliases(user = {}) {
-  return [
-    user.username,
-    user.first_name,
-    [user.first_name, user.last_name].filter(Boolean).join(' ')
-  ]
-    .filter(Boolean)
-    .map((value) => String(value).toLowerCase().replace(/^@/, '').replace(/[^\p{L}\p{N}_-]/gu, ''))
-    .filter(Boolean);
+  const aliases = new Set();
+  for (const raw of [user.username, user.first_name, [user.first_name, user.last_name].filter(Boolean).join(' ')]) {
+    if (!raw) continue;
+    const base = String(raw).normalize('NFKC').toLowerCase().replace(/^@/, '');
+    const withPunct = base.replace(/[^\p{L}\p{N}_-]/gu, '');
+    const alphaNum = base.replace(/[^a-z0-9]/g, '');
+    if (withPunct) aliases.add(withPunct);
+    if (alphaNum) aliases.add(alphaNum);
+  }
+  return [...aliases];
 }
 
 function normalizedIdentity(value = '') {
@@ -311,8 +314,8 @@ async function loadOpenClawAdapter(config = {}) {
   const errors = [];
   for (const candidate of candidates) {
     try {
-      if (candidate.startsWith('/') && !existsSync(candidate)) continue;
-      const specifier = candidate.startsWith('/') ? pathToFileURL(candidate).href : candidate;
+      if (isAbsolute(candidate) && !existsSync(candidate)) continue;
+      const specifier = isAbsolute(candidate) ? pathToFileURL(candidate).href : candidate;
       return await import(specifier);
     } catch (error) {
       errors.push(`${candidate}: ${error instanceof Error ? error.message : String(error)}`);
@@ -413,7 +416,7 @@ function eventTriples(event, pseudonymKey = '') {
     { subject, predicate: `${NS}urgentAdminAlert`, object: literal(event.payload?.urgent_admin_alert ? 'true' : '') },
     { subject, predicate: `${NS}restrictedUntil`, object: literal(event.payload?.restricted_until || '') },
     { subject, predicate: `${NS}actionDurationSeconds`, object: literal(event.payload?.action_duration_seconds || '') },
-    { subject, predicate: `${NS}campaignKey`, object: literal(/^(?:text|template|tg_target):/.test(campaignKey) ? publicCampaignKey(campaignKey) : campaignKey) },
+    { subject, predicate: `${NS}campaignKey`, object: literal(campaignKey && !/^(?:domain|wallet):/i.test(campaignKey) ? publicCampaignKey(campaignKey) : campaignKey) },
     { subject, predicate: `${NS}reportedAlias`, object: literal(event.payload?.reported_alias || event.payload?.reportedAlias || '') },
     { subject, predicate: `${NS}claimedRole`, object: literal(event.payload?.claimed_role || event.payload?.claimedRole || '') },
     { subject, predicate: `${NS}claimedOrganization`, object: literal(event.payload?.claimed_organization || event.payload?.claimedOrganization || '') },
@@ -877,7 +880,6 @@ export class DkgClient {
     } catch (error) {
       const output = error instanceof Error ? error.message : String(error);
       if (/timeout|timed?\s*out|aborted due to timeout/i.test(output)) {
-        this.contextReady = true;
         return;
       }
       if (!/exists|already|duplicate/i.test(output)) throw error;
@@ -1374,15 +1376,16 @@ export class DkgClient {
     if (this.config.dkgReads === false) return { ok: false, reason: 'dkg_reads_disabled' };
     const value = String(ual || '').trim();
     if (!UAL_RE.test(value)) return { ok: false, reason: 'invalid_ual_format' };
-    const client = await this.client();
+    const timeoutMs = Math.max(1000, Number(this.config.dkgTimeoutMs) || 8000);
+    const client = await withTimeout(this.client(), timeoutMs, 'validateUal client');
     try {
       if (typeof client.resolve === 'function') {
-        const result = await client.resolve(value);
+        const result = await withTimeout(client.resolve(value), timeoutMs, 'validateUal resolve');
         return { ok: Boolean(result), reason: result ? 'resolved' : 'not_found' };
       }
       if (typeof client.query === 'function') {
         const escaped = value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        const result = await client.query(`ASK WHERE { GRAPH <${escaped}> { ?s ?p ?o } }`);
+        const result = await withTimeout(client.query(`ASK WHERE { GRAPH <${escaped}> { ?s ?p ?o } }`), timeoutMs, 'validateUal query');
         const bindings = result?.result?.bindings || result?.bindings || [];
         return { ok: result?.boolean === true || result?.result?.boolean === true || bindings.length > 0, reason: 'queried' };
       }
@@ -1529,7 +1532,7 @@ export class DkgClient {
       }`
       : '';
     const sparql = `
-      SELECT ?g ?s ?eventType ?confidence ?campaignLabel ?aliasToken ?claimState ?adminVerified ?testMode ?created ?communityId ?domain ?wallet WHERE {
+      SELECT ?g ?s ?eventType ?confidence ?campaignLabel ?aliasToken ?claimState ?adminVerified ?testMode ?created ?communityId ?scamDomain ?banContextDomain ?scamWallet ?banContextWallet WHERE {
         GRAPH ?g {
           ${labelBranch}${tokenBranch}
           OPTIONAL { ?s <${NS}eventType> ?eventType . }
@@ -1538,10 +1541,10 @@ export class DkgClient {
           OPTIONAL { ?s <${NS}adminVerified> ?adminVerified . }
           OPTIONAL { ?s <${NS}testMode> ?testMode . }
           OPTIONAL { ?s <${NS}communityId> ?communityId . }
-          OPTIONAL { ?s <${NS}scamDomain> ?domain . }
-          OPTIONAL { ?s <${NS}banContextDomain> ?domain . }
-          OPTIONAL { ?s <${NS}wallet> ?wallet . }
-          OPTIONAL { ?s <${NS}banContextWallet> ?wallet . }
+          OPTIONAL { ?s <${NS}scamDomain> ?scamDomain . }
+          OPTIONAL { ?s <${NS}banContextDomain> ?banContextDomain . }
+          OPTIONAL { ?s <${NS}wallet> ?scamWallet . }
+          OPTIONAL { ?s <${NS}banContextWallet> ?banContextWallet . }
           OPTIONAL { ?s <${DCTERMS_CREATED}> ?created . }
         }
       } LIMIT 150
@@ -1566,20 +1569,32 @@ export class DkgClient {
         if (!['ban_executed', 'review_upheld'].includes(eventType)) continue;
         if (trustLayer !== 'verifiable_memory' && !adminVerified) continue;
         if (confidence < 70 && !(eventType === 'ban_executed' && adminVerified)) continue;
-        if (byEvent.has(eventId)) continue;
-        byEvent.set(eventId, {
-          eventId,
-          eventType,
-          confidence,
-          campaignLabel: cleanValue(binding.campaignLabel) || matchedFingerprint,
-          matchedFingerprint,
-          adminVerified,
-          communityId: cleanValue(binding.communityId),
-          indicators: [cleanValue(binding.domain), cleanValue(binding.wallet)].filter(Boolean),
-          trustLayer,
-          ual: cleanValue(binding.g),
-          created: cleanValue(binding.created)
-        });
+        const rowIndicators = [
+          cleanValue(binding.scamDomain),
+          cleanValue(binding.banContextDomain),
+          cleanValue(binding.scamWallet),
+          cleanValue(binding.banContextWallet)
+        ].filter(Boolean);
+        let entry = byEvent.get(eventId);
+        if (!entry) {
+          entry = {
+            eventId,
+            eventType,
+            confidence,
+            campaignLabel: cleanValue(binding.campaignLabel) || matchedFingerprint,
+            matchedFingerprint,
+            adminVerified,
+            communityId: cleanValue(binding.communityId),
+            indicators: [],
+            trustLayer,
+            ual: cleanValue(binding.g),
+            created: cleanValue(binding.created)
+          };
+          byEvent.set(eventId, entry);
+        }
+        for (const indicator of rowIndicators) {
+          if (!entry.indicators.includes(indicator)) entry.indicators.push(indicator);
+        }
       }
     }
     return { events: [...byEvent.values()] };
@@ -1594,10 +1609,14 @@ export class DkgClient {
     const aliasTokenMap = new Map();
     if (this.pseudonymKey) {
       for (const alias of (aliases || []).slice(0, MAX_INDICATORS_PER_KIND)) {
-        const cleanAlias = String(alias || '').normalize('NFKC').toLowerCase().replace(/^@/, '').replace(/[^a-z0-9]/g, '');
+        const baseAlias = String(alias || '').normalize('NFKC').toLowerCase().replace(/^@/, '');
+        const cleanAlias = baseAlias.replace(/[^a-z0-9]/g, '');
+        const punctAlias = baseAlias.replace(/[^\p{L}\p{N}_-]/gu, '');
         if (!cleanAlias || cleanAlias.length < 5 || cleanAlias.length > 40 || /^\d+$/.test(cleanAlias)) continue;
-        const token = pseudonym(this.pseudonymKey, 'telegram-alias', cleanAlias);
-        if (token) aliasTokenMap.set(token, cleanAlias);
+        for (const variant of new Set([cleanAlias, punctAlias].filter(Boolean))) {
+          const token = pseudonym(this.pseudonymKey, 'telegram-alias', variant);
+          if (token) aliasTokenMap.set(token, cleanAlias);
+        }
       }
     }
     if (!normalizedDomains.length && !normalizedWallets.length && !normalizedTemplates.length && !normalizedTgRefs.length && !aliasTokenMap.size) {
@@ -1880,8 +1899,10 @@ export class DkgClient {
       let record = byEvent.get(eventId);
       if (!record) {
         const rawStatus = cleanValue(binding.campaignStatus);
+        const ual = cleanValue(binding.g);
         record = {
           publicId: publicIdFor({ id: eventId }),
+          ...(ual ? { ual } : {}),
           eventType: 'fraud_campaign',
           claimLevel: claimLevel || (confidence >= 85 ? 'high_confidence_flag' : 'observation'),
           confidence,
@@ -1922,17 +1943,21 @@ export class DkgClient {
   }
 
   async queryContextOracle({ userId = '', username = '', aliases = [], text = '' } = {}) {
-    const indicators = [...extractWallets(text), ...extractDomains(text), ...extractPatterns(text)];
+    const indicators = [...new Set([
+      ...extractWallets(text).slice(0, 5),
+      ...extractDomains(text).slice(0, 5),
+      ...extractPatterns(text).slice(0, 5)
+    ])].slice(0, 10);
     const identity = actorIdentityClauses(this.pseudonymKey, { userId, username, aliases }, { includeTargets: true });
     const indicatorClauses = [];
-    for (const indicator of [...new Set(indicators)]) {
+    for (const indicator of indicators) {
       indicatorClauses.push(`{ ?s <${NS}wallet> ${literal(indicator)} . }`);
       indicatorClauses.push(`{ ?s <${NS}scamDomain> ${literal(indicator)} . }`);
       indicatorClauses.push(`{ ?s <${NS}scamPattern> ${literal(indicator)} . }`);
     }
     if (!identity.exact.length && !identity.fallback.length && !indicatorClauses.length) return { verdict: 'insufficient_evidence', trustLayer: 'local_only', confidence: 0, evidence: [] };
 
-    const query = (clauses, view) => this.queryBindings(`SELECT ?g ?s ?eventType ?confidence ?localConfidence ?scamType ?evidence ?adminVerified ?trustedGlobalClear ?verifiedMemoryAuthority ?tracBackedGlobalAuthority ?verifiedMemoryCandidate ?communityVerifiedFlag ?chatId ?username ?eventSource ?testMode ?created WHERE { GRAPH ?g { ${clauses.join(' UNION ')} OPTIONAL { ?s <${NS}eventType> ?eventType . } OPTIONAL { ?s <${NS}confidence> ?confidence . } OPTIONAL { ?s <${NS}localConfidence> ?localConfidence . } OPTIONAL { ?s <${NS}scamType> ?scamType . } OPTIONAL { ?s <${NS}evidence> ?evidence . } OPTIONAL { ?s <${NS}adminVerified> ?adminVerified . } OPTIONAL { ?s <${NS}trustedGlobalClear> ?trustedGlobalClear . } OPTIONAL { ?s <${NS}verifiedMemoryAuthority> ?verifiedMemoryAuthority . } OPTIONAL { ?s <${NS}tracBackedGlobalAuthority> ?tracBackedGlobalAuthority . } OPTIONAL { ?s <${NS}verifiedMemoryCandidate> ?verifiedMemoryCandidate . } OPTIONAL { ?s <${NS}communityVerifiedFlag> ?communityVerifiedFlag . } OPTIONAL { ?s <${NS}telegramChatId> ?chatId . } OPTIONAL { ?s <${NS}username> ?username . } OPTIONAL { ?s <${NS}source> ?eventSource . } OPTIONAL { ?s <${NS}testMode> ?testMode . } OPTIONAL { ?s <${DCTERMS_CREATED}> ?created . } } } LIMIT 50`, { view, includeSharedMemory: false });
+    const query = (clauses, view) => this.queryBindings(`SELECT ?g ?s ?eventType ?confidence ?localConfidence ?scamType ?evidence ?adminVerified ?trustedGlobalClear ?verifiedMemoryAuthority ?tracBackedGlobalAuthority ?verifiedMemoryCandidate ?communityVerifiedFlag ?chatId ?username ?eventSource ?testMode ?created WHERE { GRAPH ?g { ${clauses.slice(0, 20).join(' UNION ')} OPTIONAL { ?s <${NS}eventType> ?eventType . } OPTIONAL { ?s <${NS}confidence> ?confidence . } OPTIONAL { ?s <${NS}localConfidence> ?localConfidence . } OPTIONAL { ?s <${NS}scamType> ?scamType . } OPTIONAL { ?s <${NS}evidence> ?evidence . } OPTIONAL { ?s <${NS}adminVerified> ?adminVerified . } OPTIONAL { ?s <${NS}trustedGlobalClear> ?trustedGlobalClear . } OPTIONAL { ?s <${NS}verifiedMemoryAuthority> ?verifiedMemoryAuthority . } OPTIONAL { ?s <${NS}tracBackedGlobalAuthority> ?tracBackedGlobalAuthority . } OPTIONAL { ?s <${NS}verifiedMemoryCandidate> ?verifiedMemoryCandidate . } OPTIONAL { ?s <${NS}communityVerifiedFlag> ?communityVerifiedFlag . } OPTIONAL { ?s <${NS}telegramChatId> ?chatId . } OPTIONAL { ?s <${NS}username> ?username . } OPTIONAL { ?s <${NS}source> ?eventSource . } OPTIONAL { ?s <${NS}testMode> ?testMode . } OPTIONAL { ?s <${DCTERMS_CREATED}> ?created . } } } LIMIT 50`, { view, includeSharedMemory: false });
     let clauses = [...identity.exact, ...indicatorClauses];
     let vm = clauses.length ? await query(clauses, 'verifiable-memory') : [];
     let swm = clauses.length ? await query(clauses, 'shared-working-memory') : [];
@@ -2075,24 +2100,28 @@ export function extractWallets(text = '') {
   return [...new Set([...evm, ...btc])];
 }
 
+const NON_DOMAIN_FILE_EXT_RE = /\.(?:md|txt|json|yaml|yml|toml|js|mjs|cjs|ts|tsx|jsx|py|rs|go|java|cpp|cc|c|h|sh|css|html|xml|csv|log|lock|env|sql|sqlite|db|png|jpg|jpeg|gif|webp|svg|pdf|zip|tar|gz|exe|dll|so|wasm)$/i;
+
 export function extractDomains(text = '') {
   const domains = [];
-  const urlMatches = String(text).matchAll(/https?:\/\/([^\s/)]+)/gi);
+  const raw = String(text || '');
+  const urlMatches = raw.matchAll(/https?:\/\/([^\s/)]+)/gi);
   for (const match of urlMatches) {
     // Drop userinfo, port, query, and fragment before treating the value as a host.
     const authority = match[1].split(/[?#]/)[0];
     const host = authority.split('@').pop().split(':')[0];
     const domain = normalizeDomain(host);
-    if (domain) domains.push(domain);
+    if (domain && !NON_DOMAIN_FILE_EXT_RE.test(domain)) domains.push(domain);
   }
-  const telegramMatches = String(text).matchAll(/\bt\.me\/([A-Za-z0-9_+.-]+)/gi);
+  const telegramMatches = raw.matchAll(/\bt\.me\/([A-Za-z0-9_+.-]+)/gi);
   for (const match of telegramMatches) {
     if (match[1]) domains.push('t.me');
   }
-  const bareMatches = String(text).matchAll(/\b((?:[a-z0-9-]+\.)+[a-z]{2,})(?:\/\S*)?/gi);
+  const bareText = raw.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, ' ');
+  const bareMatches = bareText.matchAll(/\b((?:[a-z0-9-]+\.)+[a-z]{2,})(?:\/\S*)?/gi);
   for (const match of bareMatches) {
     const domain = normalizeDomain(match[1]);
-    if (domain && !domain.endsWith('.js')) domains.push(domain);
+    if (domain && !NON_DOMAIN_FILE_EXT_RE.test(domain)) domains.push(domain);
   }
   return [...new Set(domains)];
 }

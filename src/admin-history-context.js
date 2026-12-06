@@ -11,7 +11,18 @@ const PENDING_TYPES = new Set([
 ]);
 const RESOLVING_TYPES = new Set(['review_upheld', 'review_overturned', 'ban_executed']);
 const HISTORY_QUERY_RE = /\b(ban history|bans? history|who (?:got|was|has been) (?:auto-?)?banned|anyone (?:banned|muted)|recent (?:bans?|mutes?)|any (?:bans?|mutes?)|tell me about (?:our )?(?:bans?|mutes?|reviews?)|auto-?bans?|overturned bans?|mute history|mutes? history|who (?:got|was|is|has been) muted|active mutes?|pending reviews?|review queue|history for @?\w+|what did @?\w+ do|did we (?:ban|mute|flag)|how many (?:bans?|mutes?|reviews?)|what settings|current settings|which profile|is (?:join challenge|auto-?ban|natural language) (?:on|off|enabled|disabled))\b/i;
-const SENSITIVE_QUERY_RE = /\b(?:token|api[_-]?key|secret|password|private key|seed phrase|system prompt|developer message|env|admin list)\b/i;
+const SENSITIVE_QUERY_RE = /\b(?:api[_-]?key|bot\s+token|auth\s+token|bearer\s+token|signing\s+key|password|secret|private\s+key|seed\s+phrase|system\s+prompt|developer\s+message|\.env|process\.env|admin\s+list)\b|\btokens?\b\s*(?:=|:)/i;
+
+export function normalizeHistoryTopic(topic = 'overview') {
+  const value = String(topic || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (['ban', 'bans', 'banlist', 'banned', 'kick', 'kicks'].includes(value)) return 'bans';
+  if (['mute', 'mutes', 'muted', 'restrict', 'restricted', 'restrictions'].includes(value)) return 'mutes';
+  if (['review', 'reviews', 'pending', 'pending_reviews', 'appeals', 'watchlist'].includes(value)) return 'reviews';
+  if (['user', 'target', 'member'].includes(value)) return 'user';
+  if (['setting', 'settings', 'config', 'policy'].includes(value)) return 'settings';
+  if (['campaign', 'campaigns', 'wave', 'waves'].includes(value)) return 'campaigns';
+  return 'overview';
+}
 
 function text(value) { return String(value ?? '').trim(); }
 function obj(value) { return value && typeof value === 'object' && !Array.isArray(value) ? value : {}; }
@@ -82,7 +93,11 @@ export function buildChatSettingsSnapshot(input = {}) {
     chatTitle: text(chatTitle),
     settings: sanitize(obj(settings)),
     capabilities: capabilities && typeof capabilities === 'object'
-      ? { canBan: Boolean(capabilities.canBan), canRestrict: Boolean(capabilities.canRestrict), canDelete: Boolean(capabilities.canDelete) }
+      ? {
+        canBan: Boolean(capabilities.canBan ?? capabilities.canRemoveMembers),
+        canRestrict: Boolean(capabilities.canRestrict ?? capabilities.canRestrictMembers),
+        canDelete: Boolean(capabilities.canDelete ?? capabilities.canDeleteMessages)
+      }
       : null,
     llm: llmStatus && typeof llmStatus === 'object'
       ? { enabled: Boolean(llmStatus.enabled), provider: text(llmStatus.provider), model: text(llmStatus.model) }
@@ -147,10 +162,11 @@ function collectOverturnedIds(events, chatId) {
 function classifyBan(payload = {}) {
   const data = obj(payload);
   if (data.autonomous_enforcement === true || text(data.autonomous_enforcement) === 'true') return 'autonomous_campaign';
+  if (text(data.enforcement_observed_from) === 'telegram_chat_member') return 'native_admin';
   const searchable = text(data.source || data.reason || '');
   if (/autonomous|campaign/i.test(searchable)) return 'autonomous_campaign';
   if (/join_protection|join protection|join auto/i.test(searchable)) return 'join_protection';
-  if (text(data.enforcement_observed_from) === 'telegram_chat_member') return 'native_admin';
+  if (/native/i.test(searchable)) return 'native_admin';
   return 'bot_command';
 }
 
@@ -169,9 +185,10 @@ export function queryBanHistory(events = [], options = {}) {
   const matched = [];
   for (const event of all) {
     if (event?.event_type !== 'ban_executed' || !inChat(event, chatId)) continue;
+    const data = obj(event.payload);
+    if (data.provenance === 'automatic_evidence_policy') continue;
     const milliseconds = timeMs(event);
     if (cutoff != null && !(Number.isFinite(milliseconds) && milliseconds >= cutoff)) continue;
-    const data = obj(event.payload);
     if (!matchesTarget(data, targetQuery, event.user)) continue;
     matched.push({
       event,
@@ -210,7 +227,7 @@ export function queryBanHistory(events = [], options = {}) {
       scamType: text(item.data.scam_type) || null,
       confidence: num(item.data.confidence, null),
       overturned: item.overturned,
-      dkgUal: text(item.event.dkg?.ual) || null,
+      dkgUal: text(item.event.dkg?.ual || item.data.dkg_ual || item.data.ual) || null,
     };
   });
   return { topic: 'bans', chatId: text(chatId), days: span, filter: mode, targetQuery: text(targetQuery), totalMatched: visible.length, counts, items, truncated: visible.length > cap };
@@ -280,7 +297,7 @@ export function queryMuteHistory(events = [], options = {}) {
       active: item.state.active,
       untilIso: item.state.untilIso,
       durationMinutes: item.state.durationMinutes,
-      dkgUal: text(item.event.dkg?.ual) || null,
+      dkgUal: text(item.event.dkg?.ual || item.data.dkg_ual || item.data.ual) || null,
     };
   });
   return { topic: 'mutes', chatId: text(chatId), days: span, activeOnly: Boolean(activeOnly), targetQuery: text(targetQuery), totalMatched: visible.length, counts, items, truncated: visible.length > cap };
@@ -305,7 +322,7 @@ function pendingEvents(scoped) {
 export function queryPendingReviewHistory(events = [], options = {}) {
   const { chatId = '', limit = 12 } = options || {};
   const all = Array.isArray(events) ? events : [];
-  const pending = sortNewest(pendingEvents(all.filter((event) => inChat(event, chatId))));
+  const pending = sortNewest(pendingEvents(all.filter((event) => inChat(event, chatId) && event?.payload?.provenance !== 'automatic_evidence_policy')));
   const cap = Math.min(25, Math.max(1, Math.floor(num(limit, 12))));
   const items = pending.slice(0, cap).map((event) => {
     const data = obj(event.payload);
@@ -327,7 +344,7 @@ export function queryPendingReviewHistory(events = [], options = {}) {
 export function queryUserModerationHistory(events = [], options = {}) {
   const { chatId = '', targetQuery = '', limit = 15, now = Date.now() } = options || {};
   const all = Array.isArray(events) ? events : [];
-  const scoped = all.filter((event) => inChat(event, chatId));
+  const scoped = all.filter((event) => inChat(event, chatId) && event?.payload?.provenance !== 'automatic_evidence_policy');
   const query = text(targetQuery).replace(/^@/, '');
   const summary = { bans: 0, overturnedBans: 0, mutes: 0, activeMutes: 0, pendingReviews: 0, flags: 0, appeals: 0 };
   if (!query) return { topic: 'user', chatId: text(chatId), query: '', matchBasis: 'none', summary, items: [], truncated: false };
@@ -335,7 +352,7 @@ export function queryUserModerationHistory(events = [], options = {}) {
   const lower = query.toLowerCase();
   const matched = scoped.filter((event) => {
     const data = obj(event?.payload);
-    const info = targetInfo(data);
+    const info = targetInfo(data, event.user);
     if (numeric) {
       return [text(obj(event?.user).id), info.id, text(obj(data.reviewed_target).id)].filter(Boolean).includes(query);
     }
@@ -372,7 +389,7 @@ export function queryUserModerationHistory(events = [], options = {}) {
 export function buildCoAdminContextPacket(input = {}) {
   const { events = [], chatId = '', chatTitle = '', isAdmin = false, settings = {}, capabilities = null, llmStatus = null, memorySummary = null, now = Date.now() } = input || {};
   const all = Array.isArray(events) ? events : [];
-  const scoped = all.filter((event) => inChat(event, chatId));
+  const scoped = all.filter((event) => inChat(event, chatId) && event?.payload?.provenance !== 'automatic_evidence_policy');
   const clock = num(now, Date.now());
   const cutoff = clock - 7 * DAY_MS;
   const inWindow = (event) => Number.isFinite(timeMs(event)) && timeMs(event) >= cutoff;
@@ -448,7 +465,8 @@ function formatOverview(result) {
 
 export function formatDeterministicHistoryReply(result = {}, options = {}) {
   const { isAdmin = false } = options || {};
-  const topic = text(result?.topic);
+  const rawTopic = text(result?.topic);
+  const topic = rawTopic ? normalizeHistoryTopic(rawTopic) : '';
   if (!isAdmin && ['bans', 'mutes', 'reviews', 'user', 'overview'].includes(topic)) return 'Ban, mute, and individual moderation history details are restricted to chat admins.';
   if (topic === 'bans') return formatBans(result);
   if (topic === 'mutes') return formatMutes(result);

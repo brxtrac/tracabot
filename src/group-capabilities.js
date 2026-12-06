@@ -26,7 +26,7 @@ function bool(value) {
  */
 export function resolveGroupCapabilities({ chatId = '', member = null, botProfile = null, error = '', source = 'getChatMember', checkedAt = Date.now() } = {}) {
   const status = String(member?.status || '').toLowerCase();
-  const known = Boolean(member && status);
+  const known = Boolean(member && status && !error);
   const admin = known && ADMIN_STATUSES.has(status);
   const creator = known && status === 'creator';
   const isMember = known && (admin || status === 'member'

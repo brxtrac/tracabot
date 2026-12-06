@@ -16,7 +16,7 @@ export const COMMUNITY_EVIDENCE_LIMITS = Object.freeze({
 
 const USER_ID_RE = /^[1-9]\d{0,19}$/;
 const DOMAIN_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-const WALLET_RE = /^(?:0x[a-fA-F0-9]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$/;
+const WALLET_RE = /^(?:0x[a-fA-F0-9]{40}|(?:bc1|BC1)[ac-hj-np-zAC-HJ-NP-Z02-9]{25,62}|T[1-9A-HJ-NP-Za-km-z]{33}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|[1-9A-HJ-NP-Za-km-z]{32,44})$/;
 const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const PHONE_RE = /(?<!\d)(?:\+?\d[\s().-]?){7,15}\d(?!\d)/g;
 const URL_RE = /\b(?:https?:\/\/|www\.)\S+/gi;
@@ -1008,8 +1008,10 @@ export function reconcileCommunityEvidence({
   }
   const overturned = new Set();
   for (const item of history || []) {
-    if (item.event_type !== 'review_overturned') continue;
-    for (const value of [item.payload?.target_event_id, ...(item.payload?.evidence_root_ids || [])]) {
+    const isOverturn = item.event_type === 'review_overturned'
+      || (item.event_type === 'appeal_resolved' && item.payload?.decision === 'overturn');
+    if (!isOverturn) continue;
+    for (const value of [item.payload?.target_event_id, item.payload?.ban_event_id, ...(item.payload?.evidence_root_ids || [])]) {
       if (value) overturned.add(String(value));
     }
   }
@@ -1021,6 +1023,7 @@ export function reconcileCommunityEvidence({
   });
   const activeBans = (bans || []).filter((event) => {
     if (event.event_type !== 'ban_executed') return false;
+    if (event.payload?.provenance === 'automatic_evidence_policy') return false;
     if (overturned.has(String(event.id || ''))) return false;
     return sameSubject(event, normalized);
   });

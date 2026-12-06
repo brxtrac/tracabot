@@ -126,9 +126,16 @@ export function buildGeneralPrompt({ message = {}, maxChars = 700, history = '' 
 }
 
 export function sanitizeGeneralReply(reply = '', { maxChars = 700, fallback = '' } = {}) {
-  const text = String(reply || '').replace(/\s+/g, ' ').trim();
+  const text = String(reply || '')
+    .replace(/\b([A-Za-z0-9_]*(?:SECRET|TOKEN|KEY|PASSWORD|AUTH)[A-Za-z0-9_]*)\s*=\s*[^\s,;]+/gi, '[redacted]')
+    .replace(/\bbot\d+:[A-Za-z0-9_-]{20,}/gi, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!text) return fallback;
-  if (/\b(?:token|api[_-]?key|secret|password|private key|seed phrase|env|endpoint|admin list|system prompt|developer message)\b/i.test(text)) return fallback;
+  if (/\b(?:bot\s+token|api[_-]?key|auth\s+token|bearer\s+token|signing\s+key|system prompt|developer message|admin\s+list)\b\s*(?:is|=|:)/i.test(text)
+    || /\b(?:TELEGRAM_BOT_TOKEN|TRACABOT_[A-Z0-9_]+(?:TOKEN|KEY|SECRET)|\.env|process\.env)\b/i.test(text)) {
+    return fallback;
+  }
   if (!ACTIONABLE_TOPIC_TERMS.test(text)) return fallback;
   return text.slice(0, maxChars).trim() || fallback;
 }

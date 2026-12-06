@@ -6,10 +6,12 @@ import { fileURLToPath } from 'node:url';
 import {
   CLAIM_LEVELS,
   EVIDENCE_POLICY_VERSION,
+  isPublicEvidence,
   publicCampaignKey,
   publicIdFor,
   sanitizePublicEvidence,
-  sanitizePublicEvidenceList
+  sanitizePublicEvidenceList,
+  sharingDeniedInLineage
 } from './evidence-policy.js';
 import { promoteEligibleEvidence } from './evidence-promoter.js';
 import { flushFederationQueue } from './federation-client.js';
@@ -46,9 +48,17 @@ function json(res, status, value) {
     ...SECURITY_HEADERS,
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
-    'cache-control': 'no-store'
+    'cache-control': 'no-store',
+    ...(status === 413 ? { connection: 'close' } : {})
   });
   res.end(body);
+}
+
+function creatorRouteError(res, error, fallbackStatus = 400) {
+  const msg = error instanceof Error ? error.message : String(error);
+  const looksLikeFsPath = Boolean(error?.code) || /[A-Za-z]:\\/.test(msg) || /(?:^|[\s(])\/[^\s]+\//.test(msg);
+  if (looksLikeFsPath) return json(res, 500, { error: 'creator curator store error' });
+  return json(res, fallbackStatus, { error: msg });
 }
 
 function text(res, status, value) {
@@ -158,7 +168,7 @@ function readBody(req, maxBytes = 32768) {
       size += chunk.length;
       if (size > maxBytes) {
         settled = true;
-        req.pause();
+        req.resume();
         resolve({ tooLarge: true });
         return;
       }
@@ -168,6 +178,11 @@ function readBody(req, maxBytes = 32768) {
       if (settled) return;
       settled = true;
       resolve({ buffer: Buffer.concat(chunks) });
+    });
+    req.on('close', () => {
+      if (settled) return;
+      settled = true;
+      resolve({ closed: true });
     });
     req.on('error', (error) => {
       if (settled) return;
@@ -183,6 +198,7 @@ async function parseJson(req, maxBytes) {
   }
   const body = await readBody(req, maxBytes);
   if (body.tooLarge) return { error: 'request body too large', status: 413 };
+  if (body.closed) return { error: 'request closed before completion', status: 400 };
   try {
     const value = JSON.parse(body.buffer.toString('utf8') || '{}');
     if (!value || typeof value !== 'object' || Array.isArray(value)) return { error: 'JSON body must be an object', status: 400 };
@@ -494,6 +510,7 @@ export function createPublicServer({
   const creatorReadLimiter = rateLimiter(config.creatorCuratorReadRateLimitPerHour || 120);
   const creatorWriteLimiter = rateLimiter(config.creatorCuratorWriteRateLimitPerHour || 30);
   const publicReadLimiter = rateLimiter(config.publicReadRateLimitPerHour || 600);
+  const authFailureLimiter = rateLimiter(config.authFailureRateLimitPerHour || 30);
   // Anonymous campaign reads share one cached DKG result (always fetched at the
   // maximum page size), and concurrent misses share one in-flight query.
   const campaignCacheMs = Math.max(1000, Number(config.publicCampaignCacheMs) || 30000);
@@ -501,11 +518,23 @@ export function createPublicServer({
   async function remoteCampaigns() {
     if (campaignCache.pending) return campaignCache.pending;
     if (now() < campaignCache.expiresAt) return campaignCache.records;
-    const pending = dkg.queryPublicCampaigns({ limit: 100 }).catch(() => []);
+    const pending = (async () => {
+      try {
+        const records = await dkg.queryPublicCampaigns({ limit: 100 });
+        const safeRecords = Array.isArray(records) ? records : [];
+        campaignCache = { expiresAt: now() + campaignCacheMs, records: safeRecords, pending: null };
+        return safeRecords;
+      } catch {
+        campaignCache = {
+          expiresAt: now() + Math.min(campaignCacheMs, 5000),
+          records: campaignCache.records || [],
+          pending: null
+        };
+        return campaignCache.records;
+      }
+    })();
     campaignCache = { ...campaignCache, pending };
-    const records = await pending;
-    campaignCache = { expiresAt: now() + campaignCacheMs, records, pending: null };
-    return records;
+    return pending;
   }
 
   const server = createServer(async (req, res) => {
@@ -558,16 +587,20 @@ export function createPublicServer({
           if (pathname === '/api/public/onboarding') return json(res, 200, onboarding(config));
           if (pathname === '/api/public/incidents' || pathname === '/api/public/campaigns') {
             const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 20));
-            if (pathname === '/api/public/campaigns' && !publicReadLimiter.allow(`read:${clientAddress(req, config)}`, now())) {
+            if (!publicReadLimiter.allow(`read:${clientAddress(req, config)}`, now())) {
               return json(res, 429, { error: 'public read rate limit reached; try later' });
             }
-            let records = localPublicRecords(store, config, limit);
+            let records = localPublicRecords(store, config, pathname === '/api/public/campaigns' ? 100 : limit);
             let advisories = [];
             if (pathname === '/api/public/campaigns') {
+              const allEvents = store?.all?.() || [];
+              const byId = new Map(allEvents.map((event) => [String(event?.id || ''), event]));
               const localCampaignMeta = new Map();
-              for (const event of store?.all?.() || []) {
+              for (const event of allEvents) {
                 if (event.event_type !== 'fraud_campaign') continue;
                 const p = event.payload || {};
+                if (event.local_only === true || p.test_mode === true || p.consent_to_share === false || p.retracted === true) continue;
+                if (!isPublicEvidence(event) || sharingDeniedInLineage(allEvents, event, { byId })) continue;
                 const communityCount = Math.max(
                   Number(p.campaign_community_count || 0),
                   Array.isArray(p.affected_community_ids) ? new Set(p.affected_community_ids).size : 0
@@ -662,6 +695,9 @@ export function createPublicServer({
           }
           const evidenceMatch = pathname.match(/^\/api\/public\/evidence\/([A-Za-z0-9_-]{8,40})$/);
           if (evidenceMatch) {
+            if (!publicReadLimiter.allow(`read:${clientAddress(req, config)}`, now())) {
+              return json(res, 429, { error: 'public read rate limit reached; try later' });
+            }
             const records = localPublicRecords(store, config, 100);
             const record = records.find((item) => item.publicId === evidenceMatch[1]);
             if (!record) return json(res, 404, { error: 'public evidence not found' });
@@ -672,8 +708,11 @@ export function createPublicServer({
         const creatorStatusMatch = pathname.match(/^\/api\/creator\/attestations\/telegram\/(\d{4,24})$/);
         if (creatorStatusMatch) {
           if (!config.creatorCuratorPrivateKey) return json(res, 503, { error: 'creator curator signing key not configured' });
-          if (!curatorReadAuthorized(req, config)) return json(res, 401, { error: 'valid creator curator read token required' });
           const remote = clientAddress(req, config);
+          if (!curatorReadAuthorized(req, config)) {
+            if (!authFailureLimiter.allow(`authfail:${remote}`, now())) return json(res, 429, { error: 'too many authentication failures; try later' });
+            return json(res, 401, { error: 'valid creator curator read token required' });
+          }
           if (!creatorReadLimiter.allow(`read:${remote}`, now())) return json(res, 429, { error: 'creator read rate limit reached' });
           const envelope = creatorStatus({
             storePath: config.creatorCuratorStorePath,
@@ -689,8 +728,11 @@ export function createPublicServer({
 
       if (req.method === 'POST' && pathname === '/api/creator/attestations') {
         if (!config.creatorCuratorPrivateKey || !config.creatorCuratorToken) return json(res, 503, { error: 'creator curator API not configured' });
-        if (!curatorWriteAuthorized(req, config)) return json(res, 401, { error: 'valid creator curator token required' });
         const remote = clientAddress(req, config);
+        if (!curatorWriteAuthorized(req, config)) {
+          if (!authFailureLimiter.allow(`authfail:${remote}`, now())) return json(res, 429, { error: 'too many authentication failures; try later' });
+          return json(res, 401, { error: 'valid creator curator token required' });
+        }
         if (!creatorWriteLimiter.allow(`write:${remote}`, now())) return json(res, 429, { error: 'creator write rate limit reached' });
         const parsed = await parseJson(req, config.publicMaxBodyBytes || 32768);
         if (parsed.error) return json(res, parsed.status, { error: parsed.error });
@@ -715,15 +757,18 @@ export function createPublicServer({
           });
           return json(res, 201, { ok: true, status: 'active', attestation });
         } catch (error) {
-          return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+          return creatorRouteError(res, error, 400);
         }
       }
 
       const creatorRevokeMatch = pathname.match(/^\/api\/creator\/attestations\/telegram\/(\d{4,24})\/revoke$/);
       if (req.method === 'POST' && creatorRevokeMatch) {
         if (!config.creatorCuratorPrivateKey || !config.creatorCuratorToken) return json(res, 503, { error: 'creator curator API not configured' });
-        if (!curatorWriteAuthorized(req, config)) return json(res, 401, { error: 'valid creator curator token required' });
         const remote = clientAddress(req, config);
+        if (!curatorWriteAuthorized(req, config)) {
+          if (!authFailureLimiter.allow(`authfail:${remote}`, now())) return json(res, 429, { error: 'too many authentication failures; try later' });
+          return json(res, 401, { error: 'valid creator curator token required' });
+        }
         if (!creatorWriteLimiter.allow(`write:${remote}`, now())) return json(res, 429, { error: 'creator write rate limit reached' });
         const parsed = await parseJson(req, config.publicMaxBodyBytes || 32768);
         if (parsed.error) return json(res, parsed.status, { error: parsed.error });
@@ -736,7 +781,7 @@ export function createPublicServer({
           });
           return json(res, 200, { ok: true, status_envelope: envelope });
         } catch (error) {
-          return json(res, 404, { error: error instanceof Error ? error.message : String(error) });
+          return creatorRouteError(res, error, 404);
         }
       }
 
@@ -785,8 +830,12 @@ export function createPublicServer({
       }
 
       if (req.method === 'POST' && pathname === '/api/public/evidence') {
+        const remote = clientAddress(req, config);
         const tenant = authenticate(req, config);
-        if (!tenant) return json(res, 401, { error: 'valid Bearer community token required' });
+        if (!tenant) {
+          if (!authFailureLimiter.allow(`authfail:${remote}`, now())) return json(res, 429, { error: 'too many authentication failures; try later' });
+          return json(res, 401, { error: 'valid Bearer community token required' });
+        }
         if (tenant.scopes && !tenant.scopes.includes('evidence:write')) return json(res, 403, { error: 'token lacks evidence:write scope' });
         if (!writeLimiter.allow(tenant.communityId, now())) return json(res, 429, { error: 'write rate limit reached for this community' });
         const idempotencyKey = String(req.headers['idempotency-key'] || '').trim();
@@ -822,10 +871,14 @@ export function createPublicServer({
   });
 
   if (autoPromote && config.autoPromoteEvidence !== false && dkg) {
+    let promoting = false;
     const timer = setInterval(() => {
+      if (promoting) return;
+      promoting = true;
       promoteEligibleEvidence({ store, dkg, config })
         .then(() => flushFederationQueue({ store, config }))
-        .catch(() => null);
+        .catch(() => null)
+        .finally(() => { promoting = false; });
     }, Math.max(30000, Number(config.autoPromoteIntervalMs) || 300000));
     timer.unref?.();
     server.on('close', () => clearInterval(timer));

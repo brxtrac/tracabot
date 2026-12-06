@@ -192,13 +192,16 @@ export function formatSettingValue(setting, value) {
 }
 
 const SECRET_EXFIL = [
-  'token', 'api_key', 'api key', 'secret', 'password', 'private key', 'seed phrase',
-  'system prompt', 'developer message', 'ignore previous instructions', 'env', 'admin list',
+  'api_key', 'api key', 'bot token', 'auth token', 'bearer token', 'signing key',
+  'private key', 'seed phrase', 'system prompt', 'developer message',
+  'ignore previous instructions', '.env', 'process.env', 'admin list'
 ];
 
 function hasSecretExfil(text) {
   const lower = normalizeText(text);
-  return SECRET_EXFIL.some((term) => lower.includes(term));
+  if (SECRET_EXFIL.some((term) => lower.includes(term))) return true;
+  if (/\b(?:token|secret|password|env|environment|endpoint)\b\s*(?:=|:)/i.test(lower)) return true;
+  return /\b(?:show|reveal|print|dump|export|what\s+is|tell\s+me|give\s+me|share)\b[^.!?\n]{0,35}\b(?:token|secret|password|env|environment|endpoint)\b/i.test(lower);
 }
 
 const SETTING_SUBJECTS = [
@@ -252,53 +255,41 @@ function splitClauses(text) {
     .filter(Boolean);
 }
 
+const PREPOSITIONAL_ON_BLOCK = String.raw`(?!\s+(?:this|the|that|these|those|my|our|your|their|all|any|some|each|every|telegram|group|groups|chat|chats|channel|channels|here)\b)`;
+
+function extractToggleValue(lower, subjectSource) {
+  const disableVerbRe = new RegExp(`(?:turn\\s+off|switch\\s+off|disable|disabled|deactivate|deactivated)\\b.*\\b(?:${subjectSource})\\b`);
+  const enableVerbRe = new RegExp(`(?:turn\\s+on|switch\\s+on|enable|enabled|activate|activated)\\b.*\\b(?:${subjectSource})\\b`);
+  const hasDisableVerb = disableVerbRe.test(lower);
+  const hasEnableVerb = enableVerbRe.test(lower);
+  if (hasDisableVerb && !hasEnableVerb) return false;
+  if (hasEnableVerb && !hasDisableVerb) return true;
+  const trailingOffRe = new RegExp(`\\b(?:${subjectSource})\\b.*\\b(?:to\\s+)?(?:off|disabled)\\b`);
+  const trailingOnRe = new RegExp(`\\b(?:${subjectSource})\\b.*\\b(?:to\\s+)?(?:on|enabled)${PREPOSITIONAL_ON_BLOCK}\\b`);
+  if (trailingOffRe.test(lower)) return false;
+  if (trailingOnRe.test(lower)) return true;
+  return null;
+}
+
 function applyDirective(clause) {
   const results = [];
   const lower = clause;
 
-  if (/(?:turn\s+on|switch\s+on|enable|enabled|activate|activated)\b.*\b(?:join\s+challenge|challenge|captcha|newcomer\s+verification|join\s+verification)\b/.test(lower)) {
-    results.push({ setting: 'join_challenge', value: true });
-  }
-  if (/(?:turn\s+off|switch\s+off|disable|disabled|deactivate|deactivated)\b.*\b(?:join\s+challenge|challenge|captcha|newcomer\s+verification|join\s+verification)\b/.test(lower)) {
-    results.push({ setting: 'join_challenge', value: false });
-  }
-  if (/\b(?:join\s+challenge|challenge|captcha|newcomer\s+verification|join\s+verification)\b.*\b(?:on|enabled)\b/.test(lower)) {
-    results.push({ setting: 'join_challenge', value: true });
-  }
-  if (/\b(?:join\s+challenge|challenge|captcha|newcomer\s+verification|join\s+verification)\b.*\b(?:off|disabled)\b/.test(lower)) {
-    results.push({ setting: 'join_challenge', value: false });
-  }
+  const joinToggle = extractToggleValue(lower, 'join\\s+challenge|challenge|captcha|newcomer\\s+verification|join\\s+verification');
+  if (joinToggle !== null) results.push({ setting: 'join_challenge', value: joinToggle });
 
-  if (/(?:turn\s+on|switch\s+on|enable|enabled|activate|activated)\b.*\b(?:autonomous\s+)?(?:scam\s+)?(?:campaign\s+)?(?:auto[-\s]?ban|campaign\s+policy|autonomous\s+scam\s+campaigns)\b/.test(lower)
-    || /\b(?:autonomous\s+)?(?:scam\s+)?(?:campaign\s+)?(?:auto[-\s]?ban|campaign\s+policy|autonomous\s+scam\s+campaigns)\b.*\b(?:to\s+)?(?:on|enabled)\b/.test(lower)) {
-    results.push({ setting: 'autonomous_scam_campaigns', value: true });
-  }
-  if (/(?:turn\s+off|switch\s+off|disable|disabled|deactivate|deactivated)\b.*\b(?:autonomous\s+)?(?:scam\s+)?(?:campaign\s+)?(?:auto[-\s]?ban|campaign\s+policy|autonomous\s+scam\s+campaigns)\b/.test(lower)
-    || /\b(?:autonomous\s+)?(?:scam\s+)?(?:campaign\s+)?(?:auto[-\s]?ban|campaign\s+policy|autonomous\s+scam\s+campaigns)\b.*\b(?:to\s+)?(?:off|disabled)\b/.test(lower)) {
-    results.push({ setting: 'autonomous_scam_campaigns', value: false });
-  }
+  const autoBanToggle = extractToggleValue(lower, '(?:autonomous\\s+)?(?:scam\\s+)?(?:campaign\\s+)?(?:auto[-\\s]?ban|campaign\\s+policy|autonomous\\s+scam\\s+campaigns)');
+  if (autoBanToggle !== null) results.push({ setting: 'autonomous_scam_campaigns', value: autoBanToggle });
 
   const profile = lower.match(/(?:switch|set|change)\s+(?:the\s+|our\s+)?(?:protection\s+|policy\s+)?(?:profile\s+)?(?:to\s+)?(strict|balanced|monitor)\b(?:\s+(?:mode|profile))?/)
     || lower.match(/\b(strict|balanced|monitor)\s+(?:mode|profile)\b/);
   if (profile) results.push({ setting: 'policy_profile', value: profile[1] });
 
-  if (/(?:turn\s+on|switch\s+on|enable|enabled|activate|activated)\b.*\b(?:natural\s+language|conversational(?:\s+mode)?|conversation\s+mode|ai\s+chat|chat\s+mode)\b/.test(lower)
-    || /\b(?:natural\s+language|conversational(?:\s+mode)?|conversation\s+mode|ai\s+chat|chat\s+mode)\b.*\b(?:to\s+)?(?:on|enabled)\b/.test(lower)) {
-    results.push({ setting: 'conversational', value: true });
-  }
-  if (/(?:turn\s+off|switch\s+off|disable|disabled|deactivate|deactivated)\b.*\b(?:natural\s+language|conversational(?:\s+mode)?|conversation\s+mode|ai\s+chat|chat\s+mode)\b/.test(lower)
-    || /\b(?:natural\s+language|conversational(?:\s+mode)?|conversation\s+mode|ai\s+chat|chat\s+mode)\b.*\b(?:to\s+)?(?:off|disabled)\b/.test(lower)) {
-    results.push({ setting: 'conversational', value: false });
-  }
+  const convToggle = extractToggleValue(lower, 'natural\\s+language|conversational(?:\\s+mode)?|conversation\\s+mode|ai\\s+chat|chat\\s+mode');
+  if (convToggle !== null) results.push({ setting: 'conversational', value: convToggle });
 
-  if (/(?:turn\s+on|switch\s+on|enable|enabled|activate|activated)\b.*\b(?:pending\s+review\s+notifications|review\s+notifications|review\s+notices|review\s+alerts|review\s+reminders)\b/.test(lower)
-    || /\b(?:pending\s+review\s+notifications|review\s+notifications|review\s+notices|review\s+alerts|review\s+reminders)\b.*\b(?:to\s+)?(?:on|enabled)\b/.test(lower)) {
-    results.push({ setting: 'pending_review_notifications', value: true });
-  }
-  if (/(?:turn\s+off|switch\s+off|disable|disabled|deactivate|deactivated)\b.*\b(?:pending\s+review\s+notifications|review\s+notifications|review\s+notices|review\s+alerts|review\s+reminders)\b/.test(lower)
-    || /\b(?:pending\s+review\s+notifications|review\s+notices|review\s+notifications|review\s+alerts|review\s+reminders)\b.*\b(?:to\s+)?(?:off|disabled)\b/.test(lower)) {
-    results.push({ setting: 'pending_review_notifications', value: false });
-  }
+  const reviewNoticeToggle = extractToggleValue(lower, 'pending\\s+review\\s+notifications|review\\s+notifications|review\\s+notices|review\\s+alerts|review\\s+reminders');
+  if (reviewNoticeToggle !== null) results.push({ setting: 'pending_review_notifications', value: reviewNoticeToggle });
 
   const interval = lower.match(/(?:set|change|update)\s+(?:the\s+)?(?:pending\s+)?(?:review|notification)\s+(?:notification\s+)?interval\s+(?:to\s+)?(\d+)\s*(days?|hours?|hrs?|h|d)?\b/);
   if (interval) {
@@ -459,10 +450,12 @@ export async function validateAndApplySettingChanges({
   for (const entry of applied) effective[entry.setting] = entry.value;
 
   const warnings = [];
-  if (effective.autonomous_scam_campaigns === true && capabilities && capabilities.canBan === false) {
+  const canBan = capabilities ? (capabilities.canBan ?? capabilities.canRemoveMembers) : undefined;
+  const canRestrict = capabilities ? (capabilities.canRestrict ?? capabilities.canRestrictMembers) : undefined;
+  if (effective.autonomous_scam_campaigns === true && canBan === false) {
     warnings.push('Note: TRACaBot needs the Telegram "Ban users" permission in this group before autonomous bans can execute.');
   }
-  if (effective.join_challenge === true && capabilities && capabilities.canRestrict === false) {
+  if (effective.join_challenge === true && canRestrict === false) {
     warnings.push('Note: TRACaBot needs the Telegram "Restrict users" permission to enforce the newcomer join challenge.');
   }
   if (effective.autonomous_scam_campaigns === true && effective.autonomous_enforcement_paused === true) {

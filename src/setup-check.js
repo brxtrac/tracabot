@@ -1,7 +1,17 @@
 import { statSync } from 'node:fs';
+import { isIP } from 'node:net';
+import { isAbsolute } from 'node:path';
 
 const REQUIRED_NODE_MAJOR = 22;
 const REQUIRED_NODE_MINOR = 20;
+
+function parseEnvBool(value, fallback = false) {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (!raw) return fallback;
+  if (['true', '1', 'yes', 'on'].includes(raw)) return true;
+  if (['false', '0', 'no', 'off'].includes(raw)) return false;
+  return fallback;
+}
 
 export function parseEnvText(text = '') {
   const values = {};
@@ -38,8 +48,15 @@ export function nodeMeetsDkg1012SecurityBaseline(version = process.versions.node
 export function isLoopbackUrl(raw = '') {
   try {
     const parsed = new URL(String(raw || '').trim());
-    const host = parsed.hostname.toLowerCase();
-    return host === 'localhost' || host === '::1' || host === '[::1]' || host === '127.0.0.1' || host.startsWith('127.');
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (host === 'localhost' || host === '::1') return true;
+    if (isIP(host) === 4) return host.startsWith('127.');
+    if (host.startsWith('::ffff:')) {
+      const v4 = host.slice(7);
+      return isIP(v4) === 4 && v4.startsWith('127.');
+    }
+    if (isIP(host) === 6) return /^0{0,4}(?::0{0,4}){6}:0{0,3}1$/.test(host);
+    return false;
   } catch {
     return false;
   }
@@ -71,7 +88,7 @@ export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versi
     if (usernames.length) warnings.push(`${name} contains usernames (${usernames.join(', ')}); they grant no admin or owner rights because Telegram usernames can be re-registered. Use numeric Telegram user IDs.`);
   }
   if (!String(env.TRACABOT_ADMINS || '').trim()) warnings.push('TRACABOT_ADMINS is not set; live Telegram group admins still work, but add at least one numeric admin ID for predictable private operations.');
-  const dkgWritesEnabled = String(env.TRACABOT_DKG_WRITES || 'true').toLowerCase() !== 'false';
+  const dkgWritesEnabled = parseEnvBool(env.TRACABOT_DKG_WRITES, true);
   if (dkgWritesEnabled) {
     const key = String(env.TRACABOT_DKG_PSEUDONYM_KEY || '');
     if (Buffer.byteLength(key, 'utf8') < 32) errors.push('TRACABOT_DKG_PSEUDONYM_KEY must be at least 32 bytes when DKG writes are enabled, or set TRACABOT_DKG_WRITES=false for local-only mode.');
@@ -90,13 +107,18 @@ export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versi
   if (['auto', 'openclaw', 'openclaw-auto'].includes(provider) && llmBaseUrl && !isLoopbackUrl(llmBaseUrl)) {
     warnings.push('TRACABOT_LLM_BASE_URL is non-loopback; DKG v10.1.2 sends its operator token to the OpenClaw bridge only on loopback (localhost, 127.0.0.0/8, or ::1).');
   }
-  if (String(env.TRACABOT_GRAPH_PROJECTION || 'false').toLowerCase() === 'true') {
+  const graphProjectionEnabled = parseEnvBool(env.TRACABOT_GRAPH_PROJECTION, false);
+  if (graphProjectionEnabled) {
     if (!String(env.TRACABOT_SHARE_CONSENT_CHATS || '').trim()) {
       warnings.push('TRACABOT_GRAPH_PROJECTION is true but no explicit TRACABOT_SHARE_CONSENT_CHATS are configured; projection stays blocked.');
     }
     if (!String(env.TRACABOT_GRAPH_PROJECTION_GRAPH || '').trim()) errors.push('TRACABOT_GRAPH_PROJECTION=true requires TRACABOT_GRAPH_PROJECTION_GRAPH pointing at the public context graph.');
     if (!String(env.TRACABOT_GRAPH_PROJECTION_ISSUER || '').trim()) errors.push('TRACABOT_GRAPH_PROJECTION=true requires TRACABOT_GRAPH_PROJECTION_ISSUER for the authenticated writer.');
-    if (!String(env.TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN || '').trim()) errors.push('TRACABOT_GRAPH_PROJECTION=true requires a scoped TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN; never reuse the node-operator token.');
+    const projectionAuthToken = String(env.TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN || '').trim();
+    if (!projectionAuthToken) errors.push('TRACABOT_GRAPH_PROJECTION=true requires a scoped TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN; never reuse the node-operator token.');
+    else if (projectionAuthToken === String(env.TRACABOT_DKG_AUTH_TOKEN || '').trim()) {
+      errors.push('TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN must not reuse TRACABOT_DKG_AUTH_TOKEN; configure a scoped curator writer token.');
+    }
     warnings.push('Graph projection is enabled; the target must be the configured public graph, and the writer token must resolve to the configured curator agent. Verify it before starting.');
   } else if (String(env.TRACABOT_GRAPH_PROJECTION_GRAPH || '').trim()) {
     warnings.push('A projection graph is configured but TRACABOT_GRAPH_PROJECTION is off; no new shared write will occur.');
@@ -104,10 +126,10 @@ export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versi
   if (envPath) {
     const mode = envFileMode(envPath);
     if (mode === null) errors.push('The .env file does not exist.');
-    else if ((mode & 0o077) !== 0) warnings.push('.env is readable by group/other users; run chmod 600 .env.');
+    else if (process.platform !== 'win32' && (mode & 0o077) !== 0) warnings.push('.env is readable by group/other users; run chmod 600 .env.');
   }
   const databasePath = String(env.TRACABOT_DB_PATH || env.TRACABOT_STORE_PATH || '');
-  if (databasePath && !databasePath.startsWith('/')) warnings.push('Use an absolute TRACABOT_DB_PATH in production.');
+  if (databasePath && !databasePath.startsWith('/') && !isAbsolute(databasePath)) warnings.push('Use an absolute TRACABOT_DB_PATH in production.');
   return {
     ok: errors.length === 0,
     errors,
@@ -116,9 +138,9 @@ export function checkSetup(env = {}, { envPath = '', nodeVersion = process.versi
       node: nodeVersionSupported(nodeVersion) ? 'supported' : 'unsupported',
       telegramToken: token ? 'configured' : 'missing',
       admins: Boolean(String(env.TRACABOT_ADMINS || '').trim()),
-      dkgWrites: String(env.TRACABOT_DKG_WRITES || 'true').toLowerCase() !== 'false',
+      dkgWrites: dkgWritesEnabled,
       llmProvider: provider,
-      graphProjection: String(env.TRACABOT_GRAPH_PROJECTION || 'false').toLowerCase() === 'true',
+      graphProjection: graphProjectionEnabled,
       envFileMode: envPath && envFileMode(envPath) !== null ? `0${envFileMode(envPath).toString(8)}` : 'not_checked'
     }
   };

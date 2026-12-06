@@ -370,11 +370,11 @@ function lineageRefIds(event = {}, limit = 40) {
  * Upward citations are intentionally excluded so a private appeal that cites a
  * finding does not taint that finding globally.
  */
-export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8, maxNodes = 64 } = {}) {
+export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8, maxNodes = 64, byId = null } = {}) {
   const list = Array.isArray(events) ? events : [];
-  const byId = new Map(list.map((event) => [String(event?.id || ''), event]));
+  const index = byId instanceof Map ? byId : new Map(list.map((event) => [String(event?.id || ''), event]));
   let start = typeof eventOrId === 'string' || typeof eventOrId === 'number'
-    ? byId.get(String(eventOrId))
+    ? index.get(String(eventOrId))
     : eventOrId;
   const startId = String(typeof eventOrId === 'string' || typeof eventOrId === 'number' ? eventOrId : start?.id || '');
   if (!start && startId) {
@@ -399,7 +399,7 @@ export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8,
   const seen = new Set([String(start.id || '')].filter(Boolean));
   const startRefs = lineageRefIds(start);
   if (startRefs.overflow) audit.ok = false;
-  if (startRefs.refs.some((ref) => ref.structural && !byId.has(ref.id))) audit.ok = false;
+  if (startRefs.refs.some((ref) => ref.structural && !index.has(ref.id))) audit.ok = false;
   const queue = startRefs.refs.map((ref) => ({ ...ref, depth: 1 }));
   while (queue.length) {
     const { id, depth } = queue.shift();
@@ -409,7 +409,7 @@ export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8,
       break;
     }
     seen.add(id);
-    const current = byId.get(id);
+    const current = index.get(id);
     if (!current) continue;
     addChat(current);
     if (sharingDenied(current)) audit.denied = true;
@@ -417,7 +417,7 @@ export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8,
     if (refs.overflow) audit.ok = false;
     // Validate structural existence independently of the visited set: the same
     // ID may already have been traversed as a corroborating root.
-    if (refs.refs.some((ref) => ref.structural && !byId.has(ref.id))) audit.ok = false;
+    if (refs.refs.some((ref) => ref.structural && !index.has(ref.id))) audit.ok = false;
     if (depth >= depthLimit) {
       if (refs.refs.length) audit.ok = false;
       continue;
@@ -444,11 +444,12 @@ function modelOnly(event = {}) {
   const p = payload(event);
   const indicators = indicatorSets(event);
   const concrete = indicators.domains.length + indicators.wallets.length + indicators.patterns.length
-    + (p.evidence?.length || 0) + evidenceRootIds(event).length;
+    + evidenceRootIds(event).length;
   const modelMarked = p.ai_generated === true
     || p.llm_only === true
     || p.claim_source === 'model'
-    || /^llm/i.test(text(p.detection_method));
+    || /^llm/i.test(text(p.detection_method))
+    || (p.llm_fallback_used === true && p.llm_corroborated !== true);
   return modelMarked && concrete === 0 && p.admin_verified !== true;
 }
 
@@ -468,8 +469,14 @@ function retracted(event = {}, history = []) {
   if (event.event_type === 'review_overturned' || payload(event).retracted === true) return true;
   const p = payload(event);
   const targetIds = new Set([event.id, p.target_event_id, p.source_event_id, ...evidenceRootIds(event)].filter(Boolean));
-  return history.some((item) => item?.event_type === 'review_overturned'
-    && targetIds.has(text(item.payload?.target_event_id)));
+  return history.some((item) => {
+    if (!item) return false;
+    const isOverturn = item.event_type === 'review_overturned'
+      || (item.event_type === 'appeal_resolved' && item.payload?.decision === 'overturn');
+    if (!isOverturn) return false;
+    return targetIds.has(text(item.payload?.target_event_id))
+      || targetIds.has(text(item.payload?.ban_event_id));
+  });
 }
 
 function claimLevelFor({ event, highConfidence, corroborated, isRetracted, onlyModel }) {
@@ -506,7 +513,7 @@ export function evidenceFingerprint(event = {}) {
   return `sha256:${createHash('sha256').update(JSON.stringify(basis)).digest('hex')}`;
 }
 
-export function evaluateEvidence(event = {}, { history = [], policy = {} } = {}) {
+export function evaluateEvidence(event = {}, { history = [], policy = {}, byId = null } = {}) {
   const settings = { ...DEFAULTS };
   for (const [key, value] of Object.entries(policy)) {
     if (Number.isFinite(Number(value))) settings[key] = Number(value);
@@ -549,7 +556,7 @@ export function evaluateEvidence(event = {}, { history = [], policy = {} } = {})
   if (p.test_mode === true || p.source === 'test-command-loop') reasons.push('test_event');
   if (isRetracted) reasons.push('retracted');
   if (onlyModel) reasons.push('model_only_suspicion');
-  if (sharingDenied(event) || sharingDeniedInLineage(history, event)) reasons.push('sharing_consent_denied');
+  if (sharingDenied(event) || sharingDeniedInLineage(history, event, { byId })) reasons.push('sharing_consent_denied');
   if (['review_upheld', 'review_overturned'].includes(event.event_type) && !eventTargetKey(event)) reasons.push('missing_reviewed_target');
   if (!shareableEnforcement) {
     if (enforcementEvent) {
@@ -689,10 +696,10 @@ function publicSummary(evaluation, p = {}) {
   return `Shared ${evaluation.claimLevel} evidence for ${type}.`;
 }
 
-export function sanitizePublicEvidence(event = {}, { history = [], policy = {}, pseudonymKey = '' } = {}) {
+export function sanitizePublicEvidence(event = {}, { history = [], policy = {}, pseudonymKey = '', byId = null } = {}) {
   if (!isPublicEvidence(event)) return null;
-  if (sharingDeniedInLineage(history, event)) return null;
-  const evaluation = evaluateEvidence(event, { history, policy });
+  if (sharingDeniedInLineage(history, event, { byId })) return null;
+  const evaluation = evaluateEvidence(event, { history, policy, byId });
   const p = payload(event);
   const actorRef = pseudonymKey && eventTargetKey(event)
     ? `hmac:v1:${createHmac('sha256', pseudonymKey).update(`public-actor:${eventTargetKey(event)}`).digest('hex')}`
@@ -743,11 +750,12 @@ export function sanitizePublicEvidence(event = {}, { history = [], policy = {}, 
 }
 
 export function sanitizePublicEvidenceList(events = [], { limit = 20, policy = {}, pseudonymKey = '' } = {}) {
-  const history = events;
+  const history = Array.isArray(events) ? events : [];
+  const byId = new Map(history.map((event) => [String(event?.id || ''), event]));
   const seen = new Set();
   const records = [];
-  for (const event of [...events].reverse()) {
-    const record = sanitizePublicEvidence(event, { history, policy, pseudonymKey });
+  for (const event of [...history].reverse()) {
+    const record = sanitizePublicEvidence(event, { history, policy, pseudonymKey, byId });
     if (!record || seen.has(record.evidenceFingerprint)) continue;
     seen.add(record.evidenceFingerprint);
     records.push(record);
