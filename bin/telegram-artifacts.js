@@ -10,4 +10,13 @@ const controller = new AbortController();
 process.once('SIGTERM', () => controller.abort());
 process.once('SIGINT', () => controller.abort());
 pollArtifacts({ config, store, dkg: new DkgClient(config), signal: controller.signal, once: process.argv.includes('--once') })
-  .catch((error) => { if (!controller.signal.aborted) { console.error(error); process.exitCode = 1; } });
+  .catch((error) => {
+    if (!controller.signal.aborted) {
+      const message = (error instanceof Error ? error.message : String(error)).replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<redacted>');
+      console.error(message);
+      process.exitCode = 1;
+    }
+  })
+  .finally(() => {
+    store?.close?.();
+  });

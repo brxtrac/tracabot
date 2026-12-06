@@ -232,7 +232,8 @@ test('creator read and write limits are independent, auth precedes rate/sign, an
     creatorCuratorWriteRateLimitPerHour: 1,
     publicMaxBodyBytes: 16384
   };
-  const server = createPublicServer({ config, store: new EventStore(join(dir, 'events.sqlite')), dkg: null, autoPromote: false });
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  const server = createPublicServer({ config, store, dkg: null, autoPromote: false });
   try {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -254,6 +255,7 @@ test('creator read and write limits are independent, auth precedes rate/sign, an
     assert.equal(unauthRead.status, 401);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -305,6 +307,7 @@ test('authenticated curator API creates and revokes, and consumer transport fail
     assert.equal((await fetch(`${base}/api/creator/attestations/telegram/4242`, { headers: { authorization: `Bearer ${token}` } }).then((response) => response.json())).payload.status, 'revoked');
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

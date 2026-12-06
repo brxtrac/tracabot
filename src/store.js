@@ -23,12 +23,13 @@ function legacyEventId(path, index, line) {
 
 export class EventStore {
   constructor(path, options = {}) {
-    if (!path || path === '.' || path.endsWith('/')) throw new Error('EventStore path must be a file path');
+    if (!path || path === '.' || path === '..' || /[\\/]$/.test(path)) throw new Error('EventStore path must be a file path');
     const requestedPath = resolve(path);
     this.legacyPath = options.legacyPath ? resolve(options.legacyPath) : requestedPath.endsWith('.jsonl') ? requestedPath : '';
     this.path = resolve(sqlitePath(requestedPath));
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(this.path);
+    this.transactionDepth = 0;
     this.eventsCache = null;
     this.eventsDataVersion = null;
     this.lastContextPruneAt = 0;
@@ -96,6 +97,8 @@ export class EventStore {
         PRIMARY KEY (chat_id, user_id, message_id)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS observed_messages_chat_date ON observed_messages(chat_id, message_date);
+      CREATE INDEX IF NOT EXISTS observed_messages_observed_at ON observed_messages(observed_at);
+      CREATE INDEX IF NOT EXISTS observed_messages_user_date ON observed_messages(user_id, observed_at);
       CREATE TABLE IF NOT EXISTS cooldowns (
         cooldown_key TEXT PRIMARY KEY,
         status TEXT NOT NULL,
@@ -220,6 +223,10 @@ export class EventStore {
     if (schemaVersion < 3) this.db.exec("UPDATE telegram_updates SET body = '{}' WHERE body <> '{}'");
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS events_dedupe_key ON events(dedupe_key) WHERE dedupe_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS events_id_idx ON events(id);
+      CREATE INDEX IF NOT EXISTS events_type_ts_seq ON events(event_type, timestamp, sequence);
+      CREATE INDEX IF NOT EXISTS observed_messages_observed_at ON observed_messages(observed_at);
+      CREATE INDEX IF NOT EXISTS observed_messages_user_date ON observed_messages(user_id, observed_at);
       PRAGMA user_version = 3;
     `);
   }
@@ -259,15 +266,24 @@ export class EventStore {
 
   append(event, options = {}) {
     if (!event?.id) event.id = randomUUID();
+    const serialized = JSON.stringify(event);
     const result = this.insertEvent.run(
       event.id,
       event.event_type || '',
       event.timestamp || '',
       options.dedupeKey || null,
       options.sourceUpdateId ?? null,
-      JSON.stringify(event)
+      serialized
     );
-    if (Number(result.changes || 0) > 0) this.eventsCache = null;
+    if (Number(result.changes || 0) > 0) {
+      const dataVersion = Number(this.db.prepare('PRAGMA data_version').get().data_version);
+      if (this.eventsCache && this.eventsDataVersion === dataVersion) {
+        this.eventsCache.push(JSON.parse(serialized));
+      } else {
+        this.eventsCache = null;
+        this.eventsDataVersion = null;
+      }
+    }
     this.maybePruneExpiredContext();
     return { event, inserted: Number(result.changes || 0) > 0 };
   }
@@ -360,13 +376,17 @@ export class EventStore {
   }
 
   nextBanCandidate() {
-    this.db.prepare("UPDATE ban_candidates SET status='failed',error='Worker exited during review; manual check required' WHERE status='processing' AND updated_at<?")
-      .run(new Date(Date.now() - 5 * 60000).toISOString());
-    const row = this.db.prepare("SELECT candidate_key,body FROM ban_candidates WHERE status='pending' ORDER BY updated_at LIMIT 1").get();
-    if (!row) return null;
-    this.db.prepare("UPDATE ban_candidates SET status='processing',attempts=attempts+1,updated_at=?,review_started_at=? WHERE candidate_key=? AND status='pending'")
-      .run(new Date().toISOString(), new Date().toISOString(), row.candidate_key);
-    return { key: row.candidate_key, message: JSON.parse(row.body) };
+    return this.withTransaction(() => {
+      const nowIso = new Date().toISOString();
+      this.db.prepare("UPDATE ban_candidates SET status='failed',error='Worker exited during review; manual check required' WHERE status='processing' AND updated_at<?")
+        .run(new Date(Date.now() - 5 * 60000).toISOString());
+      const row = this.db.prepare("SELECT candidate_key,body FROM ban_candidates WHERE status='pending' ORDER BY updated_at LIMIT 1").get();
+      if (!row) return null;
+      const updated = this.db.prepare("UPDATE ban_candidates SET status='processing',attempts=attempts+1,updated_at=?,review_started_at=? WHERE candidate_key=? AND status='pending'")
+        .run(nowIso, nowIso, row.candidate_key);
+      if (Number(updated.changes || 0) === 0) return null;
+      return { key: row.candidate_key, message: JSON.parse(row.body) };
+    });
   }
 
   finishBanCandidate(key, error = '') {
@@ -1152,8 +1172,6 @@ export class EventStore {
     const messageDate = Number(details.date);
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('DELETE FROM observed_messages WHERE observed_at < ?')
-        .run(new Date(now.getTime() - OBSERVED_MESSAGE_TTL_MS).toISOString());
       this.db.prepare(`
         INSERT INTO observed_messages (chat_id, user_id, message_id, observed_at, text, caption, has_media, message_date)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1311,33 +1329,130 @@ export class EventStore {
     const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
     const rows = this.db.prepare(`
       SELECT sequence, body FROM events
-      WHERE event_type = 'ban_executed' AND timestamp < ? AND body LIKE '%"ban_context"%'
+      WHERE event_type = 'ban_executed'
+        AND timestamp < ?
+        AND body LIKE '%"ban_context"%'
+        AND body NOT LIKE '%"text_redacted":true%'
     `).all(cutoff);
-    let changed = 0;
-    for (const row of rows) {
-      const event = JSON.parse(row.body);
-      const messages = event.payload?.ban_context?.messages;
-      if (!Array.isArray(messages) || !messages.some((message) => message.text || message.caption)) continue;
-      event.payload.ban_context.messages = messages.map((message) => ({
-        ...message,
-        text: '',
-        caption: '',
-        text_redacted: true
-      }));
-      event.payload.ban_context.text_redacted = true;
-      this.db.prepare('UPDATE events SET body = ? WHERE sequence = ?').run(JSON.stringify(event), row.sequence);
-      changed += 1;
-    }
+    if (!rows.length) return 0;
+    const updateStmt = this.db.prepare('UPDATE events SET body = ? WHERE sequence = ?');
+    const changed = this.withTransaction(() => {
+      let count = 0;
+      for (const row of rows) {
+        const event = JSON.parse(row.body);
+        const messages = event.payload?.ban_context?.messages;
+        if (!Array.isArray(messages)) continue;
+        const needsRedaction = messages.some(
+          (message) => message.text || message.caption || message.entities?.length || message.caption_entities?.length
+        );
+        if (!needsRedaction) continue;
+        event.payload.ban_context.messages = messages.map((message) => {
+          const next = {
+            ...message,
+            text: '',
+            caption: '',
+            text_redacted: true
+          };
+          if (Array.isArray(message.entities)) next.entities = [];
+          if (Array.isArray(message.caption_entities)) next.caption_entities = [];
+          return next;
+        });
+        event.payload.ban_context.text_redacted = true;
+        updateStmt.run(JSON.stringify(event), row.sequence);
+        count += 1;
+      }
+      return count;
+    });
     if (changed) this.eventsCache = null;
     return changed;
   }
 
-
   knownMessageIds(chatId, userId) {
     const cutoff = new Date(Date.now() - OBSERVED_MESSAGE_TTL_MS).toISOString();
-    this.db.prepare('DELETE FROM observed_messages WHERE observed_at < ?').run(cutoff);
     return this.db.prepare('SELECT message_id FROM observed_messages WHERE chat_id = ? AND user_id = ? AND observed_at >= ? ORDER BY message_id')
       .all(String(chatId), String(userId), cutoff).map((row) => Number(row.message_id));
+  }
+
+  withTransaction(fn) {
+    if (this.transactionDepth > 0) return fn();
+    this.db.exec('BEGIN IMMEDIATE');
+    this.transactionDepth = (this.transactionDepth || 0) + 1;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback errors so the underlying error propagates.
+      }
+      throw error;
+    } finally {
+      this.transactionDepth = Math.max(0, (this.transactionDepth || 1) - 1);
+    }
+  }
+
+  findById(id) {
+    if (!id) return null;
+    const row = this.db.prepare('SELECT body FROM events WHERE id = ? LIMIT 1').get(String(id));
+    return row ? JSON.parse(row.body) : null;
+  }
+
+  latestByType(eventType, predicate = null) {
+    if (!eventType) return null;
+    if (!predicate) {
+      const row = this.db.prepare('SELECT body FROM events WHERE event_type = ? ORDER BY sequence DESC LIMIT 1').get(String(eventType));
+      return row ? JSON.parse(row.body) : null;
+    }
+    const rows = this.db.prepare('SELECT body FROM events WHERE event_type = ? ORDER BY sequence DESC').all(String(eventType));
+    for (const row of rows) {
+      const event = JSON.parse(row.body);
+      if (predicate(event)) return event;
+    }
+    return null;
+  }
+
+  byTypes(eventTypes = [], { since = '', limit = 0, order = 'asc' } = {}) {
+    const types = (Array.isArray(eventTypes) ? eventTypes : [eventTypes]).map((value) => String(value || '')).filter(Boolean);
+    if (!types.length) return [];
+    const placeholders = types.map(() => '?').join(', ');
+    const params = [...types];
+    let sql = `SELECT body FROM events WHERE event_type IN (${placeholders})`;
+    if (since) {
+      sql += ' AND timestamp >= ?';
+      params.push(String(since));
+    }
+    sql += String(order).toLowerCase() === 'desc' ? ' ORDER BY sequence DESC' : ' ORDER BY sequence ASC';
+    if (Number(limit) > 0) {
+      sql += ' LIMIT ?';
+      params.push(Math.floor(Number(limit)));
+    }
+    return this.db.prepare(sql).all(...params).map((row) => JSON.parse(row.body));
+  }
+
+  pruneOldRiskChecks(maxAgeMs = 30 * 24 * 60 * 60 * 1000) {
+    const ttl = Number(maxAgeMs);
+    if (!Number.isFinite(ttl) || ttl <= 0) return 0;
+    const cutoff = new Date(Date.now() - ttl).toISOString();
+    const result = this.db.prepare("DELETE FROM events WHERE event_type = 'risk_check' AND timestamp < ?").run(cutoff);
+    const changes = Number(result.changes || 0);
+    if (changes > 0) {
+      this.eventsCache = null;
+      this.eventsDataVersion = null;
+    }
+    return changes;
+  }
+
+  close() {
+    this.eventsCache = null;
+    this.eventsDataVersion = null;
+    if (this.db?.isOpen === false) return;
+    try {
+      this.db?.close?.();
+    } catch {
+      // Ignore already-closed handle during shutdown cleanup.
+    }
   }
 
   forgetMessage(chatId, userId, messageId) {

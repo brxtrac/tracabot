@@ -171,8 +171,9 @@ test('retired ban worker drains queued candidates without Telegram, DKG, or revi
 
 test('polling stages artifacts but never queues retired ban candidates', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tracabot-ban-'));
+  let store = null;
   try {
-    const store = new EventStore(join(dir, 'events.sqlite'));
+    store = new EventStore(join(dir, 'events.sqlite'));
     const message = { ...update.message, date: Math.floor(Date.now() / 1000), chat: { id: -1001, type: 'supergroup' } };
     let calls = 0;
     await pollArtifacts({ config: { ...config, highConfidenceAutoBan: true }, store,
@@ -180,5 +181,8 @@ test('polling stages artifacts but never queues retired ban candidates', async (
       fetcher: async () => ({ ok: true, json: async () => ({ ok: true, result: [{ update_id: 12, message }] }) }) });
     assert.equal(calls, 1);
     assert.equal(store.nextBanCandidate(), null);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    store?.close?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
