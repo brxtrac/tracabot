@@ -226,7 +226,7 @@ export class TracabotSkillService {
       waveWindowMs,
       minWaveActors: Number(this.config?.campaignMinWaveActors || 2),
       safeDomains: this.config?.campaignSafeDomains,
-      ownBotUsername: this.config?.telegramBotUsername
+      ownBotUsername: this.config?.botUsername || this.config?.telegramBotUsername || ''
     });
     const buckets = new Map();
     for (const event of allEvents) {

@@ -1,4 +1,4 @@
-import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
   canAutonomouslyEscalate,
   combineRisk,
@@ -91,6 +91,7 @@ import {
 import {
   buildCoAdminContextPacket,
   isHistoryQueryText,
+  normalizeHistoryTopic,
   queryBanHistory,
   queryMuteHistory,
   queryPendingReviewHistory,
@@ -216,13 +217,31 @@ function canonicalJson(value) {
 }
 
 function entityUrls(message = {}) {
-  return [...(message.entities || []), ...(message.caption_entities || [])]
+  const urls = [...(message.entities || []), ...(message.caption_entities || [])]
     .map((entity) => entity?.url)
     .filter(Boolean);
+  const rows = message.reply_markup?.inline_keyboard;
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue;
+      for (const buttonItem of row) {
+        if (typeof buttonItem?.url === 'string' && buttonItem.url.trim()) {
+          urls.push(buttonItem.url.trim());
+        }
+      }
+    }
+  }
+  return [...new Set(urls)];
 }
 
 function messageText(message = {}) {
-  return boundedText([message.text, message.caption, ...entityUrls(message)].filter(Boolean).join('\n'));
+  const urls = entityUrls(message);
+  const body = [message.text, message.caption].filter(Boolean).join('\n');
+  if (!urls.length) return boundedText(body);
+  const tail = urls.join('\n').slice(0, MAX_TEXT_CHARS);
+  if (!body) return tail;
+  const headMax = Math.max(0, MAX_TEXT_CHARS - tail.length - 1);
+  return headMax > 0 ? `${body.slice(0, headMax)}\n${tail}` : tail.slice(0, MAX_TEXT_CHARS);
 }
 
 function repliedText(message = {}) {
@@ -249,7 +268,9 @@ function isCommand(text = '', command = '', botUsername = '') {
 }
 
 function callbackData(action = '', ...parts) {
-  const data = ['tc', 'v1', action, ...parts].map((part) => encodeURIComponent(String(part || ''))).join(':');
+  const data = ['tc', 'v1', action, ...parts]
+    .map((part) => encodeURIComponent(part === null || part === undefined ? '' : String(part)))
+    .join(':');
   if (data.length > 64) throw new Error(`callback data too long for action ${action}`);
   return data;
 }
@@ -765,6 +786,7 @@ export class TelegramShieldBot {
     this.chatAdmins = new Map();
     this.joinChallenges = new Map();
     this.joinChallengeTimers = new Map();
+    this.joinChallengeTokens = new Map();
     this.solvedJoinChallenges = new Map();
     this.reviewMessageEvents = new Map();
     this.lastPendingReviewsByChat = new Map(); // chatId -> displayed review groups for natural follow-up corrections
@@ -806,18 +828,29 @@ export class TelegramShieldBot {
     return `${chat}:${user}`;
   }
 
+  boundMapSet(map, key, value, maxSize = 2000) {
+    if (!map) return;
+    if (map.has(key)) map.delete(key);
+    while (map.size >= maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+    map.set(key, value);
+  }
+
   rememberConversationTurn(message = {}, role = 'user', text = '') {
     const value = String(text || '').replace(/\s+/g, ' ').trim();
     if (!value) return;
     const key = this.conversationThreadKey(message);
     const history = this.conversationHistory.get(key) || [];
     history.push({ role, text: value.slice(0, 500) });
-    this.conversationHistory.set(key, history.slice(-CONVERSATION_HISTORY_LIMIT));
+    this.boundMapSet(this.conversationHistory, key, history.slice(-CONVERSATION_HISTORY_LIMIT));
   }
 
   rememberSeenChat(chat = {}) {
     if (!chat?.id || !PUBLIC_CHAT_TYPES.has(chat.type || '')) return;
-    this.seenChats.set(String(chat.id), chat);
+    this.boundMapSet(this.seenChats, String(chat.id), chat);
   }
 
   rememberUserMessage(message = {}) {
@@ -826,7 +859,7 @@ export class TelegramShieldBot {
     const key = `${message.chat.id}:${message.from.id}`;
     const ids = this.observedUserMessages.get(key) || [];
     ids.push(message.message_id);
-    this.observedUserMessages.set(key, [...new Set(ids)].slice(-100));
+    this.boundMapSet(this.observedUserMessages, key, [...new Set(ids)].slice(-100));
     const captureText = this.config.banContext !== false;
     const maxChars = this.config.banContextMaxTextChars || BAN_CONTEXT_LIMITS.maxTextChars;
     const hasMedia = Boolean(message.photo || message.document || message.video || message.animation
@@ -858,14 +891,21 @@ export class TelegramShieldBot {
     // Cross-chat first: a banned user's posts in other watched groups are the
     // strongest available campaign clue. The banning chat stays eligible; other
     // chats that opted out of shared artifacts are removed inside the query.
-    const optOut = [...(this.config.artifactOptOutChats || [])].map((value) => String(value));
+    const optOutSet = new Set([...(this.config.artifactOptOutChats || [])].map((value) => String(value)));
+    for (const seenChatId of this.seenChats.keys()) {
+      if (sharingConsentFor(seenChatId, { config: this.config, store: this.store }) === false) {
+        optOutSet.add(String(seenChatId));
+      }
+    }
+    const optOut = [...optOutSet];
     const excluded = optOut.filter((id) => id !== String(chatId || ''));
     const messages = this.store.recentMessagesAcrossChats?.(userId, { ...window, excludeChatIds: excluded }) || [];
     const scoped = messages.length ? messages : (this.store.recentMessages?.(chatId, userId, window) || []);
     const occurredAt = new Date(actionAtMs).toISOString();
     return analyzeBanContext(scoped, {
       limits: { ...BAN_CONTEXT_LIMITS, maxMessages, maxAgeMs, maxTextChars: this.config.banContextMaxTextChars || BAN_CONTEXT_LIMITS.maxTextChars },
-      history: this.priorHistoryFor(userId, { before: occurredAt, excludeChatIds: optOut })
+      history: this.priorHistoryFor(userId, { before: occurredAt, excludeChatIds: optOut }),
+      ownBotUsername: this.ownBotUsername() || this.config.telegramBotUsername || ''
     });
   }
 
@@ -1400,8 +1440,7 @@ export class TelegramShieldBot {
     const prefix = `${String(chatId || '')}:`;
     for (const key of [...this.joinChallenges.keys()]) {
       if (!key.startsWith(prefix)) continue;
-      this.clearJoinChallengeTimer(key);
-      this.joinChallenges.delete(key);
+      this.clearJoinChallengeEntry(key);
       this.solvedJoinChallenges.delete(key);
     }
   }
@@ -1908,8 +1947,11 @@ export class TelegramShieldBot {
     }, { writeDkg: false });
   }
 
-  async executeCoAdminHistoryQuery(params = {}, chatId = '', _trusted = false) {
-    const topic = String(params.topic || 'overview').toLowerCase();
+  async executeCoAdminHistoryQuery(params = {}, chatId = '', trusted = false) {
+    const topic = normalizeHistoryTopic(params?.topic || 'overview');
+    if (!trusted && ['bans', 'mutes', 'reviews', 'user', 'overview'].includes(topic)) {
+      return { topic, chatId: String(chatId || ''), restricted: true };
+    }
     const allEvents = this.store.all();
     if (topic === 'bans') {
       return queryBanHistory(allEvents, {
@@ -1962,7 +2004,7 @@ export class TelegramShieldBot {
         events: allEvents,
         chatId,
         chatTitle: this.seenChats.get(String(chatId || ''))?.title || '',
-        isAdmin: true,
+        isAdmin: Boolean(trusted),
         settings: this.currentChatSettingsState(chatId)
       })
     };
@@ -2113,7 +2155,7 @@ export class TelegramShieldBot {
       ? await this.sendInteractiveReply(message.chat.id, text, reviewButtons, { reply_to_message_id: message.message_id })
       : await this.send(message.chat.id, text, { reply_to_message_id: message.message_id });
     if (sent?.message_id && event?.id) {
-      this.reviewMessageEvents.set(`${message.chat.id}:${sent.message_id}`, event.id);
+      this.boundMapSet(this.reviewMessageEvents, `${message.chat.id}:${sent.message_id}`, event.id);
     }
     for (const adminId of this.config.adminIds) {
       try {
@@ -2342,7 +2384,9 @@ export class TelegramShieldBot {
     decoratedPayload.claim_level = decoratedPayload.claim_level || policyAssessment.claimLevel;
     decoratedPayload.evidence_fingerprint = decoratedPayload.evidence_fingerprint || policyAssessment.evidenceFingerprint;
     decoratedPayload.evidence_policy_version = decoratedPayload.evidence_policy_version || EVIDENCE_POLICY_VERSION;
-    const existingEvent = deterministicBasis ? this.store.all().find((item) => item.id === event.id) : null;
+    const existingEvent = deterministicBasis
+      ? (this.store.findById?.(event.id) ?? this.store.all().find((item) => item.id === event.id))
+      : null;
     if (existingEvent) {
       if (['risk_review_needed', 'risk_action_suppressed', 'proactive_cross_group_warning'].includes(eventType)
         && (eventType !== 'proactive_cross_group_warning' || this.config.proactiveAlertCrossGroup !== false)) {
@@ -2489,13 +2533,15 @@ export class TelegramShieldBot {
       throw error;
     }
     this.store.completeCooldown?.(cooldownKey);
-    if (sent?.message_id) this.reviewMessageEvents.set(`${chatId}:${sent.message_id}`, event.id);
+    if (sent?.message_id) this.boundMapSet(this.reviewMessageEvents, `${chatId}:${sent.message_id}`, event.id);
     return sent;
   }
 
   findEvent(eventId = '') {
     if (!eventId) return null;
     const id = String(eventId);
+    const byId = this.store.findById?.(id);
+    if (byId) return byId;
     const exact = this.store.all().find((event) => event.id === id || event.payload?.report_event_id === id || event.payload?.target_event_id === id);
     if (exact) return exact;
     if (id.length < 12) return null;
@@ -3595,9 +3641,11 @@ export class TelegramShieldBot {
     write
       .then(() => { this._reviewCache = { pending: null, watches: null, lastUpdate: 0 }; })
       .catch((error) => {
-        for (const id of eventIds) this.optimisticReviewedEventIds.delete(id);
         this._reviewCache = { pending: null, watches: null, lastUpdate: 0 };
         console.error(`Review evidence write failed for ${expectedCount || 'unknown'} item(s): ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        for (const id of eventIds) this.optimisticReviewedEventIds.delete(id);
       });
     return expectedCount;
   }
@@ -3612,6 +3660,7 @@ export class TelegramShieldBot {
       ? messageText(message.reply_to_message)
       : '';
     let banContext = risk.ban_context || null;
+    const ownBot = this.ownBotUsername() || this.config.telegramBotUsername || '';
     if (!banContext && target?.id && /^\d{4,24}$/.test(String(target.id))) {
       banContext = this.buildBanContext(message.chat?.id, target.id, Date.now());
       if ((!banContext || banContext.observed_message_count === 0) && targetReplyText) {
@@ -3623,26 +3672,33 @@ export class TelegramShieldBot {
           has_media: Boolean(message.reply_to_message?.photo || message.reply_to_message?.document),
           message_date: Number(message.reply_to_message?.date || message.date || Math.floor(Date.now() / 1000))
         }], {
-          history: this.priorHistoryFor(target.id, { before: new Date().toISOString() })
+          history: this.priorHistoryFor(target.id, { before: new Date().toISOString() }),
+          ownBotUsername: ownBot
         });
       }
     }
+    const manualBenignNoReply = (extra.source === 'manual /ban command' || extra.observedFrom === 'telegram_bot_command')
+      && !targetReplyAuthored
+      && !(risk.is_scam || Number(risk.confidence || 0) >= 60)
+      && !['suspected_scam', 'suspected_campaign', 'spam'].includes(banContext?.category);
     const indicatorText = [targetReplyText, risk.message_text].filter(Boolean).join('\n').trim();
     const extracted = extractCampaignIndicators({
       text: indicatorText,
       target,
       risk,
       safeDomains: this.config.campaignSafeDomains,
-      ownBotUsername: this.config.telegramBotUsername
+      ownBotUsername: ownBot
     });
-    const mergedDomains = [...new Set([...(risk.domains || []), ...(banContext?.indicators?.domains || []), ...extracted.domains])].slice(0, 15);
+    const ctxInd = manualBenignNoReply ? {} : (banContext?.indicators || {});
+    const mergedDomains = [...new Set([...(risk.domains || []), ...(ctxInd.domains || []), ...extracted.domains])].slice(0, 15);
     const mergedExactHosts = [...new Set([...(risk.exact_hostnames || []), ...extracted.exactHostnames])].slice(0, 15);
-    const mergedWallets = [...new Set([...(risk.wallets || []), ...(banContext?.indicators?.wallets || []), ...extracted.wallets])].slice(0, 10);
-    const mergedPatterns = [...new Set([...(risk.patterns || []), ...(banContext?.indicators?.patterns || []), ...extracted.patterns])].slice(0, 10);
-    const mergedTemplates = [...new Set([...(risk.templates || []), ...(banContext?.indicators?.templates || []), ...extracted.templates])].slice(0, 10);
-    const mergedTgRefs = [...new Set([...(risk.telegram_target_refs || []), ...(banContext?.indicators?.telegram_targets || []), ...extracted.telegramTargetRefs])].slice(0, 10);
+    const mergedWallets = [...new Set([...(risk.wallets || []), ...(ctxInd.wallets || []), ...extracted.wallets])].slice(0, 10);
+    const mergedPatterns = [...new Set([...(risk.patterns || []), ...(ctxInd.patterns || []), ...extracted.patterns])].slice(0, 10);
+    const mergedTemplates = [...new Set([...(risk.templates || []), ...(ctxInd.templates || []), ...extracted.templates])].slice(0, 10);
+    const mergedTgRefs = [...new Set([...(risk.telegram_target_refs || []), ...(ctxInd.telegram_targets || []), ...extracted.telegramTargetRefs])].slice(0, 10);
     const payload = {
       ...risk,
+      ...(manualBenignNoReply ? { campaign_root_eligible: false } : {}),
       ...(mergedDomains.length ? { domains: mergedDomains } : {}),
       ...(mergedExactHosts.length ? { exact_hostnames: mergedExactHosts } : {}),
       ...(mergedWallets.length ? { wallets: mergedWallets } : {}),
@@ -3787,6 +3843,7 @@ export class TelegramShieldBot {
       && String(row.user_id || '') === targetIdStr
       && (msgIdNum ? Number(row.message_id || 0) === msgIdNum : row.text === text)
     ));
+    const ownBot = this.ownBotUsername() || this.config.telegramBotUsername || '';
     const observedMessages = !hasCurrentObserved && text && targetIdStr
       ? [
           ...observed,
@@ -3796,7 +3853,7 @@ export class TelegramShieldBot {
             message_id: msgIdNum,
             text,
             caption: '',
-            message_date: messageDate ? Number(messageDate) * 1000 : now,
+            message_date: messageDate ? Number(messageDate) : Math.floor(now / 1000),
             observed_at: now
           }
         ]
@@ -3829,7 +3886,7 @@ export class TelegramShieldBot {
       waveWindowMs,
       minWaveActors,
       safeDomains: this.config.campaignSafeDomains,
-      ownBotUsername: this.config.telegramBotUsername
+      ownBotUsername: ownBot
     });
 
     const match = matchMessageToCampaigns({
@@ -3838,7 +3895,7 @@ export class TelegramShieldBot {
       risk,
       clusters,
       safeDomains: this.config.campaignSafeDomains,
-      ownBotUsername: this.config.telegramBotUsername
+      ownBotUsername: ownBot
     });
 
     return { indicators, clusters, match };
@@ -3861,13 +3918,23 @@ export class TelegramShieldBot {
     const results = [];
     const waveWindowMs = Number(this.config.campaignWaveWindowHours || 24) * 60 * 60 * 1000;
     const sinceMs = Date.now() - waveWindowMs;
+    const allEvents = this.store.all();
+    const overturnedBanIds = new Set();
+    for (const ev of allEvents) {
+      if (ev.event_type === 'review_overturned' && ev.payload?.target_event_id) {
+        overturnedBanIds.add(String(ev.payload.target_event_id));
+      } else if (ev.event_type === 'auto_ban_override' && ev.payload?.ban_event_id
+        && ['unban_completed', 'overturned', 'unban_pending', 'overturned_unban_pending'].includes(String(ev.payload?.status || ''))) {
+        overturnedBanIds.add(String(ev.payload.ban_event_id));
+      }
+    }
     const alreadyBannedIds = new Set(
-      this.store.all()
+      allEvents
         .filter((event) => (
           event.event_type === 'ban_executed'
           && sameChat(event.chat?.id, chatId)
           && Date.parse(event.timestamp || '') >= sinceMs
-          && !this.autoBanOverturned(event.id)
+          && !overturnedBanIds.has(String(event.id || ''))
         ))
         .map((event) => String(event.payload?.target?.id || event.user?.id || ''))
         .filter(Boolean)
@@ -3881,23 +3948,34 @@ export class TelegramShieldBot {
       ))
       .slice(0, 5);
 
+    const campaignHash = createHash('sha256').update(String(decision.campaignKey || 'wave')).digest('hex').slice(0, 16);
     for (const participant of candidates) {
       const targetUser = {
         id: /^\d+$/.test(String(participant.userId)) ? Number(participant.userId) : String(participant.userId)
       };
-      const observed = this.observedUsers.get(String(participant.userId));
+      const observed = this.observedUsers.get(`${chatId}:${participant.userId}`)?.user;
       if (observed?.username) targetUser.username = observed.username;
       if (observed?.first_name) targetUser.first_name = observed.first_name;
-      if (this.localProtectionOverride(targetUser, chatId)?.overturned) continue;
+      if (this.localProtectionOverride(targetUser, chatId)) continue;
       if (this.isBotOwner(targetUser)) continue;
-      const effectKey = `autonomous-wave:${chatId}:${participant.userId}:${(decision.campaignKey || 'wave').slice(0, 16)}`;
+      const effectKey = `autonomous-wave:${chatId}:${participant.userId}:${campaignHash}`;
       const msgIds = decision.deleteMessages && participant.messageId ? [participant.messageId] : [];
       const enforcement = await this.performConfirmedAutonomousBan(chatId, targetUser, msgIds, effectKey, decision.deleteMessages);
       if (enforcement?.banned) {
+        const sanitizedMessage = {
+          ...triggerMessage,
+          from: targetUser,
+          text: '',
+          caption: '',
+          entities: [],
+          caption_entities: [],
+          reply_to_message: null,
+          message_id: participant.messageId || triggerMessage.message_id
+        };
         await this.recordBanEvidenceInBackground(
-          { ...triggerMessage, from: targetUser, message_id: participant.messageId || triggerMessage.message_id },
+          sanitizedMessage,
           targetUser,
-          { ...effectiveRisk, target: targetUser, target_key: String(participant.userId) },
+          { ...effectiveRisk, message_text: '', target: targetUser, target_key: targetKey(targetUser) },
           decision.summary,
           {
             source: decision.source,
@@ -3925,17 +4003,18 @@ export class TelegramShieldBot {
     }
     const fullText = messageText(message);
     const chatPolicy = policy || this.chatPolicy(chatId);
+    const ownBot = this.ownBotUsername() || this.config.telegramBotUsername || '';
     const quickIndicators = extractCampaignIndicators({
       text: fullText,
       target,
       risk,
       safeDomains: this.config.campaignSafeDomains,
-      ownBotUsername: this.config.telegramBotUsername
+      ownBotUsername: ownBot
     });
 
     const hasFallbackTrigger = this.config.llmScamReasoning === true
       && !quickIndicators.warningContext
-      && extractStructuralSuspicion({ text: fullText, message, risk, indicators: quickIndicators }).triggerSignals.length > 0;
+      && extractStructuralSuspicion({ text: fullText, message, risk, indicators: quickIndicators, safeDomains: this.config.campaignSafeDomains }).triggerSignals.length > 0;
 
     if (
       Number(risk?.confidence || 0) < chatPolicy.warnThreshold
@@ -3947,6 +4026,10 @@ export class TelegramShieldBot {
       return { handled: false, action: 'observe', risk, recordedScamDetection: false };
     }
 
+    const paused = this.joinAutoRemovalPaused(chatId);
+    const targetIsOwner = this.isBotOwner(target);
+    const localOverride = Boolean(this.localProtectionOverride(target, chatId));
+
     const { match } = await this.detectActiveCampaigns({
       chatId,
       text: fullText,
@@ -3957,7 +4040,7 @@ export class TelegramShieldBot {
     });
 
     const activeCluster = match.confirmedMatch || match.bestMatch;
-    let effectiveRisk = quickIndicators.warningContext
+    let effectiveRisk = quickIndicators.warningContext || localOverride
       ? risk
       : {
           ...risk,
@@ -3965,7 +4048,7 @@ export class TelegramShieldBot {
           wallets: [...new Set([...(risk.wallets || []), ...quickIndicators.wallets])],
           telegram_targets: [...new Set([...(risk.telegram_targets || []), ...quickIndicators.telegramTargets])]
         };
-    if (activeCluster && !quickIndicators.warningContext) {
+    if (activeCluster && !quickIndicators.warningContext && !localOverride) {
       const confirmed = match.confirmedMatch;
       effectiveRisk = {
         ...effectiveRisk,
@@ -3986,7 +4069,7 @@ export class TelegramShieldBot {
       };
     }
 
-    if (this.config.llmScamReasoning === true && !quickIndicators.warningContext) {
+    if (this.config.llmScamReasoning === true && !quickIndicators.warningContext && !localOverride) {
       const swmSummary = await this.cachedSwmBanSummary().catch(() => null);
       const llmOutcome = await reasonScamWithFallbackLlm({
         llm: this.llm,
@@ -4004,9 +4087,6 @@ export class TelegramShieldBot {
       effectiveRisk = mergeLlmFallbackVerdict({ risk: effectiveRisk, llmOutcome, config: this.config });
     }
 
-    const paused = this.joinAutoRemovalPaused(chatId);
-    const targetIsOwner = this.isBotOwner(target);
-    const localOverride = Boolean(this.localProtectionOverride(target, chatId)?.overturned);
     let targetIsAdmin = false;
     let adminLookupOk = true;
     if (
@@ -4025,8 +4105,9 @@ export class TelegramShieldBot {
       }
     }
 
-    const canBan = await this.hasBanRights(chatId).catch(() => false);
-    const canDelete = await this.hasDeleteRights(chatId).catch(() => false);
+    const caps = await this.getGroupCapabilities(chatId).catch(() => null);
+    const canBan = Boolean(caps?.canRemoveMembers);
+    const canDelete = Boolean(caps?.canDeleteMessages);
 
     const decision = evaluateAutonomousEnforcement({
       target,
@@ -4036,6 +4117,8 @@ export class TelegramShieldBot {
       chatId,
       policy: {
         enabled: true,
+        profile: chatPolicy.profile,
+        safeDomains: this.config.campaignSafeDomains,
         allowedChatIds: [...(this.config.autonomousAutoBanChats || [])],
         paused,
         targetIsOwner,
@@ -4131,7 +4214,10 @@ export class TelegramShieldBot {
     }
 
     if (decision.action === 'ban') {
-      const effectKey = `autonomous-ban:${chatId}:${target.id}:${decision.campaignKey ? decision.campaignKey.slice(0, 16) : (message.message_id || Date.now())}`;
+      const banKeyHash = decision.campaignKey
+        ? createHash('sha256').update(String(decision.campaignKey)).digest('hex').slice(0, 16)
+        : (message.message_id || Date.now());
+      const effectKey = `autonomous-ban:${chatId}:${target.id}:${banKeyHash}`;
       const msgIds = decision.deleteMessages && message.message_id ? [message.message_id] : [];
       const enforcement = await this.performConfirmedAutonomousBan(chatId, target, msgIds, effectKey, decision.deleteMessages);
       if (enforcement.banned) {
@@ -4350,6 +4436,7 @@ export class TelegramShieldBot {
 
   shouldShareChannelObservation(message, risk = {}) {
     if (this.config.channelMemory === false || this.config.testMode) return false;
+    if (risk?.warning_context === true) return false;
     if (!PUBLIC_CHAT_TYPES.has(message.chat?.type || '')) return false;
     if (message.from?.is_bot === true) return false;
     const confidence = Number(risk.local_confidence || risk.confidence || 0);
@@ -4502,7 +4589,11 @@ export class TelegramShieldBot {
 
   async handleNaturalLanguageRequest(message, { directPrivateAdmin = false } = {}) {
     const rawText = messageText(message);
-    const text = rawText.replace(/@(?:tracabot|tracethembot)\b/ig, ' ').trim();
+    const ownBot = normalizeBotUsername(this.ownBotUsername());
+    const mentionRe = ownBot
+      ? new RegExp(`@(?:tracabot|tracethembot|${escapeRegExp(ownBot)})\\b`, 'ig')
+      : /@(?:tracabot|tracethembot)\b/ig;
+    const text = rawText.replace(mentionRe, ' ').trim();
     const threadKey = this.conversationThreadKey(message);
     const pendingFollowup = this.pendingAdminFollowups.get(threadKey);
     const isCoAdminIntent = Boolean(pendingFollowup) || isAdminSettingCommandText(text) || isHistoryQueryText(text);
@@ -4929,7 +5020,18 @@ export class TelegramShieldBot {
     // Phase 8: many of these are now also handled implicitly via context in the cases below.
     if (action === 'mute') {
       if (!trusted) await this.sendEphemeral(chatId, 'Admin-only. I can scan or report suspicious users, but muting requires a trusted moderator.', replyOptions);
-      else await this.handleMuteCommand({ ...message, text: `/mute ${parameters.duration || ''} ${parameters.reason || ''}`.trim() });
+      else {
+        const rawTarget = typeof parameters.target === 'string'
+          ? parameters.target
+          : (parameters.target?.username
+            ? `@${String(parameters.target.username).replace(/^@/, '')}`
+            : (parameters.target?.id ? String(parameters.target.id) : ''));
+        const muteArgs = [rawTarget, parameters.duration || '', parameters.reason || '']
+          .map((part) => String(part || '').trim())
+          .filter(Boolean)
+          .join(' ');
+        await this.handleMuteCommand({ ...message, text: `/mute ${muteArgs}`.trim() });
+      }
       return { handled: true };
     }
 
@@ -6524,6 +6626,7 @@ export class TelegramShieldBot {
   async applyRiskAction(message, risk, { findingProvenance = '' } = {}) {
     const policy = this.chatPolicy(message.chat?.id);
     const check = await this.record('risk_check', message, risk);
+    if (risk.warning_context === true) return check;
     if (risk.confidence < policy.warnThreshold) return check;
     const mayPublishFinding = findingProvenance === 'target_authored' || findingProvenance === 'moderator';
     const withheld = 'fraud_finding withheld: assessed text not verified as target-authored or moderator-confirmed';
@@ -6550,10 +6653,27 @@ export class TelegramShieldBot {
     }
 
     const actor = actorFromMessage(message);
-    if (actor.is_bot === true || await this.isTelegramChatAdmin(message.chat.id, actor.id)) {
+    let actorIsAdmin = false;
+    let adminLookupFailed = false;
+    if (actor.is_bot !== true) {
+      try {
+        actorIsAdmin = await this.isTelegramChatAdmin(message.chat.id, actor.id, { throwOnFailure: true, requireLiveLookup: true });
+      } catch {
+        adminLookupFailed = true;
+      }
+    }
+    if (actor.is_bot === true || actorIsAdmin || adminLookupFailed) {
       const review = await this.record('risk_action_suppressed', message, {
         ...risk,
-        evidence: [...risk.evidence, actor.is_bot === true ? 'auto-action suppressed for Telegram bot account' : 'auto-action suppressed for Telegram chat admin', 'queued for admin review without channel alert']
+        evidence: [
+          ...risk.evidence,
+          actor.is_bot === true
+            ? 'auto-action suppressed for Telegram bot account'
+            : adminLookupFailed
+              ? 'auto-action suppressed after Telegram admin lookup failure'
+              : 'auto-action suppressed for Telegram chat admin',
+          'queued for admin review without channel alert'
+        ]
       }, { writeDkg: false });
       return review;
     }
@@ -6591,7 +6711,16 @@ export class TelegramShieldBot {
       await this.sendCleanCommandReply(message, 'Reply to the user you want muted, mention them after /mute, or use a Telegram ID. Example: /mute 5 minutes.');
       return;
     }
-    if (replyUser.is_bot === true || await this.isTelegramChatAdmin(chatId, replyUser.id)) {
+    let replyUserIsAdmin = false;
+    if (replyUser.is_bot !== true) {
+      try {
+        replyUserIsAdmin = await this.isTelegramChatAdmin(chatId, replyUser.id, { throwOnFailure: true, requireLiveLookup: true });
+      } catch {
+        await this.sendCleanCommandReply(message, 'I could not verify whether the target account is a Telegram admin; mute cancelled safely.');
+        return;
+      }
+    }
+    if (replyUser.is_bot === true || replyUserIsAdmin) {
       await this.sendCleanCommandReply(message, 'I will not mute bot accounts or Telegram chat admins.');
       return;
     }
@@ -6795,8 +6924,27 @@ export class TelegramShieldBot {
   }
 
   recentAutoBansForChat(chatId = '', limit = 3) {
-    return [...this.store.all()]
-      .filter((event) => this.isAutomaticJoinBan(event) && sameChat(event.chat?.id, chatId) && (!this.autoBanOverturned(event.id) || this.autoBanNeedsRetry(event.id)))
+    const all = this.store.all();
+    const overturnedBanIds = new Set();
+    const retryBanIds = new Set();
+    const latestOverrideStatus = new Map();
+    for (const event of all) {
+      if (event.event_type === 'review_overturned' && event.payload?.target_event_id) {
+        overturnedBanIds.add(String(event.payload.target_event_id));
+      } else if (event.event_type === 'auto_ban_override' && event.payload?.ban_event_id) {
+        const banId = String(event.payload.ban_event_id);
+        const status = String(event.payload?.status || '');
+        latestOverrideStatus.set(banId, status);
+        if (['unban_completed', 'overturned', 'unban_pending', 'overturned_unban_pending'].includes(status)) {
+          overturnedBanIds.add(banId);
+        }
+      }
+    }
+    for (const [banId, status] of latestOverrideStatus) {
+      if (status === 'unban_pending' || status === 'overturned_unban_pending') retryBanIds.add(banId);
+    }
+    return all
+      .filter((event) => this.isAutomaticJoinBan(event) && sameChat(event.chat?.id, chatId) && (!overturnedBanIds.has(String(event.id || '')) || retryBanIds.has(String(event.id || ''))))
       .sort((a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || ''))
       .slice(0, limit);
   }
@@ -7861,8 +8009,20 @@ export class TelegramShieldBot {
     return formatJoinCardText(card);
   }
 
-  memoryCardKeyboard(chatId, userId, card) {
-    return inlineKeyboard(card.options.map((option, index) => [button(option, callbackData('join-answer', chatId, userId, card.id, index))]));
+  memoryCardKeyboard(chatId, userId, card, challenge = null) {
+    const rev = challenge?.revision ?? 0;
+    return inlineKeyboard(card.options.map((option, index) => {
+      if (challenge?.token) {
+        const legacyRaw = ['tc', 'v1', 'join-answer', chatId, userId, card.id, index, rev]
+          .map((part) => encodeURIComponent(part === null || part === undefined ? '' : String(part)))
+          .join(':');
+        if (Buffer.byteLength(legacyRaw, 'utf8') <= 64) {
+          return [button(option, callbackData('join-answer', chatId, userId, card.id, index, rev))];
+        }
+        return [button(option, callbackData('ja', challenge.token, rev, index))];
+      }
+      return [button(option, callbackData('join-answer', chatId, userId, card.id, index))];
+    }));
   }
 
   ualChallengeEducationText() {
@@ -7894,12 +8054,15 @@ export class TelegramShieldBot {
     }
     const memoryCard = this.selectMemoryCardChallenge(chatId, member);
     const qa = memoryCard ? null : this.selectJoinChallengeQa(chatId, member);
-    const challenge = { chat: message.chat, user: member, startedAt: Date.now(), expiresAt, messageId: '', attempts: 0, mode: memoryCard ? 'memory-card' : (qa ? 'qa' : 'ual'), qa, memoryCard, restricted: false };
+    const token = randomBytes(6).toString('base64url');
+    const challenge = { chat: message.chat, user: member, startedAt: Date.now(), expiresAt, messageId: '', attempts: 0, mode: memoryCard ? 'memory-card' : (qa ? 'qa' : 'ual'), qa, memoryCard, restricted: false, token, revision: 0, resolving: false };
+    this.clearJoinChallengeEntry(key);
     this.joinChallenges.set(key, challenge);
+    this.joinChallengeTokens.set(token, key);
     this.scheduleJoinChallengeExpiry(key, challenge);
     let restricted = false;
     try {
-      await this.restrict(chatId, member.id, Math.floor(expiresAt / 1000));
+      await this.restrict(chatId, member.id, Math.floor(Math.max(expiresAt, Date.now() + 45_000) / 1000));
       restricted = true;
       challenge.restricted = true;
       const username = await this.botUsername().catch(() => 'tracethembot');
@@ -7908,8 +8071,7 @@ export class TelegramShieldBot {
       const sent = await this.send(chatId, await this.challengeText(chatId, member, challenge), { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: this.joinChallengeKeyboard(chatId, member, challenge) });
       challenge.messageId = sent?.message_id || '';
     } catch (error) {
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      this.clearJoinChallengeEntry(key);
       if (restricted) await this.restoreMemberPermissions(chatId, member.id).catch(() => null);
       await this.record('join_challenge_start_failed', { ...message, from: member }, {
         target: member,
@@ -7938,6 +8100,13 @@ export class TelegramShieldBot {
     this.joinChallengeTimers.delete(key);
   }
 
+  clearJoinChallengeEntry(key) {
+    const existing = this.joinChallenges.get(key);
+    if (existing?.token) this.joinChallengeTokens.delete(existing.token);
+    this.clearJoinChallengeTimer(key);
+    this.joinChallenges.delete(key);
+  }
+
   scheduleJoinChallengeExpiry(key, challenge) {
     this.clearJoinChallengeTimer(key);
     const delay = Math.max(0, challenge.expiresAt - Date.now());
@@ -7963,8 +8132,7 @@ export class TelegramShieldBot {
   async deactivateJoinChallenge(challenge, { dm = false, replyChatId = '' } = {}) {
     if (!challenge?.chat?.id || !challenge?.user?.id) return false;
     const key = this.challengeKey(challenge.chat.id, challenge.user.id);
-    this.joinChallenges.delete(key);
-    this.clearJoinChallengeTimer(key);
+    this.clearJoinChallengeEntry(key);
     this.solvedJoinChallenges.delete(key);
     if (dm && replyChatId) {
       await this.send(replyChatId, 'Verification is paused because TRACaBot no longer has admin restriction rights in that group. A current group admin can restart verification.', { private: true }).catch(() => null);
@@ -8019,7 +8187,7 @@ export class TelegramShieldBot {
       return true;
     }
     if (challenge.mode === 'memory-card') {
-      await this.send(message.chat.id, this.memoryCardText(challenge.memoryCard), { private: true, reply_markup: this.memoryCardKeyboard(payload.chatId, payload.userId, challenge.memoryCard) });
+      await this.send(message.chat.id, this.memoryCardText(challenge.memoryCard), { private: true, reply_markup: this.memoryCardKeyboard(payload.chatId, payload.userId, challenge.memoryCard, challenge) });
     } else if (challenge.mode === 'qa') {
       await this.send(message.chat.id, `Open the Knowledge Asset from the group challenge, then answer this question here:\n\n${challenge.qa?.question || 'What does the asset ask?'}`);
     } else {
@@ -8070,8 +8238,7 @@ export class TelegramShieldBot {
     if (challenge.attempts < maxAttempts && (challenge.cardAttempts || 0) < cardLimit) return false;
     const chatId = challenge.chat.id;
     const key = this.challengeKey(chatId, challenge.user.id);
-    this.joinChallenges.delete(key);
-    this.clearJoinChallengeTimer(key);
+    this.clearJoinChallengeEntry(key);
     const actionApplied = await this.applyJoinChallengeFailureAction(challenge, 'max_attempts');
     const event = await this.record('join_challenge_failed_max_attempts', { ...message, chat: challenge.chat, from: challenge.user }, {
       target: challenge.user,
@@ -8221,36 +8388,44 @@ export class TelegramShieldBot {
   }
 
   async handleMemoryCardAnswer(query, challenge, selectedIndex, options = {}) {
-    const card = challenge.memoryCard || {};
-    const sourceChatId = options.sourceChatId || query.message?.chat?.id || query.from?.id;
-    const message = { chat: challenge.chat, from: challenge.user, message_id: query.message?.message_id, text: card.options?.[selectedIndex] || '' };
-    if (selectedIndex === card.answerIndex) {
-      if (query.id) await this.answerCallback(query.id, 'Correct. Unlocking...').catch(() => null);
-      if (query.message?.chat?.id && query.message?.message_id) await this.editInteractiveMessage(query.message.chat.id, query.message.message_id, `✅ Correct.\n\n${card.explanation || 'That is the reusable memory detail TRACaBot can carry across communities.'}`, [], { disable_web_page_preview: true }).catch(() => null);
-      return this.completeJoinChallenge(message, challenge, { ...options, dm: true, sourceChatId }, { answer: card.options[selectedIndex], validationReason: 'memory_card_answer_match' });
-    }
+    if (challenge.resolving) return true;
+    challenge.resolving = true;
+    const key = this.challengeKey(challenge.chat?.id, challenge.user?.id);
+    try {
+      const card = challenge.memoryCard || {};
+      const sourceChatId = options.sourceChatId || query.message?.chat?.id || query.from?.id;
+      const message = { chat: challenge.chat, from: challenge.user, message_id: query.message?.message_id, text: card.options?.[selectedIndex] || '' };
+      if (selectedIndex === card.answerIndex) {
+        if (query.id) await this.answerCallback(query.id, 'Correct. Unlocking...').catch(() => null);
+        if (query.message?.chat?.id && query.message?.message_id) await this.editInteractiveMessage(query.message.chat.id, query.message.message_id, `✅ Correct.\n\n${card.explanation || 'That is the reusable memory detail TRACaBot can carry across communities.'}`, [], { disable_web_page_preview: true }).catch(() => null);
+        return await this.completeJoinChallenge(message, challenge, { ...options, dm: true, sourceChatId }, { answer: card.options[selectedIndex], validationReason: 'memory_card_answer_match' });
+      }
 
-    challenge.attempts += 1;
-    challenge.cardAttempts = (challenge.cardAttempts || 0) + 1;
-    await this.record('join_challenge_bad_attempt', message, {
-      target: challenge.user,
-      target_key: targetKey(challenge.user),
-      alias_keys: challengeAliasSignals(challenge.user),
-      attempts: challenge.attempts,
-      challenge_type: 'memory_card',
-      challenge_id: card.id || '',
-      selected_answer: card.options?.[selectedIndex] || '',
-      verification_channel: 'dm',
-      evidence: ['pending join challenge user selected an incorrect TRACaBot memory-card answer']
-    }, { writeDkg: false });
-    if (await this.maybeFailJoinChallenge(message, challenge, { ...options, dm: true, sourceChatId })) return true;
-    // New button order for the retry, so positions learned from a wrong click are useless.
-    challenge.memoryCard = reshuffleJoinCard(card);
-    const reply = `Not quite. Look for the answer that matches the memory card.\n\n${this.memoryCardText(challenge.memoryCard)}`;
-    if (query.id) await this.answerCallback(query.id, 'Not quite. Try again.').catch(() => null);
-    if (query.message?.chat?.id && query.message?.message_id) await this.editInteractiveMessage(query.message.chat.id, query.message.message_id, reply, this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, challenge.memoryCard), { disable_web_page_preview: true }).catch(() => null);
-    else if (sourceChatId) await this.send(sourceChatId, reply, { private: true, reply_markup: this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, challenge.memoryCard) }).catch(() => null);
-    return true;
+      challenge.attempts += 1;
+      challenge.cardAttempts = (challenge.cardAttempts || 0) + 1;
+      await this.record('join_challenge_bad_attempt', message, {
+        target: challenge.user,
+        target_key: targetKey(challenge.user),
+        alias_keys: challengeAliasSignals(challenge.user),
+        attempts: challenge.attempts,
+        challenge_type: 'memory_card',
+        challenge_id: card.id || '',
+        selected_answer: card.options?.[selectedIndex] || '',
+        verification_channel: 'dm',
+        evidence: ['pending join challenge user selected an incorrect TRACaBot memory-card answer']
+      }, { writeDkg: false });
+      if (await this.maybeFailJoinChallenge(message, challenge, { ...options, dm: true, sourceChatId })) return true;
+      // New button order for the retry, so positions learned from a wrong click are useless.
+      challenge.memoryCard = reshuffleJoinCard(card);
+      challenge.revision = (challenge.revision || 0) + 1;
+      const reply = `Not quite. Look for the answer that matches the memory card.\n\n${this.memoryCardText(challenge.memoryCard)}`;
+      if (query.id) await this.answerCallback(query.id, 'Not quite. Try again.').catch(() => null);
+      if (query.message?.chat?.id && query.message?.message_id) await this.editInteractiveMessage(query.message.chat.id, query.message.message_id, reply, this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, challenge.memoryCard, challenge), { disable_web_page_preview: true }).catch(() => null);
+      else if (sourceChatId) await this.send(sourceChatId, reply, { private: true, reply_markup: this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, challenge.memoryCard, challenge) }).catch(() => null);
+      return true;
+    } finally {
+      if (this.joinChallenges.get(key) === challenge) challenge.resolving = false;
+    }
   }
 
   async completeJoinChallenge(message, challenge, options = {}, result = {}) {
@@ -8261,8 +8436,7 @@ export class TelegramShieldBot {
       return this.deactivateJoinChallenge(challenge, { dm: options.dm === true, replyChatId: options.dm ? replyChatId : '' });
     }
     const key = this.challengeKey(chatId, message.from.id);
-    this.joinChallenges.delete(key);
-    this.clearJoinChallengeTimer(key);
+    this.clearJoinChallengeEntry(key);
     this.markJoinChallengeSolved(chatId, message.from.id);
     if (await this.hasRestrictRights(chatId)) await this.restoreMemberPermissions(chatId, message.from.id).catch(() => null);
     if (this.config.joinChallengeDeleteOnPass !== false && await this.hasDeleteRights(chatId)) {
@@ -8306,8 +8480,32 @@ export class TelegramShieldBot {
       await this.answerCallback(query.id, 'TRACaBot memory is reusable safety context agents can carry across communities.', true);
       return true;
     }
+    if (parsed.action === 'ja') {
+      const [token, revRaw, selectedRaw] = parsed.parts;
+      const key = this.joinChallengeTokens.get(token);
+      const challenge = key ? this.joinChallenges.get(key) : null;
+      if (!challenge || challenge.mode !== 'memory-card') {
+        await this.answerCallback(query.id, 'Challenge expired. Ask an admin to restart verification.');
+        return true;
+      }
+      if (String(from.id || '') !== String(challenge.user?.id || '')) {
+        await this.answerCallback(query.id, 'This challenge belongs to another user.');
+        return true;
+      }
+      if (Number(revRaw) !== Number(challenge.revision || 0)) {
+        await this.answerCallback(query.id, 'Buttons refreshed. Please use the latest message.');
+        return true;
+      }
+      const selectedIndex = selectedRaw === '' ? 0 : Number(selectedRaw);
+      const optionCount = challenge.memoryCard?.options?.length || 0;
+      if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= optionCount) {
+        await this.answerCallback(query.id, 'Invalid selection.');
+        return true;
+      }
+      return this.handleMemoryCardAnswer(query, challenge, selectedIndex, { dm: true, sourceChatId: chatId });
+    }
     if (parsed.action === 'join-answer') {
-      const [challengeChatId, userId, cardId, selectedRaw] = parsed.parts;
+      const [challengeChatId, userId, cardId, selectedRaw, revRaw] = parsed.parts;
       if (String(from.id || '') !== String(userId || '')) {
         await this.answerCallback(query.id, 'This challenge belongs to another user.');
         return true;
@@ -8317,7 +8515,12 @@ export class TelegramShieldBot {
         await this.answerCallback(query.id, 'Challenge expired. Ask an admin to restart verification.');
         return true;
       }
-      return this.handleMemoryCardAnswer(query, challenge, Number(selectedRaw), { dm: true, sourceChatId: chatId });
+      if (revRaw !== undefined && revRaw !== '' && Number(revRaw) !== Number(challenge.revision || 0)) {
+        await this.answerCallback(query.id, 'Buttons refreshed. Please use the latest message.');
+        return true;
+      }
+      const selectedIndex = selectedRaw === '' ? 0 : Number(selectedRaw);
+      return this.handleMemoryCardAnswer(query, challenge, selectedIndex, { dm: true, sourceChatId: chatId });
     }
     const requester = parsed.parts[0] || '';
     const eventId = parsed.parts[1] || '';
@@ -9044,6 +9247,12 @@ export class TelegramShieldBot {
       await this.recordBenignConversationFlow(message, effectiveRisk);
       if (passiveLowRisk) return;
     }
+    if (effectiveRisk.warning_context === true) {
+      if (effectiveRisk.confidence >= policy.actionThreshold) {
+        await this.record('risk_check', message, effectiveRisk);
+      }
+      return;
+    }
     if (!autonomous?.recordedScamDetection && effectiveRisk.confidence >= policy.warnThreshold) {
       await this.record('scam_detection', message, effectiveRisk);
       await this.recordChannelObservation(message, effectiveRisk);
@@ -9620,16 +9829,14 @@ export class TelegramShieldBot {
     if (newStatus === 'kicked' && oldStatus !== 'kicked') {
       await this.handleNativeAdminBan(chatMemberUpdate, member, oldStatus, newStatus);
       this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      this.clearJoinChallengeEntry(key);
       this.solvedJoinChallenges.delete(key);
       return;
     }
     if (oldStatus === 'kicked' && newStatus !== 'kicked') {
       await this.handleNativeAdminUnban(chatMemberUpdate, member);
       this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      this.clearJoinChallengeEntry(key);
       this.solvedJoinChallenges.delete(key);
       return;
     }
@@ -9637,15 +9844,13 @@ export class TelegramShieldBot {
       || (newStatus === 'restricted' && chatMemberUpdate.new_chat_member?.is_member === false);
     if (departed) {
       this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      this.clearJoinChallengeEntry(key);
       this.solvedJoinChallenges.delete(key);
       return;
     }
     const joined = ['left', 'kicked'].includes(oldStatus) && ['member', 'restricted'].includes(newStatus);
     if (joined) {
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      this.clearJoinChallengeEntry(key);
       await this.handleNewMembers({
         chat: chatMemberUpdate.chat,
         from: chatMemberUpdate.from || member,
@@ -9856,10 +10061,12 @@ export class TelegramShieldBot {
 
   async expireJoinChallenges() {
     const now = Date.now();
-    for (const [key, challenge] of this.joinChallenges.entries()) {
+    for (const [key, challenge] of [...this.joinChallenges.entries()]) {
       if (now < challenge.expiresAt) continue;
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      if (challenge.resolving) continue;
+      challenge.resolving = true;
+      this.clearJoinChallengeEntry(key);
+      const verifyKind = challenge.mode === 'memory-card' ? 'memory verification' : 'DKG verification';
       const message = { chat: challenge.chat, from: challenge.user, text: 'join challenge expired' };
       if (await this.hasRestrictRights(challenge.chat.id)) {
         if (this.config.joinChallengeAction === 'ban') await this.ban(challenge.chat.id, challenge.user.id).catch(() => null);
@@ -9871,12 +10078,12 @@ export class TelegramShieldBot {
         alias_keys: challengeAliasSignals(challenge.user),
         action: this.config.joinChallengeAction || 'kick',
         attempts: challenge.attempts,
-        evidence: ['new user did not complete DKG Knowledge Asset UAL verification before timeout']
+        evidence: [`new user did not complete ${verifyKind} before timeout`]
       }, { writeDkg: false });
       await this.maybeRecordJoinChallengeRepeatFailure(message, event);
       await this.deleteJoinChallengePrompt(challenge);
       if (await this.challengeGroupSendAllowed(challenge.chat.id)) {
-        await this.sendEphemeral(challenge.chat.id, `${userMention(challenge.user)} did not complete DKG verification in time.`, { parse_mode: 'HTML', autoDelete: true }, this.config.successMessageTtlSeconds || 45).catch(() => null);
+        await this.sendEphemeral(challenge.chat.id, `${userMention(challenge.user)} did not complete ${verifyKind} in time.`, { parse_mode: 'HTML', autoDelete: true }, this.config.successMessageTtlSeconds || 45).catch(() => null);
       }
     }
   }
@@ -9952,7 +10159,7 @@ export class TelegramShieldBot {
       updates = await this.call('getUpdates', {
         offset: this.offset,
         timeout: 25,
-        allowed_updates: ['message', 'channel_post', 'callback_query', 'chat_member', 'my_chat_member']
+        allowed_updates: ['message', 'edited_message', 'channel_post', 'edited_channel_post', 'callback_query', 'chat_member', 'my_chat_member']
       }, { signal });
       this.notePollingSuccess();
     } catch (error) {
@@ -9976,7 +10183,9 @@ export class TelegramShieldBot {
       try {
         if (update.callback_query) await this.handleCallbackQuery(update.callback_query);
         else if (update.message) await this.handleMessage(update.message);
+        else if (update.edited_message) await this.handleMessage(update.edited_message);
         else if (update.channel_post) await this.handleMessage(update.channel_post);
+        else if (update.edited_channel_post) await this.handleMessage(update.edited_channel_post);
         else if (update.chat_member) await this.handleChatMemberUpdate(update.chat_member);
         else if (update.my_chat_member) await this.handleMyChatMemberUpdate(update.my_chat_member);
         const nextOffset = update.update_id + 1;
@@ -10096,7 +10305,7 @@ export class TelegramShieldBot {
       this.offset = this.store.initializePollingOffset?.(this.botKey, this.offset) ?? this.offset;
       return;
     }
-    const updates = await this.call('getUpdates', { offset: -1, limit: 1, timeout: 0, allowed_updates: ['message', 'channel_post', 'callback_query', 'chat_member', 'my_chat_member'] }, { signal });
+    const updates = await this.call('getUpdates', { offset: -1, limit: 1, timeout: 0, allowed_updates: ['message', 'edited_message', 'channel_post', 'edited_channel_post', 'callback_query', 'chat_member', 'my_chat_member'] }, { signal });
     if (updates.length) this.offset = updates[0].update_id + 1;
     this.offset = this.store.initializePollingOffset?.(this.botKey, this.offset) ?? this.offset;
   }
@@ -10149,5 +10358,15 @@ export class TelegramShieldBot {
         await abortableSleep(delayMs, signal);
       }
     }
+  }
+
+  async shutdown() {
+    for (const timer of this.joinChallengeTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.joinChallengeTimers.clear();
+    this.joinChallengeTokens.clear();
+    this.joinChallenges.clear();
+    this.store?.close?.();
   }
 }

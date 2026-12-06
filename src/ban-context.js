@@ -86,7 +86,7 @@ function classifyText(text = '') {
   return { category: 'unknown', severity: 'low', confidence: 0, behavior_flags: behaviorFlags };
 }
 
-function indicatorSet(messages = []) {
+function indicatorSet(messages = [], { ownBotUsername = '' } = {}) {
   const normalizedTexts = messages
     .map((message) => deobfuscateMixedScript(canonicalizeMessageText(messageTextOf(message))))
     .filter(Boolean);
@@ -101,7 +101,7 @@ function indicatorSet(messages = []) {
     const fp = scamTemplateFingerprint(normalized);
     if (fp && !templates.includes(fp)) templates.push(fp);
   }
-  const telegramTargets = extractTelegramTargets(text).map((tg) => publicTelegramTargetRef(tg));
+  const telegramTargets = extractTelegramTargets(text, { ownBotUsername }).map((tg) => publicTelegramTargetRef(tg));
   return {
     domains: [...new Set(extractDomains(text))].slice(0, 10),
     wallets: [...new Set([...extractWallets(text), ...extractTronWallets(text)])].slice(0, 10),
@@ -169,7 +169,7 @@ export function emptyBanContext({ reason = 'no_observed_messages', limits = BAN_
   };
 }
 
-export function analyzeBanContext(messages = [], { limits = BAN_CONTEXT_LIMITS, reason = '', history = null } = {}) {
+export function analyzeBanContext(messages = [], { limits = BAN_CONTEXT_LIMITS, reason = '', history = null, ownBotUsername = '' } = {}) {
   const boundedMessages = messages
     .filter((message) => message && message.message_id)
     .slice(0, limits.maxMessages)
@@ -213,7 +213,7 @@ export function analyzeBanContext(messages = [], { limits = BAN_CONTEXT_LIMITS, 
   result.media_only = result.observed_message_count > 0 && result.text_message_count === 0;
   result.partial = result.media_only || result.media_only_count > 0;
   result.messages = boundedMessages;
-  result.indicators = indicatorSet(boundedMessages);
+  result.indicators = indicatorSet(boundedMessages, { ownBotUsername });
   result.behavior_flags = [...new Set(boundedMessages.flatMap((message) => message.behavior_flags || []))].sort();
 
   if (!boundedMessages.length) {

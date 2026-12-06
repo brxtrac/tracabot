@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { buildSafeDomainSet, isSafeHostname, normalizeExactHostname } from './campaign-detector.js';
+
 export const AUTO_BAN_POLICY_VERSION = 'tracabot-autonomous-enforcement-v1';
 
 const NUMERIC_ID_RE = /^\d{4,24}$/;
@@ -103,13 +105,17 @@ export function evaluateAutonomousEnforcement({
   const autoDelete = policy.autoDelete === true;
   const autoRestrict = policy.autoRestrict === true;
 
+  const safeSet = buildSafeDomainSet(policy.safeDomains);
+  const riskNonSafeDomains = (Array.isArray(risk?.domains) ? risk.domains : [])
+    .map((host) => normalizeExactHostname(host))
+    .filter((host) => host && !isSafeHostname(host, safeSet));
   const indicators = campaignMatch?.indicators || {};
   const hasConcreteIndicator = Boolean(
     (indicators.domains?.length || 0)
     + (indicators.wallets?.length || 0)
     + (indicators.telegramTargets?.length || 0)
     + (indicators.templates?.length || 0)
-    + (risk?.domains?.length || 0)
+    + riskNonSafeDomains.length
     + (risk?.wallets?.length || 0)
   );
 
@@ -173,7 +179,13 @@ export function evaluateAutonomousEnforcement({
   const dkgCorroborated = risk?.dkg_backed === true && (risk?.dkg_evidence?.length || 0) > 0 && risk?.strong_local_pattern === true;
   const multiSignalScam = concreteSignals >= 3 && hasConcreteIndicator;
   const llmCorroborated = risk?.llm_corroborated === true && risk?.llm_fallback_used === true && hasConcreteIndicator && concreteSignals >= 1;
-  if (risk?.llm_fallback_used === true && risk?.llm_corroborated !== true) {
+  if (
+    risk?.llm_fallback_used === true
+    && risk?.llm_corroborated !== true
+    && risk?.llm_is_scam !== false
+    && !dkgCorroborated
+    && !multiSignalScam
+  ) {
     return {
       ...base,
       action: 'flag',
@@ -219,9 +231,22 @@ export function evaluateAutonomousEnforcement({
   }
 
   // Path 3: Auto-delete / restrict for high-confidence uncorroborated scam or suspected campaign
+  if (policy.profile === 'monitor') {
+    return {
+      ...base,
+      action: 'flag',
+      reason: 'monitor_profile_no_enforcement',
+      campaignKey: campaignMatch?.bestMatch?.campaignKey || '',
+      indicatorType: campaignMatch?.bestMatch?.indicatorType || '',
+      indicatorValue: campaignMatch?.bestMatch?.indicatorValue || '',
+      summary: 'Monitor profile never auto-restricts or auto-deletes uncorroborated messages; flagged for review.'
+    };
+  }
   const suspectedCampaign = campaignMatch?.bestMatch?.status === 'suspected_campaign';
-  if (risk?.strong_local_pattern === true || Number(risk?.confidence || 0) >= restrictThreshold || suspectedCampaign) {
-    if (autoRestrict && canBan && (risk?.strong_local_pattern === true || suspectedCampaign)) {
+  const strongRestrictOk = risk?.strong_local_pattern === true && Number(risk?.confidence || 0) >= restrictThreshold;
+  const strongDeleteOk = risk?.strong_local_pattern === true && Number(risk?.confidence || 0) >= actionThreshold;
+  if (strongRestrictOk || Number(risk?.confidence || 0) >= restrictThreshold || suspectedCampaign) {
+    if (autoRestrict && canBan && (strongRestrictOk || suspectedCampaign)) {
       return {
         ...base,
         action: 'restrict_and_review',
@@ -234,7 +259,7 @@ export function evaluateAutonomousEnforcement({
         summary: 'Suspected scam or single-root campaign restricted and queued for admin review.'
       };
     }
-    if (autoDelete && canDelete && (risk?.strong_local_pattern === true || Number(risk?.confidence || 0) >= actionThreshold || suspectedCampaign)) {
+    if (autoDelete && canDelete && (strongDeleteOk || Number(risk?.confidence || 0) >= actionThreshold || suspectedCampaign)) {
       return {
         ...base,
         action: 'delete_and_review',

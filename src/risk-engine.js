@@ -27,9 +27,9 @@ function hasDkgEvidence(dkgIntel = {}) {
 
 function hasStrongLocalPattern(analysis = {}) {
   const evidence = (analysis.evidence || []).join('\n');
-  if (/changed identity after joining|resembles configured admin|Investment-profit testimonial lure|High-confidence gambling bonus promotion|Crypto funds-recovery scam lure|Trading-bot\/forex solicitation lure|Explicit seed-phrase or private-key solicitation/i.test(evidence)) return true;
+  if (/changed identity after joining|resembles configured admin|Investment-profit testimonial lure|High-confidence gambling bonus promotion|Crypto funds-recovery scam lure|Trading-bot\/forex solicitation lure|Explicit seed-phrase or private-key solicitation|Explicit multilingual seed-phrase\/private-key solicitation|Multilingual scam offer with concrete delivery vector/i.test(evidence)) return true;
   if (/Active watchlist entry/i.test(evidence)) return true;
-  if (/Suspicious link or claim-link pattern/i.test(evidence) && /Crypto lure terms|Impersonation indicators|Suspicious request to move help\/support into DMs/i.test(evidence)) return true;
+  if (Number(analysis.confidence || 0) >= 60 && /Suspicious link or claim-link pattern/i.test(evidence) && /Crypto lure terms|Impersonation indicators|Suspicious request to move help\/support into DMs/i.test(evidence)) return true;
   return false;
 }
 
@@ -59,18 +59,20 @@ export function combineRisk({ analysis, dkgIntel, threshold = 85 }) {
     evidence.push(`DKG working-memory artifact:${event}`);
   }
 
-  const dkgBacked = hasDkgEvidence(dkgIntel);
-  const strongLocalPattern = hasStrongLocalPattern(analysis);
+  const isWarning = analysis.warning_context === true;
+  const dkgBacked = !isWarning && hasDkgEvidence(dkgIntel);
+  const strongLocalPattern = !isWarning && hasStrongLocalPattern(analysis);
   const localConfidence = analysis.confidence || 0;
   const cappedLocalConfidence = !dkgBacked && !strongLocalPattern && localConfidence >= 60 ? Math.min(localConfidence, 59) : localConfidence;
-  const confidence = Math.max(cappedLocalConfidence, dkgScore);
-  const highConfidence = confidence >= threshold;
+  const effectiveDkgScore = isWarning ? 0 : dkgScore;
+  const confidence = Math.max(cappedLocalConfidence, effectiveDkgScore);
+  const highConfidence = !isWarning && confidence >= threshold;
   return {
-    is_scam: highConfidence || Boolean((dkgBacked || strongLocalPattern) && analysis.is_scam),
+    is_scam: !isWarning && (highConfidence || Boolean((dkgBacked || strongLocalPattern) && analysis.is_scam)),
     confidence,
     local_confidence: cappedLocalConfidence,
     raw_local_confidence: localConfidence,
-    dkg_confidence: dkgScore,
+    dkg_confidence: effectiveDkgScore,
     scam_type: analysis.scam_type || 'unknown',
     evidence,
     recommended_action: highConfidence ? 'admin_review' : analysis.recommended_action,

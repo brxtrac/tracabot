@@ -8,6 +8,8 @@
  * back into a risk object without ever inventing concrete signals.
  */
 
+import { buildSafeDomainSet, isSafeHostname, normalizeExactHostname } from './campaign-detector.js';
+
 export const SCAM_REASONER_VERSION = 'tracabot-fallback-scam-reasoner-v1';
 
 const MAX_SCRUB_LENGTH = 800;
@@ -83,15 +85,19 @@ export function scrubTextForLlm(text = '') {
   return out;
 }
 
-export function extractStructuralSuspicion({ text = '', message = {}, risk = {}, campaignMatch = null, indicators = null } = {}) {
+export function extractStructuralSuspicion({ text = '', message = {}, risk = {}, campaignMatch = null, indicators = null, safeDomains = [] } = {}) {
   const safeText = toText(text);
   const msg = asObject(message);
   const r = asObject(risk);
   const ind = asObject(indicators);
   const camp = campaignMatch && typeof campaignMatch === 'object' ? campaignMatch : null;
+  const safeSet = buildSafeDomainSet(safeDomains);
+  const nonSafeRiskDomains = asArray(r.domains)
+    .map((host) => normalizeExactHostname(host))
+    .filter((host) => host && !isSafeHostname(host, safeSet));
 
   const hasNonSafeDomain =
-    (ind.domains?.length || 0) > 0 || (ind.exactHostnames?.length || 0) > 0 || (r.domains?.length || 0) > 0;
+    (ind.domains?.length || 0) > 0 || (ind.exactHostnames?.length || 0) > 0 || nonSafeRiskDomains.length > 0;
   const hasTelegramTarget =
     (ind.telegramTargets?.length || 0) > 0 ||
     (ind.telegramTargetRefs?.length || 0) > 0 ||
@@ -107,7 +113,7 @@ export function extractStructuralSuspicion({ text = '', message = {}, risk = {},
   const hasMediaCaption = Boolean((msg.photo || msg.document) && toText(msg.caption).trim().length >= 15);
   const isForwardedPromo = Boolean(
     (msg.forward_from || msg.forward_from_chat || msg.forward_sender_name) &&
-      (hasNonSafeDomain || hasTelegramTarget || hasWallet || hasAtMention)
+      (hasNonSafeDomain || hasTelegramTarget || hasWallet || hasHiddenTextLink)
   );
   const hasNonLatin = NON_LATIN_RE.test(safeText);
 
@@ -256,22 +262,24 @@ export function buildSanitizedSwmContextSummary({ swmSummary = null, campaignMat
 
 export function parseLlmScamVerdict(rawText = '') {
   const raw = toText(rawText).replace(/```(?:json)?/gi, ' ').replace(/```/g, ' ');
-  const start = raw.indexOf('{');
-  if (start === -1) return null;
-
   let parsed = null;
-  for (let end = start + 1; end < raw.length; end += 1) {
-    if (raw[end] !== '}') continue;
-    try {
-      parsed = JSON.parse(raw.slice(start, end + 1));
-      break;
-    } catch {
-      // Keep scanning for the first parsable JSON object.
+  for (let start = raw.indexOf('{'); start !== -1; start = raw.indexOf('{', start + 1)) {
+    for (let end = start + 1; end < raw.length; end += 1) {
+      if (raw[end] !== '}') continue;
+      try {
+        const candidate = JSON.parse(raw.slice(start, end + 1));
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate) && typeof candidate.is_scam === 'boolean') {
+          parsed = candidate;
+          break;
+        }
+      } catch {
+        // Keep scanning for the first parsable verdict JSON object.
+      }
     }
+    if (parsed) break;
   }
 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  if (typeof parsed.is_scam !== 'boolean') return null;
+  if (!parsed) return null;
 
   const confidence = Number(parsed.confidence);
   if (!Number.isFinite(confidence)) return null;
@@ -437,7 +445,7 @@ export function mergeLlmFallbackVerdict({ risk = {}, llmOutcome = null, config =
       ...base,
       llm_fallback_used: true,
       llm_corroborated: false,
-      llm_is_scam: true,
+      llm_is_scam: false,
       llm_confidence: verdict.confidence,
       llm_english_summary: verdict.english_summary,
       llm_reasoning: verdict.reasoning,
@@ -453,7 +461,7 @@ export function mergeLlmFallbackVerdict({ risk = {}, llmOutcome = null, config =
   const evidence = asArray(base.evidence);
 
   if (!corroborated) {
-    const capped = Math.min(Math.max(Number(base.confidence || 0), verdict.confidence), 84);
+    const capped = Math.max(Number(base.confidence || 0), Math.min(verdict.confidence, 84));
     return {
       ...base,
       is_scam: Boolean(base.is_scam),

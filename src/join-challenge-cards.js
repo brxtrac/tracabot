@@ -176,17 +176,26 @@ export function formatJoinCardText(card = {}) {
     if (safe.memoryId) lines.push(`ID: ${safe.memoryId}`);
   }
   if (kind === 'spot-the-scam' && Array.isArray(safe.choices)) {
-    lines.push(`Signal: ${safe.signal ?? 'Unknown'}`, `Use: ${safe.use ?? USE_TEXT}`, `A) ${safe.choices[0]?.text ?? ''}`, `B) ${safe.choices[1]?.text ?? ''}`, `C) ${safe.choices[2]?.text ?? ''}`, '', safe.question ?? SPOT_QUESTION);
+    const choiceLines = safe.choices.map((choice, idx) => `${String.fromCharCode(65 + idx)}) ${choice?.text ?? ''}`);
+    lines.push(`Signal: ${safe.signal ?? 'Unknown'}`, `Use: ${safe.use ?? USE_TEXT}`, ...choiceLines, '', safe.question ?? SPOT_QUESTION);
   } else {
     const idLine = safe.memoryId ? `ID: ${safe.memoryId}` : '';
     if (idLine && safe.field !== 'ID' && !lines.includes(idLine)) lines.push(idLine);
-    lines.push(`${safe.field ?? 'Signal'}: ${safe.value ?? safe.signal ?? 'Unknown'}`, `Signal: ${safe.signal ?? 'Unknown'}`, `Alert: ${safe.alert ?? 'Treat unsolicited requests with caution.'}`, `Use: ${safe.use ?? USE_TEXT}`, '', safe.question ?? MEMORY_QUESTION);
+    const fieldLabel = safe.field ?? 'Signal';
+    const primaryValue = safe.value ?? safe.signal ?? 'Unknown';
+    lines.push(`${fieldLabel}: ${primaryValue}`);
+    if (fieldLabel !== 'Signal' || !safe.signal || primaryValue !== safe.signal) {
+      lines.push(`Signal: ${safe.signal ?? 'Unknown'}`);
+    }
+    lines.push(`Alert: ${safe.alert ?? 'Treat unsolicited requests with caution.'}`, `Use: ${safe.use ?? USE_TEXT}`, '', safe.question ?? MEMORY_QUESTION);
   }
   return lines.join('\n');
 }
 
 function safeText(value, pattern, limit = 80) {
-  return typeof value === 'string' && pattern.test(value) ? value.trim().slice(0, limit) : undefined;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return pattern.test(trimmed) ? trimmed.slice(0, limit) : undefined;
 }
 
 function normalizeInput(record = {}) {
@@ -230,11 +239,13 @@ function sanitizeRecord(record = {}) {
 export function createLiveJoinCardProvider({ dkg = null, store = null, config = null, staticFallback = STATIC_MEMORY_CARD_CHALLENGES, cacheTtlMs = 300_000 } = {}) {
   let liveCards = [];
   let lastRefreshAt = 0;
+  let inflight = null;
   function buildCards(records) {
     const cards = [];
     for (let index = 0; index < records.length && cards.length < 16; index += 1) {
       try {
         const safe = sanitizeRecord(normalizeInput(records[index]));
+        if (!safe.ual && !safe.publicId && !safe.scamType && !safe.scam_type && !(safe.patterns?.length)) continue;
         cards.push(buildLiveMemoryCardFromRecord(safe, cards.length));
         if (cards.length < 16) cards.push(buildSpotTheScamCardFromRecord(safe, cards.length));
       } catch {
@@ -243,10 +254,11 @@ export function createLiveJoinCardProvider({ dkg = null, store = null, config = 
     }
     return cards;
   }
-  async function refresh({ force = false } = {}) {
+  async function doRefresh({ force = false } = {}) {
     const now = Date.now();
     if (!force && lastRefreshAt > 0 && now - lastRefreshAt < cacheTtlMs) return liveCards;
     const records = [];
+    let remoteFailed = false;
     const readsEnabled = config?.dkgReads !== false && dkg?.config?.dkgReads !== false;
     try {
       if (readsEnabled && dkg?.queryPublicCampaigns) {
@@ -255,31 +267,55 @@ export function createLiveJoinCardProvider({ dkg = null, store = null, config = 
         for (const item of list) if (item && typeof item === 'object' && !Array.isArray(item)) records.push(item);
       }
     } catch {
-      // remote DKG reads are best-effort
+      remoteFailed = true;
     }
     try {
       const all = typeof store?.all === 'function' ? store.all() : [];
       const list = Array.isArray(all) ? all : all instanceof Map ? Array.from(all.values()) : [];
-      for (const record of list) {
+      const overturnedIds = new Set();
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.event_type === 'review_overturned' || (item.event_type === 'appeal_resolved' && item.payload?.decision === 'overturn')) {
+          const refId = item.payload?.target_event_id || item.payload?.ban_event_id;
+          if (refId) overturnedIds.add(String(refId));
+        }
+      }
+      for (let idx = list.length - 1; idx >= 0; idx -= 1) {
+        const record = list[idx];
         if (!record || typeof record !== 'object') continue;
         const kind = record.event_type ?? record.type ?? record.eventType;
         if (!JOIN_TYPES.has(kind)) continue;
         const event = record.event && typeof record.event === 'object' ? record.event : record;
         const payload = event.payload && typeof event.payload === 'object' ? event.payload : {};
+        if (payload.test_mode === true || payload.retracted === true || payload.provenance === 'automatic_evidence_policy') continue;
+        if (event.id && overturnedIds.has(String(event.id))) continue;
         const dkgMeta = event.dkg && typeof event.dkg === 'object' ? event.dkg : {};
         const scamType = payload.scamType ?? payload.scam_type ?? record.scamType ?? record.scam_type;
         const meaningfulType = typeof scamType === 'string' && !['unknown', 'other', 'admin_action', 'benign_conversation_flow'].includes(scamType);
         if (!dkgMeta.ual && !meaningfulType) continue;
         records.push({ ual: dkgMeta.ual ?? null, publicId: dkgMeta.publicId ?? payload.publicId ?? null, scamType, scam_type: payload.scam_type ?? record.scam_type, patterns: payload.patterns ?? record.patterns, confidence: payload.confidence ?? record.confidence, communityCount: payload.communityCount ?? record.communityCount, eventCount: payload.eventCount ?? record.eventCount });
+        if (records.length >= 24) break;
       }
     } catch {
       // local store reads are best-effort
+    }
+    if (remoteFailed && records.length === 0 && liveCards.length > 0) {
+      lastRefreshAt = now - cacheTtlMs + Math.min(cacheTtlMs, 15_000);
+      return liveCards;
     }
     let cards = [];
     try { cards = buildCards(records); } catch { cards = []; }
     liveCards = Array.isArray(cards) ? cards : [];
     lastRefreshAt = now;
     return liveCards;
+  }
+  async function refresh(options = {}) {
+    if (inflight && !options?.force) return inflight;
+    const promise = doRefresh(options).finally(() => {
+      if (inflight === promise) inflight = null;
+    });
+    inflight = promise;
+    return promise;
   }
   function selectCard({ allowLive = true } = {}) {
     const fallback = Array.isArray(staticFallback) && staticFallback.length > 0 ? staticFallback : STATIC_MEMORY_CARD_CHALLENGES;

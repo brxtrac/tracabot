@@ -104,7 +104,7 @@ test('detectCampaignClusters confirms multi-account local waves across domains, 
   const tg = tgClusters.find((c) => c.indicatorType === 'tg_target');
   assert.ok(tg);
   assert.equal(tg.status, 'confirmed_campaign');
-  assert.equal(tg.publicCampaignKey, publicTelegramTargetRef('tg_target:t.me/+SecretInvite99'));
+  assert.equal(tg.publicCampaignKey, publicTelegramTargetRef('t.me/+SecretInvite99'));
 
   const templateClusters = detectCampaignClusters({
     now: NOW,

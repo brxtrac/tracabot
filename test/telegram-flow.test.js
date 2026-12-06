@@ -1613,7 +1613,7 @@ test('polling requests chat member updates for joins', async () => {
   const { bot, calls } = makeBot({ canBan: true });
   await bot.pollOnce();
   const poll = calls.find((call) => call.method === 'getUpdates');
-  assert.deepEqual(poll.payload.allowed_updates, ['message', 'channel_post', 'callback_query', 'chat_member', 'my_chat_member']);
+  assert.deepEqual(poll.payload.allowed_updates, ['message', 'edited_message', 'channel_post', 'edited_channel_post', 'callback_query', 'chat_member', 'my_chat_member']);
 });
 
 test('polling HTTP timeout exceeds Telegram long poll with minimum timeout config', async () => {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 const KEYCAP_MARKS = /[\uFE0F\u20E3]/g;
-const ZERO_WIDTH_MARKS = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g;
+const ZERO_WIDTH_MARKS = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0E\uFEFF]/g;
 const CONFUSABLE_CHAR_MAP = Object.freeze({
   а: 'a', А: 'A', е: 'e', Е: 'E', о: 'o', О: 'O', р: 'p', Р: 'P',
   с: 'c', С: 'C', х: 'x', Х: 'X', у: 'y', У: 'Y', і: 'i', І: 'I',
@@ -13,7 +13,7 @@ const GAMBLING_CONTEXT = /\b(?:casino|gambl(?:e|ing)|sportsbooks?|bet(?:s|ting)?
 const PROMOTIONAL_OFFER = /\b(?:bonuses?|free\s+(?:money|cash|credit)|giveaways?|new\s+(?:players?|users?|customers?)|sign[ -]?up|welcome\s+(?:offers?|bonuses?)|dropping\s+\$?\s*\d|claim\s+\$?\s*\d)\b/i;
 const PRESSURE_OR_PAYMENT = /\b(?:urgent|hurry|last chance|limited|now|expires?|instant(?:ly)?|get in|hit(?:s)?\s+(?:your\s+)?wallet|funds?\s+(?:hit|arrive|credit))\b/i;
 const PROMOTIONAL_ACTION = /\b(?:claim\s+(?:the\s+)?bonus|claim\s+\$?\s*\d|sign[ -]?up\s+now|join\s+now|get\s+in\s+now|funds?\s+(?:hit|arrive|credit)(?:s)?\s+(?:your\s+)?wallet|wallet\s+instant(?:ly)?)\b/i;
-const WARNING_CONTEXT = /\b(?:do not|don't|never)\s+(?:click|trust|send|share|pay|invest|connect|approve|claim|join|sign|visit|open|follow|use|enter|scan)\b|\b(?:admins?|mods?|moderators?|please|we)\s+warn\b|\b(?:warning|warned|beware|heads?\s*up|scam alert|scammers?\s+(?:are|is|will|may|have|say)|report(?:ed|ing)?\s+(?:this|these)|example of)\b/i;
+const WARNING_CONTEXT = /\b(?:do not|don't|never)\s+(?:click|trust|send|share|pay|invest|connect|approve|claim|join|sign|visit|open|follow|use|enter|scan)\b|\b(?:admins?|mods?|moderators?|please|we)\s+warn\b|\b(?:scam alert|scammers?\s+(?:are|is|will|may|have|say)|report(?:ed|ing)?\s+(?:this|these)|example of)\b|\b(?:warning|warned|beware|heads?\s*up)\b(?=.{0,80}\b(?:scam(?:mer)?s?|phish(?:ing)?|fraud|fake|impersonat|drainer|malicious|suspicious|do not|don't|never|avoid|watch out|not real|be careful)\b)|\b(?:scam(?:mer)?s?|phish(?:ing)?|fraud|fake|impersonat|drainer|malicious|suspicious|do not|don't|never|avoid|watch out|not real|be careful)\b.{0,80}\b(?:warning|warned|beware|heads?\s*up)\b/i;
 const QUOTED_CONTEXT = /(^|\n)\s*>|```|\b(?:they|scammers?)\s+(?:said|wrote|sent|asked)\b/i;
 const MULTILINGUAL_WARNING_CONTEXT = /мошенник|осторожно|не переходите|не отправляйте|не доверяйте|cuidado.{0,20}estafa|no conf[ií]en|no env[ií]en|attention.{0,20}arnaque|ne cliquez|ne partagez|诈骗|骗局|不要点击|不要相信|不要转账|تحذير|احتيال|لا تضغط|لا ترسل|dolandırıcı|dikkat.{0,20}tıklamayın/i;
 const NON_LATIN_SCRIPT = /[\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF\u0370-\u03FF]/;
@@ -185,14 +185,14 @@ export function extractScamPatterns(value = '') {
   const normalized = deobfuscateMixedScript(canonicalizeMessageText(value));
   const lower = normalized.toLowerCase();
   const patterns = [];
-  if (/airdrop|free\s+(?:usdt|eth|btc)|giveaway/.test(lower)) patterns.push('fake-airdrop');
-  if (/seed phrase|private key|verify wallet|connect wallet/.test(lower)) patterns.push('wallet-drain');
-  if (/seed phrase|recovery phrase|private key/.test(lower)) patterns.push('seed-phrase-theft');
-  if (/admin|support|moderator|official/.test(lower)) patterns.push('impersonation');
-  if (/institutional investment|investment partnership|\bvc\b|venture capital|serious investors?|serious partners?|collab(?:oration)?|partnership proposal/.test(lower)) {
+  if (/\b(?:airdrops?|free\s+(?:usdt|eth|btc)|giveaways?)\b/.test(lower)) patterns.push('fake-airdrop');
+  if (/\b(?:seed phrase|private key|verify\s+(?:your\s+)?wallet|connect\s+(?:your\s+)?wallet)\b/.test(lower)) patterns.push('wallet-drain');
+  if (/\b(?:seed phrase|recovery phrase|private key)\b/.test(lower)) patterns.push('seed-phrase-theft');
+  if (/\b(?:admins?|support|moderators?|official)\b/.test(lower)) patterns.push('impersonation');
+  if (/\b(?:institutional investment|investment partnership|vc|venture capital|serious investors?|serious partners?|collab(?:oration)?|partnership proposal)\b/.test(lower)) {
     patterns.push('investment-partnership-lure');
   }
-  if (/urgent|hurry|claim now|limited/.test(lower)) patterns.push('urgency-pressure');
+  if (/\b(?:urgent|urgently|hurry|claim now|limited)\b/.test(lower)) patterns.push('urgency-pressure');
   if (detectGamblingPromotion(normalized).matched) patterns.push('gambling-promotion');
   const tradingOrRecovery = detectTradingOrRecoveryScam(normalized);
   if (tradingOrRecovery.kind === 'crypto_recovery') patterns.push('crypto-recovery-scam');

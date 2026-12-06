@@ -50,7 +50,7 @@ const RFC_HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.
 const EVM_WALLET_RE = /\b0x[a-fA-F0-9]{40}\b/g;
 const BTC_WALLET_RE = /\b(?:bc1|[13])[a-zA-HJ-NP-Za-km-z]{25,62}\b/g;
 const TRON_WALLET_RE = /\bT[1-9A-HJ-NP-Za-km-z]{33}\b/g;
-const CODE_EXTENSION_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|json)$/i;
+const CODE_EXTENSION_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|txt|yaml|yml|toml|py|rs|go|java|cpp|cc|c|h|sh|css|html|xml|csv|log|lock|env|sql|sqlite|db|png|jpg|jpeg|gif|webp|svg|pdf|zip|tar|gz|wasm)$/i;
 const NUMERIC_ID_RE = /^\d{4,24}$/;
 const TEMPLATE_FP_RE = /^tpl_sha256:[a-f0-9]{12,64}$/;
 const TG_TARGET_REF_RE = /^tg_target_sha256:[a-f0-9]{12,64}$/;
@@ -163,7 +163,7 @@ export function normalizeExactHostname(value = '') {
   return ascii;
 }
 
-function buildSafeDomainSet(safeDomains = []) {
+export function buildSafeDomainSet(safeDomains = []) {
   const set = new Set(DEFAULT_SAFE_DOMAINS);
   for (const domain of safeDomains || []) {
     const normalized = normalizeExactHostname(domain);
@@ -172,7 +172,7 @@ function buildSafeDomainSet(safeDomains = []) {
   return set;
 }
 
-function isSafeHostname(hostname = '', safeSet = DEFAULT_SAFE_DOMAINS) {
+export function isSafeHostname(hostname = '', safeSet = DEFAULT_SAFE_DOMAINS) {
   if (!hostname) return true;
   if (safeSet.has(hostname)) return true;
   const withoutWww = hostname.replace(/^www\./, '');
@@ -239,9 +239,8 @@ function extractExactHostnamesFromText(text = '', safeSet = DEFAULT_SAFE_DOMAINS
     const normalized = normalizeExactHostname(host);
     if (normalized && !isSafeHostname(normalized, safeSet)) hosts.push(normalized);
   }
-  for (const match of source.matchAll(/\b((?:[a-z0-9-]+\.)+[a-z]{2,63})\b/gi)) {
-    const index = Number(match.index || 0);
-    if (index > 0 && source[index - 1] === '@') continue;
+  const bareSource = source.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, ' ');
+  for (const match of bareSource.matchAll(/\b((?:[a-z0-9-]+\.)+[a-z]{2,63})\b/gi)) {
     const rawHost = String(match[1] || '');
     if (CODE_EXTENSION_RE.test(rawHost)) continue;
     const normalized = normalizeExactHostname(rawHost);
@@ -294,10 +293,11 @@ export function extractCampaignIndicators({
   const promoSpamWithLink = /\b(?:buy now|limited time|promo(?:tion)?|discount code|free spins|casino|betting|bet now|referral code|bonus|giveaway|claim now|dm me|join (?:my|our|this) (?:channel|group))\b/i.test(normalizedText)
     && (exactHostnames.length > 0 || telegramTargets.length > 0 || wallets.length > 0);
 
+  const substantivePatterns = patterns.filter((p) => !['impersonation', 'urgency-pressure'].includes(p));
   const hasScamContent = !warningContext && Boolean(
     risk.is_scam
     || Number(risk.confidence || 0) >= 40
-    || patterns.length > 0
+    || substantivePatterns.length > 0
     || promoSpamWithLink
   );
 
@@ -354,7 +354,7 @@ function keyMeta(campaignKey = '') {
 
 function publicKeyForCluster(campaignKey = '') {
   const { indicatorType, indicatorValue } = keyMeta(campaignKey);
-  if (indicatorType === 'tg_target') return publicTelegramTargetRef(campaignKey);
+  if (indicatorType === 'tg_target') return publicTelegramTargetRef(indicatorValue);
   if (indicatorType === 'tg_target_ref') return indicatorValue;
   if (indicatorType === 'ban_history_alias') return `alias_sha256:${sha256(`tracabot:ban-alias:v1\0${indicatorValue}`).slice(0, 24)}`;
   if (indicatorType === 'template' || indicatorType === 'text') return publicCampaignKey(campaignKey);
@@ -491,6 +491,8 @@ export function extractLearnedBanHistoryAliases(events = [], {
     if (!event?.id || !event.event_type) continue;
     const p = event.payload || {};
     if (p.test_mode === true || p.source === 'test-command-loop') continue;
+    if (p.provenance === 'automatic_evidence_policy') continue;
+    if (p.llm_fallback_used === true && p.llm_corroborated !== true) continue;
     if (eventLineageIds(event).some((id) => retracted.has(id))) continue;
     const ts = eventMs(p.occurred_at || event.timestamp);
     if (ts && now - ts > windowMs) continue;
@@ -566,6 +568,8 @@ export function detectCampaignClusters({
     if (['fraud_campaign', 'autonomous_campaign_detected'].includes(event.event_type)) continue;
     const p = event.payload || {};
     if (p.test_mode === true || p.source === 'test-command-loop') continue;
+    if (p.provenance === 'automatic_evidence_policy') continue;
+    if (p.llm_fallback_used === true && p.llm_corroborated !== true) continue;
     const lineage = eventLineageIds(event);
     if (lineage.some((id) => retracted.has(id))) continue;
     const isBanHistoryEvent = event.event_type === 'ban_executed' || event.event_type === 'review_upheld';
@@ -642,13 +646,8 @@ export function detectCampaignClusters({
             telegram_targets: ctxInd.telegram_targets || []
           };
           textSource = '';
-        } else if (p.admin_verified === true) {
-          eligible = true;
-          corroborated = false;
-          sourceRisk = {};
-          textSource = '';
         }
-        countsAsBanHistoryActor = p.admin_verified === true || ctxHasIndicators;
+        countsAsBanHistoryActor = ctxHasIndicators;
       } else if (p.warning_context !== true) {
         eligible = true;
         corroborated = true;
@@ -750,7 +749,8 @@ export function detectCampaignClusters({
     if (!msg) continue;
     const userId = numericId(msg.user_id ?? msg.userId ?? msg.from?.id);
     if (!userId || msg.from?.is_bot === true) continue;
-    const ts = msg.message_date ? Number(msg.message_date) * 1000 : eventMs(msg.observed_at || msg.timestamp);
+    const rawDate = Number(msg.message_date);
+    const ts = rawDate ? (rawDate > 1e12 ? rawDate : rawDate * 1000) : eventMs(msg.observed_at || msg.timestamp);
     if (ts && now - ts > waveWindowMs) continue;
     const text = [msg.text, msg.caption].filter(Boolean).join('\n').trim();
     if (!text) continue;
@@ -767,7 +767,7 @@ export function detectCampaignClusters({
     const messageId = Number(msg.message_id ?? msg.messageId ?? 0) || 0;
     for (const key of indicators.campaignKeys.filter((k) => !k.startsWith('ban_history_alias:'))) {
       addSignalToBucket(buckets, key, {
-        rootKey: `wave:${chatId}:${userId}:${messageId || ts || sha256(text).slice(0, 12)}`,
+        rootKey: `wave:${sha256(`${chatId}:${userId}:${messageId || ts || text}`).slice(0, 20)}`,
         actorId: userId,
         countsAsWaveActor: true,
         countsAsBanHistoryActor: false,

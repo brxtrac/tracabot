@@ -58,11 +58,11 @@ function normalizeHandle(value = '') {
 function adminImpersonationMatches(user = {}) {
   const handles = [user.username, user.first_name, [user.first_name, user.last_name].filter(Boolean).join(' ')]
     .map(normalizeHandle)
-    .filter(Boolean);
+    .filter((handle) => handle.length >= 4);
   if (!handles.length) return [];
   return (user.adminUsernames || [])
     .map(normalizeHandle)
-    .filter((admin) => admin && handles.some((handle) => handle !== admin && (handle.includes(admin) || admin.includes(handle))));
+    .filter((admin) => admin.length >= 4 && handles.some((handle) => handle !== admin && (handle.includes(admin) || admin.includes(handle))));
 }
 
 export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
@@ -74,8 +74,8 @@ export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
   const lures = warningContext ? [] : matchesAny(normalizedText, CRYPTO_LURES);
   const walletLures = warningContext ? [] : WALLET_LURE_PATTERNS.filter((pattern) => pattern.test(normalizedText));
   const userIdentityText = deobfuscateMixedScript(`${user.username || ''} ${user.first_name || ''}`);
-  const impersonation = warningContext ? [] : matchesAny(normalizedText, IMPERSONATION);
-  const identityImpersonation = matchesAny(userIdentityText, IMPERSONATION);
+  const impersonation = warningContext ? [] : matchesWholeTerm(normalizedText, IMPERSONATION);
+  const identityImpersonation = matchesWholeTerm(userIdentityText, IMPERSONATION);
   const links = warningContext ? [] : LINK_PATTERNS.filter((pattern) => pattern.test(normalizedText));
   const investmentTestimonials = warningContext ? [] : INVESTMENT_TESTIMONIAL_PATTERNS.filter((pattern) => pattern.test(normalizedText));
   const partnershipLures = warningContext ? [] : PARTNERSHIP_LURE_PATTERNS.filter((pattern) => pattern.test(normalizedText));
@@ -182,9 +182,11 @@ export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
           ? 'impersonation'
           : lures.length || walletLures.length
             ? 'giveaway'
-            : links.length
-              ? 'phishing'
-              : multilingualOffer.kind || 'other';
+            : multilingualOffer.kind
+              ? multilingualOffer.kind
+              : links.length
+                ? 'phishing'
+                : 'other';
   const isScam = confidence >= 70;
   const recommendedAction = confidence >= 90 ? 'ban' : confidence >= 70 ? 'warn' : 'ignore';
   const templateFingerprint = !warningContext && (score >= 40 || multilingualOffer.matched) ? scamTemplateFingerprint(normalizedText) : '';
