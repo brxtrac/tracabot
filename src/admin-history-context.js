@@ -387,7 +387,7 @@ export function queryUserModerationHistory(events = [], options = {}) {
 }
 
 export function buildCoAdminContextPacket(input = {}) {
-  const { events = [], chatId = '', chatTitle = '', isAdmin = false, settings = {}, capabilities = null, llmStatus = null, memorySummary = null, now = Date.now() } = input || {};
+  const { events = [], chatId = '', chatTitle = '', isAdmin = false, settings = {}, capabilities = null, llmStatus = null, memorySummary = null, bannedWords = null, now = Date.now() } = input || {};
   const all = Array.isArray(events) ? events : [];
   const scoped = all.filter((event) => inChat(event, chatId) && event?.payload?.provenance !== 'automatic_evidence_policy');
   const clock = num(now, Date.now());
@@ -409,6 +409,12 @@ export function buildCoAdminContextPacket(input = {}) {
   if (isAdmin) {
     packet.recentBanHighlights = queryBanHistory(all, { chatId, days: 7, limit: 3, now: clock }).items;
     packet.activeMuteHighlights = queryMuteHistory(all, { chatId, activeOnly: true, limit: 3, now: clock }).items;
+    if (bannedWords && typeof bannedWords === 'object') {
+      packet.bannedWords = {
+        chat: (Array.isArray(bannedWords.chat) ? bannedWords.chat : []).slice(0, 30).map((r) => r?.phrase || String(r)),
+        global: (Array.isArray(bannedWords.global) ? bannedWords.global : []).slice(0, 30).map((r) => r?.phrase || String(r)),
+      };
+    }
   }
   return packet;
 }

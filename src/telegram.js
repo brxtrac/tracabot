@@ -82,6 +82,13 @@ import {
   createPendingFollowupStore,
   runCoAdminTurn
 } from './ai-admin-agent.js';
+import {
+  BANNED_WORD_EVENT_TYPES,
+  computeEffectiveBannedWords,
+  isBannedWordDirectiveText,
+  matchBannedWord,
+  validateAndApplyBannedWordAction
+} from './banned-words.js';
 
 export const CAMPAIGN_POLICIES = Object.freeze([
   Object.freeze({
@@ -2769,6 +2776,7 @@ export class TelegramShieldBot {
     const policy = this.chatPolicyProfile(chatId);
     const autoDeleteOn = this.config.autonomousAutoDelete !== false && this.config.autoDelete !== false;
     const memory = this.banHistoryMemorySummary();
+    const bannedRules = this.effectiveBannedWords(chatId);
     return [
       '⚙️ Tracabot settings',
       '',
@@ -2779,6 +2787,7 @@ export class TelegramShieldBot {
       `🎚️ Protection profile: ${policy}`,
       `🛡️ Autonomous campaign auto-ban: ${this.autonomousStateLabel(chatId)}`,
       `🧹 Autonomous auto-delete: ${autoDeleteOn ? '✅ on' : '⚪ off'}`,
+      `🚫 Ban-on-sight phrases: ${bannedRules.all.length} (${bannedRules.chat.length} chat · ${bannedRules.global.length} global)`,
       `🧬 Campaign memory: ${memory.localAdminBanCount} admin ban(s) · ${memory.confirmedCampaignCount} learned campaign(s) (+ SWM)`,
       '',
       'Tap a toggle below to switch the setting for this chat.'
@@ -3546,6 +3555,156 @@ export class TelegramShieldBot {
     }, { writeDkg: sharing.allowed });
   }
 
+  effectiveBannedWords(chatId = '') {
+    return computeEffectiveBannedWords(eventsByTypes(this.store, BANNED_WORD_EVENT_TYPES), {
+      chatId,
+      configBannedWords: this.config.bannedWords || []
+    });
+  }
+
+  matchActiveBannedWord(chatId = '', text = '') {
+    return matchBannedWord(text, this.effectiveBannedWords(chatId).all);
+  }
+
+  async enforceBannedWordMatch(message = {}, user = {}, fullText = '', policy = {}) {
+    const chatId = message.chat?.id;
+    if (!chatId || (!PUBLIC_CHAT_TYPES.has(message.chat?.type || '') && Number(chatId) >= 0)) return false;
+    if (!user?.id || user.is_bot === true) return false;
+    if (message.sender_chat && sameChat(message.sender_chat.id, chatId)) return false;
+    if (this.isBotOwner(user) || this.isConfiguredAdmin(user)) return false;
+    const matchedRule = this.matchActiveBannedWord(chatId, fullText);
+    if (!matchedRule) return false;
+
+    let targetIsAdmin = false;
+    let adminLookupOk = true;
+    try {
+      targetIsAdmin = await this.isTelegramChatAdmin(chatId, user.id, { throwOnFailure: true, requireLiveLookup: true });
+    } catch {
+      adminLookupOk = false;
+    }
+    if (targetIsAdmin || !adminLookupOk) {
+      await this.record('risk_action_suppressed', message, {
+        target: user,
+        target_key: targetKey(user),
+        scam_type: 'banned_word',
+        matched_banned_word: matchedRule.phrase,
+        matched_banned_word_scope: matchedRule.scope,
+        suppression_reason: adminLookupOk ? 'protected_admin' : 'admin_lookup_failed',
+        local_only: true,
+        evidence: [
+          `Matched admin ban-on-sight phrase (${matchedRule.scope}): ${matchedRule.phrase}`,
+          adminLookupOk ? 'Auto-ban suppressed for Telegram chat admin' : 'Auto-ban suppressed after Telegram admin lookup failure'
+        ]
+      }, { writeDkg: false, idempotencyKey: `banned-word-suppressed:${chatId}:${message.message_id || ''}:${user.id}` });
+      return true;
+    }
+
+    const paused = this.joinAutoRemovalPaused(chatId);
+    if (policy?.profile === 'monitor' || paused || !await this.hasBanRights(chatId)) {
+      const reasonCode = policy?.profile === 'monitor'
+        ? 'monitor_profile'
+        : paused
+          ? 'autonomous_enforcement_paused'
+          : 'missing_ban_rights';
+      await this.record('risk_review_needed', message, {
+        target: user,
+        target_key: targetKey(user),
+        is_scam: true,
+        confidence: 95,
+        local_confidence: 95,
+        raw_local_confidence: 95,
+        dkg_confidence: 0,
+        scam_type: 'banned_word',
+        recommended_action: 'admin_review',
+        matched_banned_word: matchedRule.phrase,
+        matched_banned_word_scope: matchedRule.scope,
+        suppression_reason: reasonCode,
+        local_only: true,
+        evidence: [
+          `Matched admin ban-on-sight phrase (${matchedRule.scope}): ${matchedRule.phrase}`,
+          `Auto-ban skipped (${reasonCode}); queued for admin review`
+        ]
+      }, { writeDkg: false, idempotencyKey: `banned-word-review:${chatId}:${message.message_id || ''}:${user.id}` });
+      return true;
+    }
+
+    const effectPrefix = `banned-word:${chatId}:${message.message_id || Date.now()}:${user.id}`;
+    let enforcement;
+    try {
+      enforcement = await this.enforceConfirmedScam(
+        chatId,
+        user,
+        [message.message_id].filter(Boolean),
+        effectPrefix,
+        {
+          autonomousEnforcement: true,
+          deleteMessages: this.config.autonomousAutoDelete !== false && this.config.autoDelete !== false
+        }
+      );
+    } catch (error) {
+      enforcement = {
+        banned: false,
+        reason: error instanceof Error ? error.message : 'ban_api_failed',
+        attempted: 0,
+        deleted: 0,
+        failed: 0
+      };
+    }
+
+    if (!enforcement?.banned) {
+      await this.record('risk_action_suppressed', message, {
+        target: user,
+        target_key: targetKey(user),
+        is_scam: true,
+        confidence: 95,
+        scam_type: 'banned_word',
+        matched_banned_word: matchedRule.phrase,
+        matched_banned_word_scope: matchedRule.scope,
+        suppression_reason: enforcement?.reason || 'ban_suppressed',
+        local_only: true,
+        evidence: [
+          `Matched admin ban-on-sight phrase (${matchedRule.scope}): ${matchedRule.phrase}`,
+          `Ban suppressed: ${enforcement?.reason || 'unknown'}`
+        ]
+      }, { writeDkg: false, idempotencyKey: `${effectPrefix}:suppressed` });
+      return true;
+    }
+
+    await this.recordBanEvidenceInBackground(
+      message,
+      user,
+      {
+        is_scam: true,
+        confidence: 95,
+        local_confidence: 95,
+        raw_local_confidence: 95,
+        dkg_confidence: 0,
+        scam_type: 'banned_word',
+        recommended_action: 'ban',
+        autonomous_enforcement: true,
+        matched_banned_word: matchedRule.phrase,
+        matched_banned_word_scope: matchedRule.scope,
+        evidence: [`Matched admin ban-on-sight phrase (${matchedRule.scope}): ${matchedRule.phrase}`]
+      },
+      `matched admin ban-on-sight phrase: ${matchedRule.phrase}`,
+      {
+        source: 'banned_word_auto_ban',
+        adminVerified: false,
+        repliedMessageId: message.message_id || '',
+        repliedMessageDeleted: Boolean(enforcement.deleted > 0),
+        deletedMessageCount: enforcement.deleted || 0,
+        deleteAttemptCount: enforcement.attempted || 0,
+        idempotencyKey: `${effectPrefix}:ban`
+      }
+    );
+    await this.send(
+      chatId,
+      `🔨 TRACaBot removed ${plainUserLabel(user)} — matched an admin ban-on-sight phrase. Admins can review or reverse in /controls.`
+    ).catch(() => null);
+    this.store.incrementMetric?.('banned_word_auto_bans');
+    return true;
+  }
+
   shouldSendConversation(message, target, risk, explicit = false) {
     if (!this.chatConversationalEnabled(message?.chat?.id)) return false;
     if (!this.isDirectlyAddressed(message)) return false;
@@ -3562,11 +3721,16 @@ export class TelegramShieldBot {
     if (!reply?.from) return false;
     if (reply.from.is_bot !== true) return false;
     const uname = (reply.from.username || '').toLowerCase();
-    return uname === 'tracabot' || uname === 'tracethembot' || (this.botId && reply.from.id === this.botId);
+    const ownBot = normalizeBotUsername(this.ownBotUsername()).toLowerCase();
+    return uname === 'tracabot' || uname === 'tracethembot' || (ownBot && uname === ownBot) || (this.botId && reply.from.id === this.botId);
   }
 
   isDirectlyAddressed(message) {
-    return /@(?:tracabot|tracethembot)\b/i.test(messageText(message)) || this.isReplyToBot(message);
+    const ownBot = normalizeBotUsername(this.ownBotUsername());
+    const mentionRe = ownBot
+      ? new RegExp(`@(?:tracabot|tracethembot|${escapeRegExp(ownBot)})\\b`, 'i')
+      : /@(?:tracabot|tracethembot)\b/i;
+    return mentionRe.test(messageText(message)) || this.isReplyToBot(message);
   }
 
   isBareBotMention(message = {}) {
@@ -3587,11 +3751,18 @@ export class TelegramShieldBot {
 
   shouldHandleNaturalLanguage(message) {
     if (!this.chatConversationalEnabled(message?.chat?.id)) return false;
-    return this.isDirectlyAddressed(message) || this.isRecentBotNearReply(message);
+    if (this.isDirectlyAddressed(message) || this.isRecentBotNearReply(message)) return true;
+    if (message?.from?.is_bot !== true && !String(message?.text || '').startsWith('/')) {
+      return this.pendingAdminFollowups.hasActive(this.conversationThreadKey(message));
+    }
+    return false;
   }
 
-  naturalLanguageRateLimited(message = {}) {
-    const seconds = Number(this.config.conversationRateLimitSeconds || 0);
+  naturalLanguageRateLimited(message = {}, { trusted = false, hasPendingFollowup = false } = {}) {
+    if (hasPendingFollowup) return false;
+    const configured = Number(this.config.conversationRateLimitSeconds || 0);
+    if (configured <= 0) return false;
+    const seconds = trusted ? Math.min(configured, 2) : configured;
     if (seconds <= 0) return false;
     const key = this.conversationThreadKey(message);
     const last = this.naturalLanguageLastReply.get(key) || 0;
@@ -3604,7 +3775,7 @@ export class TelegramShieldBot {
     const chatId = message.chat.id;
     const hasPendingFollowup = Boolean(options?.hasPendingFollowup);
     const isCoAdminIntent = Boolean(options?.isCoAdminIntent);
-    const simpleShortcut = !hasPendingFollowup && !isAdminSettingCommandText(text) && !isHistoryQueryText(text);
+    const simpleShortcut = !hasPendingFollowup && !isAdminSettingCommandText(text) && !isHistoryQueryText(text) && !isBannedWordDirectiveText(text);
     if (SECRET_EXFIL_RE.test(text)) {
       await this.sendEphemeral(chatId, 'I do not share private details.', replyOptions);
       return true;
@@ -3665,7 +3836,7 @@ export class TelegramShieldBot {
     const text = rawText.replace(mentionRe, ' ').trim();
     const threadKey = this.conversationThreadKey(message);
     const pendingFollowup = this.pendingAdminFollowups.get(threadKey);
-    const isCoAdminIntent = Boolean(pendingFollowup) || isAdminSettingCommandText(text) || isHistoryQueryText(text);
+    const isCoAdminIntent = Boolean(pendingFollowup) || isAdminSettingCommandText(text) || isHistoryQueryText(text) || isBannedWordDirectiveText(text);
     const safetyLike = isSafetyQuestion(message) || /\b(?:safe|unsafe|legit(?:imate)?|real|fake|scam(?:mer|ming)?|fraud(?:ster)?|risky?|trusted|trustworthy|blacklisted|flagged|suspicious|sus|dangerous|malicious)\b/i.test(rawText);
     if (safetyLike && !isCoAdminIntent) return false;
     if (!directPrivateAdmin && !this.shouldHandleNaturalLanguage(message)) return false;
@@ -3674,15 +3845,18 @@ export class TelegramShieldBot {
     const trusted = message.chat?.type === 'private'
       ? (this.isConfiguredAdmin(actor) || this.isBotOwner(actor))
       : await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
+    if (!trusted && !directPrivateAdmin && PUBLIC_CHAT_TYPES.has(message.chat?.type || '') && this.matchActiveBannedWord(message.chat.id, rawText)) {
+      return false;
+    }
     const replyOptions = { reply_to_message_id: message.message_id };
 
     if (await this.handleDeterministicNaturalLanguage(lower, message, trusted, replyOptions, { hasPendingFollowup: Boolean(pendingFollowup), isCoAdminIntent })) {
       return true;
     }
 
-    // Let the LLM co-admin agent handle direct addresses, settings mutations, grounded history Q&A, and multi-turn clarifications
-    if (directPrivateAdmin || this.isDirectlyAddressed(message) || this.isRecentBotNearReply(message)) {
-      if (this.naturalLanguageRateLimited(message)) {
+    // Let the LLM co-admin agent handle direct addresses, settings mutations, banned-word directives, grounded history Q&A, and multi-turn clarifications
+    if (directPrivateAdmin || Boolean(pendingFollowup) || this.isDirectlyAddressed(message) || this.isRecentBotNearReply(message)) {
+      if (this.naturalLanguageRateLimited(message, { trusted, hasPendingFollowup: Boolean(pendingFollowup) })) {
         await this.sendInteractiveReply(message.chat.id, 'I’m here. Pick an action below, or use /scan and /report as replies when you need to check or report a specific message.', this.dashboardKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
         return true;
       }
@@ -3709,7 +3883,8 @@ export class TelegramShieldBot {
           settings: this.currentChatSettingsState(chatId),
           capabilities,
           llmStatus: this.llm?.status?.() || null,
-          memorySummary: this.banHistoryMemorySummary()
+          memorySummary: this.banHistoryMemorySummary(),
+          bannedWords: trusted ? this.effectiveBannedWords(chatId) : null
         });
         const coAdminTurn = await runCoAdminTurn({
           messageText: text || rawText,
@@ -3738,6 +3913,21 @@ export class TelegramShieldBot {
               capabilities,
               allowlistBlocked,
               applyChange: (change) => this.applySingleAdminSettingChange(message, actor, change)
+            }),
+            manageBannedWords: async ({ operation, phrases, scope }) => validateAndApplyBannedWordAction({
+              operation,
+              phrases,
+              scope,
+              currentRules: this.effectiveBannedWords(chatId),
+              actor,
+              chat: message.chat || { id: chatId },
+              isTrustedAdmin: trusted,
+              isLiveChatAdmin,
+              isGlobalAdmin: this.isBotOwner(actor) || this.isConfiguredAdmin(actor),
+              applyEvent: ({ eventType, payload }) => this.record(eventType, message, {
+                ...payload,
+                evidence: [`admin updated ban-on-sight list via AI co-admin (${eventType}: ${payload.phrase || 'clear'})`]
+              }, { writeDkg: false })
             }),
             queryHistory: async (params) => this.executeCoAdminHistoryQuery(params, chatId, trusted)
           }
@@ -4452,7 +4642,7 @@ export class TelegramShieldBot {
       return true;
     }
     if (ASKS_QUESTION_RE.test(remainder) && SAFETY_TERM_RE.test(remainder) && !/\breport\b/i.test(remainder)) return false;
-    if (!/\breport\b/i.test(remainder) && (isAdminSettingCommandText(remainder) || isHistoryQueryText(remainder))) return false;
+    if (!/\breport\b/i.test(remainder) && (isAdminSettingCommandText(remainder) || isHistoryQueryText(remainder) || isBannedWordDirectiveText(remainder))) return false;
     const repliedFrom = message.reply_to_message.from;
     if ((repliedFrom?.is_bot === true && !message.reply_to_message.sender_chat) || (this.botId && String(repliedFrom?.id || '') === String(this.botId))) {
       // Preserve existing alert/review replies; never target the bot as the accused.
@@ -6852,6 +7042,7 @@ export class TelegramShieldBot {
     }
     const user = actorFromMessage(message);
     const policy = this.chatPolicy(message.chat?.id);
+    if (await this.enforceBannedWordMatch(message, user, fullMessageText, policy)) return;
     const risk = await this.assess({ ...message, text: fullMessageText }, user, fullMessageText, { authoredByTarget: true });
     let autonomous = null;
     if (this.isAutonomousEnforcementEnabled(message.chat?.id)) {

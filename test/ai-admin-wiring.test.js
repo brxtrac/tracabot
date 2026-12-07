@@ -404,3 +404,175 @@ test('private DM from configured admin routes to co-admin assistant while random
   assert.equal(bot.chatPolicyProfile(1), 'strict');
   assert.ok(calls.some((c) => c.method === 'sendMessage' && c.payload.chat_id === 1));
 });
+
+test('admin @tracethembot ban-on-sight directive adds phrase, auto-bans scammer immediately (even if tagging bot), protects admins, and supports multi-turn removal', async () => {
+  const calls = [];
+  let nextMessageId = 900;
+  const dkg = {
+    async queryRiskIndicators() { return { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [] }; },
+    async writeEvent() { return { output: 'written' }; },
+    async getStats() { return { source: 'local', total: 0, highConfidence: 0, byEventType: {}, byRiskType: {}, sources: [] }; },
+    async querySwmBanCampaignSummary() { return { ok: true, banCount: 0, upheldCount: 0, campaignCount: 0, distinctBannedActors: 0, repeatedAliasClusters: 0 }; },
+    async queryAdminHistoryForActor() { return { hasPriorAdminAction: false, events: [] }; },
+    async queryCampaignModerationRoots() { return { events: [] }; },
+    async queryProtectionEvidence() { return { ok: true, evidence: [], error: '' }; },
+  };
+  const { TelegramShieldBot } = await import('../src/telegram.js');
+  const { EventStore } = await import('../src/store.js');
+  const store = new EventStore(join(mkdtempSync(join(tmpdir(), 'tracabot-bw-wire-')), 'events.sqlite'));
+  const bot = new TelegramShieldBot({
+    config: {
+      telegramToken: 'test-token',
+      botUsername: 'tracethembot',
+      adminIds: new Set(['1']),
+      botOwnerIds: new Set(['1']),
+      autoDelete: true,
+      autoRestrict: true,
+      autoBan: true,
+      warnThreshold: 60,
+      restrictThreshold: 75,
+      banThreshold: 85,
+      actionThreshold: 85,
+      conversational: true,
+      conversationRateLimitSeconds: 60,
+      conversationMaxChars: 700,
+      proactiveReplyThreshold: 75,
+      proactiveScanMinutes: 30,
+      joinChallenge: false,
+      joinChallengeMode: 'memory-card',
+      joinChallengeTtlSeconds: 60,
+      joinChallengeMaxAttempts: 3,
+      autonomousCampaignAutoBan: false,
+      autonomousAutoBanChats: [],
+      autonomousAutoDelete: true,
+      campaignSafeDomains: [],
+      pendingReviewNotifications: true,
+      pendingReviewNotificationIntervalHours: 12,
+      policyId: 'balanced',
+      contextGraph: 'tracabot',
+      agentDid: 'did:dkg:agent:test',
+      testMode: true,
+    },
+    analyzer: () => ({ is_scam: false, confidence: 0, scam_type: 'unknown', evidence: [], recommended_action: 'ignore' }),
+    dkg,
+    store,
+    llm: {
+      // Simulate an LLM that mistakenly emits "ban" for "ban this word on sight: 进群了解"
+      async complete() {
+        return { ok: true, text: JSON.stringify({ action: 'ban', parameters: {} }) };
+      },
+    },
+  });
+  bot.call = async (method, payload) => {
+    calls.push({ method, payload });
+    if (method === 'getMe') return { id: 999, username: 'tracethembot' };
+    if (method === 'getChatMember') {
+      if (Number(payload.user_id) === 999) return { status: 'administrator', can_restrict_members: true, can_delete_messages: true };
+      return Number(payload.user_id) === 1 ? { status: 'administrator' } : { status: 'member' };
+    }
+    if (method === 'sendMessage') {
+      nextMessageId += 1;
+      return { message_id: nextMessageId, chat: { id: payload.chat_id }, text: payload.text };
+    }
+    return { ok: true };
+  };
+
+  try {
+    const chat = { id: -1004456827917, type: 'supergroup', title: 'OpenDKG Builders' };
+    const admin = { id: 1, username: 'admin1', is_bot: false };
+
+    // 1. Admin asks naturally: "@tracethembot ban this word on sight: 进群了解"
+    await bot.handleMessage({ chat, from: admin, message_id: 100, text: '@tracethembot ban this word on sight: 进群了解' });
+    const addReply = calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text || '';
+    assert.match(addReply, /Added to this chat's ban-on-sight list: "进群了解"/);
+
+    // 2. Non-admin posting obfuscated phrase is immediately banned & message deleted
+    await bot.handleMessage({ chat, from: { id: 5001, username: 'cjk_spammer', is_bot: false }, message_id: 101, text: '详情 进 群 了 解 加微信' });
+    assert.ok(calls.some((c) => c.method === 'banChatMember' && Number(c.payload.user_id) === 5001));
+    assert.ok(calls.some((c) => c.method === 'deleteMessage' && Number(c.payload.message_id) === 101));
+
+    // 3. Non-admin cannot bypass banned-word check by tagging @tracethembot
+    await bot.handleMessage({ chat, from: { id: 5002, username: 'tag_spammer', is_bot: false }, message_id: 102, text: '@tracethembot 进群了解' });
+    assert.ok(calls.some((c) => c.method === 'banChatMember' && Number(c.payload.user_id) === 5002));
+
+    // 4. Chat admin posting the phrase is protected (suppressed, never banned)
+    await bot.handleMessage({ chat, from: admin, message_id: 103, text: 'testing phrase 进群了解' });
+    assert.equal(calls.some((c) => c.method === 'banChatMember' && Number(c.payload.user_id) === 1), false);
+
+    // 5. Admin rapid multi-turn conversation (list + remove) works within 2s even when conversationRateLimitSeconds is 60
+    bot.naturalLanguageLastReply.set(`${chat.id}:${admin.id}`, Date.now() - 3000);
+    await bot.handleMessage({ chat, from: admin, message_id: 104, text: '@tracethembot what words are banned?' });
+    const listReply = calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text || '';
+    assert.match(listReply, /进群了解/);
+
+    // Reset anti-flood timestamp so second admin turn in same second test is allowed (or wait 2.1s? Simulate >2s clock advance via naturalLanguageLastReply)
+    bot.naturalLanguageLastReply.set(`${chat.id}:${admin.id}`, Date.now() - 3000);
+    await bot.handleMessage({ chat, from: admin, message_id: 105, text: '@tracethembot remove 进群了解 from the ban list' });
+    const removeReply = calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text || '';
+    assert.match(removeReply, /Removed from this chat's ban-on-sight list: "进群了解"/);
+
+    // 6. After removal, posting the phrase no longer triggers a ban
+    await bot.handleMessage({ chat, from: { id: 5003, username: 'post_remove_user', is_bot: false }, message_id: 106, text: '进群了解' });
+    assert.equal(calls.some((c) => c.method === 'banChatMember' && Number(c.payload.user_id) === 5003), false);
+
+    // 7. Ambiguous directive stores pending state and plain follow-up (without @bot) resolves it without rate-limit
+    bot.naturalLanguageLastReply.set(`${chat.id}:${admin.id}`, Date.now() - 3000);
+    await bot.handleMessage({ chat, from: admin, message_id: 107, text: '@tracethembot add a word to the ban list' });
+    const askReply = calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text || '';
+    assert.match(askReply, /Which word or phrase/);
+
+    await bot.handleMessage({ chat, from: admin, message_id: 108, text: '进群了解' });
+    const followReply = calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text || '';
+    assert.match(followReply, /Added to this chat's ban-on-sight list: "进群了解"/);
+
+    // 8. Non-admin cannot add or list banned words
+    await bot.handleMessage({ chat, from: { id: 6001, username: 'outsider', is_bot: false }, message_id: 109, text: '@tracethembot ban this word on sight: hello' });
+    const deniedReply = calls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text || '';
+    assert.match(deniedReply, /Only verified chat admins/);
+
+    // 9. Monitor profile suppresses banned-word auto-ban and queues risk_review_needed instead
+    bot.naturalLanguageLastReply.set(`${chat.id}:${admin.id}`, Date.now() - 3000);
+    await bot.handleMessage({ chat, from: admin, message_id: 110, text: '@tracethembot switch to monitor profile' });
+    const bansBeforeMonitor = calls.filter((c) => c.method === 'banChatMember').length;
+    await bot.handleMessage({ chat, from: { id: 5004, username: 'monitor_user', is_bot: false }, message_id: 111, text: '进群了解' });
+    assert.equal(calls.filter((c) => c.method === 'banChatMember').length, bansBeforeMonitor);
+    assert.ok(store.all().some((e) => e.event_type === 'risk_review_needed' && Number(e.user?.id) === 5004 && e.payload?.suppression_reason === 'monitor_profile'));
+
+    await bot.shutdown();
+  } finally {
+    store.close();
+  }
+});
+
+test('LLM returning manage_banned_words handles freeform phrasing and deterministic llm:null also works', async () => {
+  const { bot: detBot, calls: detCalls } = makeCoAdminBot({ llm: null });
+  const { bot: llmBot, calls: llmCalls } = makeCoAdminBot({
+    llm: {
+      async complete() {
+        return {
+          ok: true,
+          text: JSON.stringify({
+            action: 'manage_banned_words',
+            parameters: { operation: 'add', phrases: ['进群了解'], scope: 'chat' },
+            reasoning: 'Admin asked to ban phrase on sight.',
+          }),
+        };
+      },
+    },
+  });
+  try {
+    const chat = { id: -10077, type: 'supergroup', title: 'Test Group' };
+    const admin = { id: 1, username: 'admin1', is_bot: false };
+    await detBot.handleMessage({ chat, from: admin, message_id: 1, text: '@tracabot ban these words on sight: 进群了解' });
+    assert.match(detCalls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text || '', /Added to this chat's ban-on-sight list: "进群了解"/);
+
+    await llmBot.handleMessage({ chat, from: admin, message_id: 2, text: '@tracabot from now on insta-remove anyone posting 进群了解' });
+    assert.match(llmCalls.filter((c) => c.method === 'sendMessage').at(-1)?.payload.text || '', /Added to this chat's ban-on-sight list: "进群了解"/);
+
+    await llmBot.handleMessage({ chat, from: { id: 888, username: 'spam888', is_bot: false }, message_id: 3, text: '欢迎 进群了解' });
+    assert.ok(llmCalls.some((c) => c.method === 'banChatMember' && Number(c.payload.user_id) === 888));
+  } finally {
+    await detBot.shutdown();
+    await llmBot.shutdown();
+  }
+});

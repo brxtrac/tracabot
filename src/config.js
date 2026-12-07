@@ -108,6 +108,17 @@ function parseKnownCampaignPatterns(value = '') {
     .filter(Boolean);
 }
 
+function parseBannedWords(value = '') {
+  const raw = String(value || '').trim();
+  if (!raw) return [];
+  return [...new Set(
+    raw
+      .split(/[\n,|;，、]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+  )];
+}
+
 function parseSafeDomains(value = '') {
   const items = String(value || '')
     .split(/[\s,]+/)
@@ -372,6 +383,7 @@ export function loadConfig(env = process.env) {
   const knownCampaignAutoBan = parseBoolean(env.TRACABOT_KNOWN_CAMPAIGN_AUTO_BAN, true);
   const knownCampaignMinBanRoots = Number(env.TRACABOT_KNOWN_CAMPAIGN_MIN_BAN_ROOTS || 2);
   const knownCampaignPatterns = parseKnownCampaignPatterns(env.TRACABOT_KNOWN_CAMPAIGN_PATTERNS || '');
+  const bannedWords = parseBannedWords(env.TRACABOT_BANNED_WORDS || '');
   if (!Number.isFinite(knownCampaignMinBanRoots) || knownCampaignMinBanRoots < 1 || knownCampaignMinBanRoots > 20) {
     throw new Error('TRACABOT_KNOWN_CAMPAIGN_MIN_BAN_ROOTS must be a number from 1 to 20');
   }
@@ -663,7 +675,8 @@ export function loadConfig(env = process.env) {
     publicCampaignCacheMs,
     publicTrustedProxies,
     publicMaxBodyBytes,
-    communityTokens
+    communityTokens,
+    bannedWords
   };
 }
 
