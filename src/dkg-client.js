@@ -1,9 +1,16 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
-import { isAbsolute } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { canonicalizeMessageText, extractScamPatterns } from './message-patterns.js';
 import { normalizeExactHostname, publicTelegramTargetRef } from './campaign-detector.js';
+import {
+  ADAPTER_PACKAGE,
+  ADAPTER_PATHS,
+  adapterCandidatePaths,
+  buildDkgHealthSnapshot,
+  loadOpenClawAdapter,
+  parseWriteOutput
+} from './dkg-adapter.js';
+export { parseWriteOutput };
 import {
   CLAIM_LEVELS,
   isLocalOnlyEventType,
@@ -25,12 +32,6 @@ const MAX_FACT_ID_LENGTH = 80;
 const MAX_INDICATORS = 20;
 const SHARE_RETRY_DELAYS_MS = [250, 1000];
 const DKG_QUERY_COOLDOWN_MS = 60 * 1000;
-const ADAPTER_PACKAGE = '@origintrail-official/dkg-adapter-openclaw';
-const ADAPTER_PATHS = [
-  '/root/.dkg/releases/current/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js',
-  '/usr/lib/node_modules/@origintrail-official/dkg/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js',
-  '/usr/lib/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js'
-];
 const UAL_RE = /^did:dkg:[A-Za-z0-9._:/-]{8,256}$/i;
 const SPARQL_IRI_RE = /^[a-z][a-z0-9+.-]*:[^\s<>"{}|\\^`\x00-\x1f\x7f]+$/i;
 const TEMPLATE_FP_RE = /^tpl_sha256:[a-f0-9]{12,64}$/;
@@ -200,16 +201,6 @@ function boundedList(values = [], limit = MAX_INDICATORS, itemLength = 160) {
     .map((value) => String(value).slice(0, itemLength));
 }
 
-function parseWriteOutput(output = '') {
-  const shareOperation = output.match(/Share operation:\s*(\S+)/)?.[1] || output.match(/"shareOperationId":\s*"([^"]+)"/)?.[1] || '';
-  const graph = output.match(/Graph:\s*(\S+)/)?.[1] || output.match(/"graph":\s*"([^"]+)"/)?.[1] || '';
-  return {
-    shareOperation,
-    graph,
-    ual: graph || ''
-  };
-}
-
 function isCredibleRiskBinding(binding = {}) {
   const eventType = cleanValue(binding.eventType || '');
   const confidence = numeric(binding.confidence || '0');
@@ -303,25 +294,6 @@ function isRetryableDkgError(error) {
 function isSharePrerequisiteUnavailable(error) {
   const message = error instanceof Error ? error.message : String(error || '');
   return /promote prerequisite|no-swm|shared working memory|swm/i.test(message) && isRetryableDkgError(error);
-}
-
-async function loadOpenClawAdapter(config = {}) {
-  const candidates = [
-    config.openClawDkgAdapterPath,
-    ADAPTER_PACKAGE,
-    ...ADAPTER_PATHS
-  ].filter(Boolean);
-  const errors = [];
-  for (const candidate of candidates) {
-    try {
-      if (isAbsolute(candidate) && !existsSync(candidate)) continue;
-      const specifier = isAbsolute(candidate) ? pathToFileURL(candidate).href : candidate;
-      return await import(specifier);
-    } catch (error) {
-      errors.push(`${candidate}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  throw new Error(`OpenClaw DKG adapter is not available. Install ${ADAPTER_PACKAGE} or set OPENCLAW_DKG_ADAPTER_PATH. ${errors.join(' | ')}`);
 }
 
 function readPackageVersion(path = '') {
@@ -840,7 +812,7 @@ export class DkgClient {
       ok: false,
       error: ''
     };
-    for (const candidate of [this.config.openClawDkgAdapterPath, ...ADAPTER_PATHS].filter(Boolean)) {
+    for (const candidate of adapterCandidatePaths(this.config)) {
       const packagePath = adapterPackagePath(candidate);
       const version = readPackageVersion(packagePath);
       if (version) {
@@ -2091,6 +2063,14 @@ export class DkgClient {
           scamType: cleanValue(binding.scamType || 'unknown')
         })) : []
     };
+  }
+
+  healthSnapshot(now = Date.now()) {
+    return buildDkgHealthSnapshot({
+      config: this.config,
+      queryCooldownUntil: this.queryCooldownUntil,
+      now
+    });
   }
 }
 
