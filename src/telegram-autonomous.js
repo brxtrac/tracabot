@@ -134,7 +134,7 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
         ]
       : observed;
 
-    const allEvents = eventsByTypes(this.store, ['review_overturned', 'review_upheld', 'ban_executed', 'restrict_executed', 'fraud_finding', 'unsafe_chat_event', 'channel_observation', 'dm_scam_report', 'report_submitted', 'scam_detection', 'risk_review_needed', 'risk_action_suppressed', 'report_review_needed', 'ban_requested_no_reply', 'ban_requested_no_rights', 'proactive_cross_group_warning', 'creator_attestation', 'fraud_campaign']);
+    const allEvents = eventsByTypes(this.store, ['appeal_resolved', 'review_overturned', 'review_upheld', 'ban_executed', 'restrict_executed', 'fraud_finding', 'unsafe_chat_event', 'channel_observation', 'dm_scam_report', 'report_submitted', 'scam_detection', 'risk_review_needed', 'risk_action_suppressed', 'report_review_needed', 'ban_requested_no_reply', 'ban_requested_no_rights', 'proactive_cross_group_warning', 'creator_attestation', 'fraud_campaign']);
     const creatorCampaigns = allEvents
       .filter((event) => event.event_type === 'creator_attestation' && (event.payload?.signature_verified === true || event.payload?.verified === true))
       .map((event) => ({

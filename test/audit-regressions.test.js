@@ -599,3 +599,362 @@ test('audit regression: rejecting a pending review flag automatically unmutes fa
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('audit regression: /ban@tracethembot replying to @SangMata_BOT (300860929) bans the renamed user ID and parses dotted/username/entity alerts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-reg-sangmata-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const chat = { id: -1001532392671, title: 'OriginTrail Community', type: 'supergroup' };
+    const sangmataBot = { id: 300860929, is_bot: true, first_name: 'SangMata', username: 'SangMata_BOT' };
+    const { bot, calls } = makeTestBot({ store });
+
+    // 1. Live incident shape: /ban@tracethembot replying to @SangMata_BOT display-name alert
+    await bot.handleCommand({
+      chat,
+      from: { id: 1, username: 'admin' },
+      message_id: 216044,
+      text: '/ban@tracethembot',
+      reply_to_message: {
+        chat,
+        message_id: 216042,
+        from: sangmataBot,
+        text: 'User 7775380467 changed name from Elisa to GROUP HELP.'
+      }
+    });
+    assert.ok(calls.some((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '7775380467'));
+    assert.equal(calls.some((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '300860929'), false);
+    assert.equal(calls.some((c) => c.method === 'deleteMessage' && c.payload.message_id === 216042), false);
+
+    // 2. Dotted names preserved accurately
+    await bot.handleCommand({
+      chat,
+      from: { id: 1, username: 'admin' },
+      message_id: 216050,
+      text: '/ban',
+      reply_to_message: {
+        chat,
+        message_id: 216049,
+        from: sangmataBot,
+        text: 'User 7775380468 changed name from Dr. Alice to Mr. Bob.'
+      }
+    });
+    const dotBan = store.all().find((e) => e.event_type === 'ban_executed' && String(e.user?.id) === '7775380468');
+    assert.ok(dotBan);
+    assert.equal(dotBan.user.sangmata.oldName, 'Dr. Alice');
+    assert.equal(dotBan.user.sangmata.newName, 'Mr. Bob');
+
+    // 3. Username change alert
+    await bot.handleCommand({
+      chat,
+      from: { id: 1, username: 'admin' },
+      message_id: 216052,
+      text: '/ban',
+      reply_to_message: {
+        chat,
+        message_id: 216051,
+        from: sangmataBot,
+        text: 'User 7775380469 changed username from @old_name to @new_name.'
+      }
+    });
+    const unameBan = store.all().find((e) => e.event_type === 'ban_executed' && String(e.user?.id) === '7775380469');
+    assert.ok(unameBan);
+    assert.equal(unameBan.user.sangmata.field, 'username');
+    assert.equal(unameBan.user.username, 'new_name');
+
+    // 4. Verified SangMata text_mention fallback when text has no "changed name" phrase
+    await bot.handleCommand({
+      chat,
+      from: { id: 1, username: 'admin' },
+      message_id: 216054,
+      text: '/ban',
+      reply_to_message: {
+        chat,
+        message_id: 216053,
+        from: sangmataBot,
+        text: 'History updated for account',
+        entities: [{ type: 'text_mention', offset: 20, length: 7, user: { id: 7775380470, first_name: 'RenamedScam', is_bot: false } }]
+      }
+    });
+    assert.ok(calls.some((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '7775380470'));
+
+    // 5. Verified SangMata ID: fallback
+    await bot.handleCommand({
+      chat,
+      from: { id: 1, username: 'admin' },
+      message_id: 216056,
+      text: '/ban',
+      reply_to_message: {
+        chat,
+        message_id: 216055,
+        from: sangmataBot,
+        text: 'History for User ID: 7775380471\n12/07/2026: Scam Name'
+      }
+    });
+    assert.ok(calls.some((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '7775380471'));
+
+    await bot.shutdown();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit regression: proactive handleSangMataMessage trusts @SangMata_BOT (300860929) and rejects spoofed senders', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-reg-sangmata-proactive-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const chat = { id: -1001532392671, title: 'OriginTrail Community', type: 'supergroup' };
+    const ts = new Date().toISOString();
+    store.append({
+      id: 'prior-bcgame-1',
+      event_type: 'ban_executed',
+      timestamp: ts,
+      chat,
+      user: { id: '111', first_name: 'BC GAME' },
+      payload: { confidence: 95, admin_verified: true, evidence: ['prior admin ban BC GAME'] }
+    });
+    store.append({
+      id: 'prior-bcgame-2',
+      event_type: 'ban_executed',
+      timestamp: ts,
+      chat,
+      user: { id: '222', first_name: 'BC GAME' },
+      payload: { confidence: 92, admin_verified: true, evidence: ['prior admin ban BC GAME'] }
+    });
+    store.append({
+      id: 'underlying-sangmata-finding',
+      event_type: 'risk_review_needed',
+      timestamp: ts,
+      chat,
+      user: { id: '888111222', first_name: 'BC GAME' },
+      payload: { target: { id: '888111222', first_name: 'BC GAME' }, target_key: 'id:888111222', confidence: 90, recommended_action: 'admin_review' }
+    });
+    store.append({
+      id: 'prior-target-review-upheld',
+      event_type: 'review_upheld',
+      timestamp: ts,
+      chat,
+      user: { id: 1, username: 'admin' },
+      payload: {
+        target_event_id: 'underlying-sangmata-finding',
+        reviewed_target: { id: '888111222', first_name: 'BC GAME' },
+        reviewed_target_key: 'id:888111222',
+        target_chat_id: String(chat.id),
+        local_approval: true,
+        approval_source: 'telegram_admin_review',
+        admin_verified: true,
+        confidence: 96,
+        community_id: String(chat.id)
+      }
+    });
+
+    const { bot, calls } = makeTestBot({
+      store,
+      config: { knownCampaignAutoBan: true, knownCampaignPatterns: ['bc game'] },
+      dkgOverrides: {
+        async queryRiskIndicators() {
+          return { riskScore: 70, reportsAcrossCommunities: 2, wallets: [], patterns: ['known_campaign'], evidence: [{ source: 'https://tracabot.org/ontology#event/bcgame-prior', eventId: 'bcgame-prior' }], artifactEvidence: [] };
+        },
+        async queryAdminHistoryForActor() {
+          return {
+            hasPriorAdminAction: true,
+            hasPriorFalsePositive: false,
+            events: [
+              { eventId: 'confirmed-a', eventType: 'review_upheld', confidence: 95, adminVerified: true, exactActorMatch: true, created: ts },
+              { eventId: 'admin-only-b', eventType: 'ban_executed', confidence: 90, created: ts }
+            ],
+            falsePositiveEvents: []
+          };
+        }
+      }
+    });
+    store.append({
+      id: `campaign-opt-in:${chat.id}`,
+      event_type: 'campaign_policy_setting_changed',
+      chat: { id: chat.id },
+      payload: { campaign_policy_id: 'autonomous_scam_campaigns', enabled: true }
+    });
+
+    // Spoofed non-bot and unknown bot must be ignored
+    await bot.handleMessage({
+      chat,
+      message_id: 5001,
+      from: { id: 300860929, username: 'SangMata_BOT', is_bot: false },
+      text: 'User 888111222 changed name from Innocent to BC GAME.'
+    });
+    await bot.handleMessage({
+      chat,
+      message_id: 5002,
+      from: { id: 999888777, username: 'FakeSangMata_bot', is_bot: true },
+      text: 'User 888111222 changed name from Innocent to BC GAME.'
+    });
+    assert.equal(calls.some((c) => c.method === 'banChatMember'), false);
+    assert.equal(store.all().some((e) => e.event_type === 'sangmata_campaign_check'), false);
+
+    // Verified @SangMata_BOT (300860929) is processed and triggers known-campaign auto-ban
+    await bot.handleMessage({
+      chat,
+      message_id: 5003,
+      from: { id: 300860929, username: 'SangMata_BOT', is_bot: true },
+      text: 'User 888111222 changed name from Innocent to BC GAME.'
+    });
+    assert.ok(calls.some((c) => c.method === 'banChatMember' && String(c.payload.user_id) === '888111222'));
+    assert.ok(store.all().some((e) => e.event_type === 'sangmata_campaign_check' && String(e.user?.id) === '888111222'));
+    await bot.shutdown();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit regression: /ban protects SangMata without ID, prioritizes reply over wallet, and ignores bare /ban', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-reg-ban-targets-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const chat = { id: -100555, title: 'Demo Group', type: 'supergroup' };
+    const { bot, calls } = makeTestBot({ store });
+
+    // 1. Replying /ban to unparseable SangMata message must refuse to ban SangMata
+    await bot.handleCommand({
+      chat,
+      from: { id: 1, username: 'admin' },
+      message_id: 6001,
+      text: '/ban',
+      reply_to_message: {
+        chat,
+        message_id: 6000,
+        from: { id: 300860929, is_bot: true, username: 'SangMata_BOT' },
+        text: 'No recorded name history yet.'
+      }
+    });
+    assert.equal(calls.some((c) => c.method === 'banChatMember'), false);
+    assert.ok(store.all().some((e) => e.event_type === 'ban_rejected_protected_target'));
+
+    // 2. Replying /ban to scammer message with an EVM wallet bans the scammer, not the wallet
+    await bot.handleCommand({
+      chat,
+      from: { id: 1, username: 'admin' },
+      message_id: 6003,
+      text: '/ban',
+      reply_to_message: {
+        chat,
+        message_id: 6002,
+        from: { id: 44556677, username: 'wallet_scammer', is_bot: false },
+        text: 'Send funds to 0x1111111111111111111111111111111111111111 now'
+      }
+    });
+    assert.ok(calls.some((c) => c.method === 'banChatMember' && Number(c.payload.user_id) === 44556677));
+
+    // 3. Bare /ban with no reply never targets the admin sender
+    const bansBefore = calls.filter((c) => c.method === 'banChatMember').length;
+    await bot.handleCommand({
+      chat,
+      from: { id: 1, username: 'admin' },
+      message_id: 6004,
+      text: '/ban'
+    });
+    assert.equal(calls.filter((c) => c.method === 'banChatMember').length, bansBefore);
+    assert.ok(store.all().some((e) => e.event_type === 'ban_requested_no_reply' && String(e.user?.id || '') !== '1'));
+    await bot.shutdown();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit regression: /ban 4xx error is caught and pollOnce dead-letters permanent/repeated failures without wedging', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-reg-deadletter-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const chat = { id: -100555, title: 'Demo Group', type: 'supergroup' };
+    const { bot, calls } = makeTestBot({ store, config: { maxUpdateHandlerAttempts: 3 } });
+    const origCall = bot.call;
+    let queue = [];
+    bot.call = async (method, payload) => {
+      if (method === 'getUpdates') {
+        const next = queue;
+        queue = [];
+        return next;
+      }
+      if (method === 'banChatMember' && Number(payload.user_id) === 888999) {
+        const err = new Error('Telegram banChatMember failed: Bad Request: user is an administrator of the chat');
+        err.telegramStatusCode = 400;
+        err.telegramErrorCode = 400;
+        err.telegramDescription = 'Bad Request: user is an administrator of the chat';
+        throw err;
+      }
+      return origCall(method, payload);
+    };
+
+    // 1. /ban hitting Bad Request 400 completes cleanly, logs ban_failed, and advances offset
+    queue = [{
+      update_id: 9001,
+      message: {
+        chat,
+        from: { id: 1, username: 'admin' },
+        message_id: 7001,
+        text: '/ban 888999'
+      }
+    }];
+    await bot.pollOnce();
+    assert.equal(bot.offset, 9002);
+    assert.equal(store.pollingOffset(bot.botKey), 9002);
+    assert.ok(store.all().some((e) => e.event_type === 'ban_failed'));
+    assert.ok(calls.some((c) => c.method === 'sendMessage' && /Could not ban/.test(c.payload.text)));
+
+    // 2. Permanent 400 inside handler dead-letters immediately in pollOnce
+    const origHandleMessage = bot.handleMessage.bind(bot);
+    bot.handleMessage = async (msg) => {
+      if (msg.message_id === 7002) {
+        const err = new Error('Telegram sendMessage failed: Bad Request: chat not found');
+        err.telegramStatusCode = 400;
+        throw err;
+      }
+      return origHandleMessage(msg);
+    };
+    queue = [
+      { update_id: 9002, message: { chat, from: { id: 2, username: 'user' }, message_id: 7002, text: 'poison' } },
+      { update_id: 9003, message: { chat, from: { id: 2, username: 'user' }, message_id: 7003, text: 'healthy next message' } }
+    ];
+    await bot.pollOnce();
+    assert.equal(bot.offset, 9004);
+    assert.equal(store.db.prepare('SELECT status FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get(bot.botKey, 9002).status, 'dead_letter');
+    assert.equal(store.db.prepare('SELECT status FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get(bot.botKey, 9003).status, 'completed');
+
+    // 3. Repeated transient errors retry up to maxUpdateHandlerAttempts (3) then dead-letter, while 429 never dead-letters
+    bot.handleMessage = async (msg) => {
+      if (msg.message_id === 7004) throw new Error('transient crash');
+      if (msg.message_id === 7005) {
+        const rateErr = new Error('Telegram sendMessage failed: Too Many Requests');
+        rateErr.telegramStatusCode = 429;
+        rateErr.telegramRetryAfterMs = 5000;
+        throw rateErr;
+      }
+      return origHandleMessage(msg);
+    };
+    const transientUpdate = { update_id: 9004, message: { chat, from: { id: 2, username: 'user' }, message_id: 7004, text: 'boom' } };
+    queue = [transientUpdate];
+    await assert.rejects(() => bot.pollOnce(), /transient crash/);
+    assert.equal(bot.offset, 9004);
+    queue = [transientUpdate];
+    await assert.rejects(() => bot.pollOnce(), /transient crash/);
+    assert.equal(bot.offset, 9004);
+    queue = [transientUpdate];
+    await bot.pollOnce(); // Attempt 3 dead-letters
+    assert.equal(bot.offset, 9005);
+    assert.equal(store.db.prepare('SELECT status FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get(bot.botKey, 9004).status, 'dead_letter');
+
+    const rateUpdate = { update_id: 9005, message: { chat, from: { id: 2, username: 'user' }, message_id: 7005, text: 'rate' } };
+    for (let i = 0; i < 4; i += 1) {
+      queue = [rateUpdate];
+      await assert.rejects(() => bot.pollOnce(), /Too Many Requests/);
+    }
+    assert.equal(bot.offset, 9005);
+    assert.equal(store.db.prepare('SELECT status FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get(bot.botKey, 9005).status, 'failed');
+
+    await bot.shutdown();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

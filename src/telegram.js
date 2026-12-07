@@ -156,8 +156,9 @@ const POLLING_BACKOFF_BASE_MS = 1000;
 const POLLING_BACKOFF_MAX_MS = 30000;
 const POLLING_ERROR_LOG_INTERVAL_MS = 60000;
 const POLLING_RESPONSE_MARGIN_MS = 5000;
-const SANGMATA_BOT_ID = '461843263';
-const SANGMATA_BOT_USERNAME = 'sangmatainfo_bot';
+const MAX_UPDATE_HANDLER_ATTEMPTS = 5;
+const SANGMATA_BOT_IDS = new Set(['461843263', '300860929']);
+const SANGMATA_BOT_USERNAMES = new Set(['sangmatainfo_bot', 'sangmata_bot', 'sangmata_beta_bot']);
 const START_PUNCH_LINES = [
   'Bots forget. TRACaBot remembers.',
   'Simple bots react. TRACaBot remembers, connects context, and evolves.',
@@ -440,6 +441,10 @@ async function telegram(token, method, payload, timeoutMs = 30000, signal) {
     }
     if (!body.ok) {
       const error = new Error(`Telegram ${method} failed: ${body.description || response.statusText}`);
+      error.telegramStatusCode = response.status;
+      error.telegramErrorCode = Number(body.error_code || response.status || 0);
+      error.telegramDescription = String(body.description || response.statusText || '');
+      error.telegramMethod = method;
       const retryAfter = Number(body.parameters?.retry_after || 0);
       if (response.status === 429 && retryAfter > 0) {
         error.telegramRetryAfterMs = Math.min(60 * 60 * 1000, retryAfter * 1000);
@@ -458,6 +463,14 @@ class TelegramOutcomeUnknownError extends Error {
     this.name = 'TelegramOutcomeUnknownError';
     this.telegramOutcomeUnknown = true;
   }
+}
+
+function isPermanentTelegramClientError(error) {
+  if (!error || error.telegramOutcomeUnknown || error.telegramRetryAfterMs) return false;
+  const code = Number(error.telegramStatusCode || error.telegramErrorCode || 0);
+  if (code >= 400 && code < 500 && code !== 429) return true;
+  const message = error instanceof Error ? error.message : String(error || '');
+  return /^Telegram \w+ failed:\s*(?:Bad Request|Forbidden):/i.test(message);
 }
 
 function pollingFailureKind(error) {
@@ -555,15 +568,73 @@ function reshuffledMemoryCard(card) {
   return reshuffleJoinCard(card);
 }
 
-/** SangMata rename text counts only when the real SangMata bot wrote the message. */
+/** SangMata rename/identity text counts only when a verified SangMata bot wrote the message. */
 function verifiedSangmataTarget(message = {}) {
-  return isSangMataBotUser(message.from) ? sangmataTargetFromText(message.text || '') : null;
+  if (!isSangMataBotUser(message.from)) return null;
+  const parsed = sangmataTargetFromText(messageText(message) || message.text || message.caption || '');
+  if (parsed) return parsed;
+  for (const entity of [...(message.entities || []), ...(message.caption_entities || [])]) {
+    if (entity?.type === 'text_mention' && entity.user?.id && !entity.user.is_bot && !SANGMATA_BOT_IDS.has(String(entity.user.id))) {
+      const targetId = String(entity.user.id);
+      const display = [entity.user.first_name, entity.user.last_name].filter(Boolean).join(' ') || entity.user.username || targetId;
+      return {
+        ...entity.user,
+        id: targetId,
+        kind: 'user',
+        source: 'sangmata',
+        sangmata: {
+          oldName: '',
+          newName: display,
+          field: 'reference',
+          evidence: `SangMata identity reference for user ${targetId}`
+        }
+      };
+    }
+    if (entity?.type === 'text_link' && typeof entity.url === 'string') {
+      const urlMatch = entity.url.match(/^tg:\/\/user\?id=(\d{5,})$/i);
+      if (urlMatch && !SANGMATA_BOT_IDS.has(urlMatch[1])) {
+        const targetId = urlMatch[1];
+        return {
+          id: targetId,
+          label: targetId,
+          kind: 'user',
+          source: 'sangmata',
+          sangmata: {
+            oldName: '',
+            newName: '',
+            field: 'reference',
+            evidence: `SangMata identity reference for user ${targetId}`
+          }
+        };
+      }
+    }
+  }
+  const rawText = [message.text, message.caption].filter(Boolean).join('\n');
+  const idMatch = rawText.match(/\b(?:History\s+for|User\s+ID|User|ID)\s*:?\s*\[?(\d{5,})\]?/i);
+  const ownId = String(message.from?.id || '');
+  if (idMatch && !SANGMATA_BOT_IDS.has(idMatch[1]) && idMatch[1] !== ownId) {
+    const targetId = idMatch[1];
+    return {
+      id: targetId,
+      label: targetId,
+      kind: 'user',
+      source: 'sangmata',
+      sangmata: {
+        oldName: '',
+        newName: '',
+        field: 'reference',
+        evidence: `SangMata identity reference for user ${targetId}`
+      }
+    };
+  }
+  return null;
 }
 
 function isSangMataBotUser(user = {}) {
   if (user.is_bot !== true) return false;
-  return String(user.id || '') === SANGMATA_BOT_ID
-    || String(user.username || '').toLowerCase() === SANGMATA_BOT_USERNAME;
+  const id = String(user.id || '');
+  const username = String(user.username || '').replace(/^@/, '').toLowerCase();
+  return SANGMATA_BOT_IDS.has(id) || SANGMATA_BOT_USERNAMES.has(username);
 }
 
 function eventAgeMs(event = {}) {
@@ -671,21 +742,73 @@ function plainUserLabel(user = {}) {
 }
 
 function sangmataTargetFromText(text = '') {
-  const match = String(text || '').match(/\bUser\s+(\d{5,})\s+changed\s+name\s+from\s+(.+?)\s+to\s+(.+?)(?:\.|$)/i);
-  if (!match) return null;
-  const [, id, oldName, newName] = match;
-  return {
-    id,
-    first_name: newName.trim(),
-    label: newName.trim(),
-    kind: 'user',
-    source: 'sangmata',
-    sangmata: {
-      oldName: oldName.trim(),
-      newName: newName.trim(),
-      evidence: `SangMata rename alert: ${oldName.trim()} -> ${newName.trim()}`
-    }
-  };
+  const source = String(text || '');
+  const nameMatch = source.match(/\bUser\s+\[?(\d{5,})\]?\s+(?:has\s+)?changed\s+(?:display\s+)?name\s+from\s+([^\r\n]+?)\s+to\s+([^\r\n]+?)(?=\r?\n|$)/i);
+  if (nameMatch) {
+    const [, id, rawOld, rawNew] = nameMatch;
+    const oldName = rawOld.trim();
+    const newName = rawNew.trim().replace(/\.$/, '').trim();
+    return {
+      id,
+      first_name: newName,
+      label: newName,
+      kind: 'user',
+      source: 'sangmata',
+      sangmata: {
+        oldName,
+        newName,
+        field: 'name',
+        evidence: `SangMata rename alert: ${oldName} -> ${newName}`
+      }
+    };
+  }
+  const usernameMatch = source.match(/\bUser\s+\[?(\d{5,})\]?\s+(?:has\s+)?changed\s+username\s+from\s+([^\r\n]+?)\s+to\s+([^\r\n]+?)(?=\r?\n|$)/i);
+  if (usernameMatch) {
+    const [, id, rawOld, rawNew] = usernameMatch;
+    const oldName = rawOld.trim();
+    const newName = rawNew.trim().replace(/\.$/, '').trim();
+    const stripped = newName.replace(/^@/, '');
+    const cleanUsername = (!/^(?:none|empty|\(empty\)|<none>)$/i.test(stripped) && /^[A-Za-z0-9_]{3,32}$/.test(stripped))
+      ? stripped
+      : '';
+    return {
+      id,
+      ...(cleanUsername ? { username: cleanUsername } : {}),
+      first_name: newName,
+      label: newName,
+      kind: 'user',
+      source: 'sangmata',
+      sangmata: {
+        oldName,
+        newName,
+        field: 'username',
+        evidence: `SangMata username alert: ${oldName} -> ${newName}`
+      }
+    };
+  }
+  const addRemoveMatch = source.match(/\bUser\s+\[?(\d{5,})\]?\s+(?:has\s+)?(added|removed)\s+username\s+([^\r\n]+?)(?=\r?\n|$)/i);
+  if (addRemoveMatch) {
+    const [, id, rawAction, rawVal] = addRemoveMatch;
+    const action = rawAction.toLowerCase();
+    const val = rawVal.trim().replace(/\.$/, '').trim();
+    const stripped = val.replace(/^@/, '');
+    const cleanUsername = action === 'added' && /^[A-Za-z0-9_]{3,32}$/.test(stripped) ? stripped : '';
+    return {
+      id,
+      ...(cleanUsername ? { username: cleanUsername } : {}),
+      first_name: action === 'added' ? val : id,
+      label: action === 'added' ? val : id,
+      kind: 'user',
+      source: 'sangmata',
+      sangmata: {
+        oldName: action === 'removed' ? val : '',
+        newName: action === 'added' ? val : '',
+        field: 'username',
+        evidence: `SangMata username ${action}: ${val}`
+      }
+    };
+  }
+  return null;
 }
 
 function sharingDenied(payload = {}) {
@@ -806,6 +929,7 @@ export class TelegramShieldBot {
     this.communityCheckLastAt = new Map(); // bounded per-subject cooldown
     this.communityEvidencePromise = null;
     this.pollingProcessingWaitMs = 5000;
+    this.maxUpdateHandlerAttempts = Number(config.maxUpdateHandlerAttempts) || MAX_UPDATE_HANDLER_ATTEMPTS;
     this.skillService = null;
     this.seenChats = new Map();
     this.observedUserMessages = new Map();
@@ -1146,7 +1270,11 @@ export class TelegramShieldBot {
 
   targetFromMention(message) {
     const mentions = [...String(message.text || '').matchAll(/@([A-Za-z0-9_]{3,32})/g)].map((match) => match[1]);
-    const username = mentions.find((candidate) => !/^(tracabot|tracethembot)$/i.test(candidate));
+    const ownUsername = this.ownBotUsername().toLowerCase();
+    const username = mentions.find((candidate) => {
+      const lower = candidate.toLowerCase();
+      return !/^(tracabot|tracethembot)$/i.test(candidate) && (!ownUsername || lower !== ownUsername);
+    });
     if (!username) return null;
     const observed = this.observedUserForName(message.chat, username);
     if (observed) return observed;
@@ -1585,9 +1713,11 @@ export class TelegramShieldBot {
     const walletTarget = this.targetFromWallet(argText || reply?.text || '');
     const plainTarget = this.targetFromPlainArgument(argText);
     const replyTarget = reply ? actorFromMessage(reply) : null;
-    const target = ['watch', 'unwatch'].includes(command)
-      ? mentioned || telegramIdTarget || sangmataTarget || replyTarget || walletTarget || plainTarget || actorFromMessage(message)
-      : mentioned || telegramIdTarget || walletTarget || sangmataTarget || plainTarget || replyTarget || actorFromMessage(message);
+    const target = ['ban', 'mute'].includes(command)
+      ? mentioned || telegramIdTarget || sangmataTarget || replyTarget || plainTarget || walletTarget || { id: '', label: 'that target', kind: 'user' }
+      : ['watch', 'unwatch'].includes(command)
+        ? mentioned || telegramIdTarget || sangmataTarget || replyTarget || walletTarget || plainTarget || actorFromMessage(message)
+        : mentioned || telegramIdTarget || walletTarget || sangmataTarget || plainTarget || replyTarget || actorFromMessage(message);
     const text = boundedText([argText, reply?.text || ''].filter(Boolean).join('\n') || message.text || '');
     // Only words the target actually wrote may count as evidence about them: the
     // replied-to message's own text/caption, and only when the reply author is the target.
@@ -1603,7 +1733,7 @@ export class TelegramShieldBot {
   commandReason(message, command, fallback = 'admin action') {
     const argText = this.commandText(message, command);
     const reason = argText.replace(/^@?\w{3,32}\s*/, '').trim();
-    const sangmata = sangmataTargetFromText(message.reply_to_message?.text || '') || sangmataTargetFromText(argText);
+    const sangmata = (message.reply_to_message ? verifiedSangmataTarget(message.reply_to_message) : null) || sangmataTargetFromText(argText);
     return reason || sangmata?.sangmata?.evidence || fallback;
   }
 
@@ -5298,7 +5428,7 @@ export class TelegramShieldBot {
 
     const chatId = message.chat.id;
     const idempotencyKey = `known-campaign-identity:${source}:${chatId}:${sourceId}:${target.id}`;
-    const already = this.store.all().some((event) => (
+    const already = eventsByTypes(this.store, ['ban_executed', 'risk_review_needed', 'risk_action_suppressed', checkEventType]).some((event) => (
       ['ban_executed', 'risk_review_needed', 'risk_action_suppressed', checkEventType].includes(event.event_type)
       && event.payload?.identity_source_id
       && String(event.payload.identity_source_id) === String(sourceId)
@@ -5666,7 +5796,15 @@ export class TelegramShieldBot {
     const seconds = parseDurationSeconds(argText);
     const untilDate = Math.floor(Date.now() / 1000) + seconds;
     const reason = argText.replace(/\b\d+\s*(minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i, '').replace(/^@?\w{3,32}\s*/, '').trim() || `admin mute for ${humanDuration(seconds)}`;
-    await this.muteMember(chatId, replyUser.id, untilDate);
+    try {
+      await this.muteMember(chatId, replyUser.id, untilDate);
+    } catch (error) {
+      if (isPermanentTelegramClientError(error)) {
+        await this.sendCleanCommandReply(message, `⚠️ Could not mute ${plainUserLabel(replyUser)}: ${error.telegramDescription || error.message}`);
+        return;
+      }
+      throw error;
+    }
     const event = await this.record('restrict_executed', { ...message, from: replyUser }, {
       reason,
       moderator: actorFromMessage(message),
@@ -5858,7 +5996,9 @@ export class TelegramShieldBot {
     }
     if (isCommand(text, 'ban', botUsername)) {
       const { target, text: targetText } = this.resolveCommandTarget(message, 'ban');
-      const replyUser = target?.id ? target : message.reply_to_message?.from;
+      const replyUser = (target?.id && target.kind !== 'wallet')
+        ? target
+        : (message.reply_to_message ? (verifiedSangmataTarget(message.reply_to_message) || message.reply_to_message.from) : null);
       if (!await this.isTrustedModerator(message, { requireLiveLookup: true })) {
         const event = await this.record('ban_rejected_unauthorized', { ...message, from: target }, {
           reason: 'manual /ban rejected because requester is not a configured admin or Telegram chat admin',
@@ -5875,6 +6015,22 @@ export class TelegramShieldBot {
           evidence: [...risk.evidence, 'manual /ban requested without a replied Telegram user ID']
         });
         await this.sendCleanCommandReply(message, `⚠️ I can scan or report ${target.label || target.username || 'that target'}, but Telegram needs you to reply to the exact user's message before I can ban them. I saved the evidence for admin review.`);
+        return;
+      }
+      const ownBotId = this.botId || await this.getBotId().catch(() => null);
+      if (isSangMataBotUser(replyUser)) {
+        await this.record('ban_rejected_protected_target', { ...message, from: replyUser }, {
+          target: replyUser,
+          reason: 'could not extract renamed user ID from SangMata message; refusing to ban SangMata',
+          requester: actorFromMessage(message),
+          local_only: true,
+          evidence: ['manual /ban refused to target SangMata bot account']
+        }, { writeDkg: false });
+        await this.sendCleanCommandReply(message, '⚠️ I could not extract a target user ID from that SangMata message, so I did not ban SangMata. Reply with /ban <user_id>.');
+        return;
+      }
+      if (ownBotId && String(replyUser.id) === String(ownBotId)) {
+        await this.sendCleanCommandReply(message, '⚠️ I will not ban myself. Reply to the user you want banned or pass their Telegram user ID.');
         return;
       }
       const reason = this.commandReason(message, 'ban', 'admin requested ban');
@@ -5898,7 +6054,25 @@ export class TelegramShieldBot {
         return;
       }
       const effectPrefix = `manual-ban:${chatId}:${message.message_id}:${replyUser.id}`;
-      await this.callEffect('banChatMember', { chat_id: chatId, user_id: replyUser.id }, `${effectPrefix}:ban`);
+      try {
+        await this.callEffect('banChatMember', { chat_id: chatId, user_id: replyUser.id }, `${effectPrefix}:ban`);
+      } catch (error) {
+        if (isPermanentTelegramClientError(error)) {
+          await this.record('ban_failed', { ...message, from: replyUser }, {
+            ...risk,
+            target: replyUser,
+            target_key: targetKey(replyUser),
+            reason,
+            error: error.telegramDescription || error.message,
+            requester: actorFromMessage(message),
+            local_only: true,
+            evidence: [...(risk.evidence || []), `Telegram rejected manual /ban: ${error.telegramDescription || error.message}`]
+          }, { writeDkg: false });
+          await this.sendCleanCommandReply(message, `⚠️ Could not ban ${plainUserLabel(replyUser)}: ${error.telegramDescription || error.message}`);
+          return;
+        }
+        throw error;
+      }
       const repliedMessageId = String(message.reply_to_message?.from?.id || '') === String(replyUser.id || '') ? message.reply_to_message?.message_id : '';
       const deletedMessages = await this.deleteKnownUserMessages(chatId, replyUser.id, [repliedMessageId], effectPrefix);
       const repliedMessageDeleted = Boolean(repliedMessageId && deletedMessages.deleted > 0);
@@ -7140,6 +7314,7 @@ export class TelegramShieldBot {
         return;
       }
       this.currentUpdateId = update.update_id;
+      let handlerFinished = false;
       try {
         if (update.callback_query) await this.handleCallbackQuery(update.callback_query);
         else if (update.message) await this.handleMessage(update.message);
@@ -7148,12 +7323,27 @@ export class TelegramShieldBot {
         else if (update.edited_channel_post) await this.handleMessage(update.edited_channel_post);
         else if (update.chat_member) await this.handleChatMemberUpdate(update.chat_member);
         else if (update.my_chat_member) await this.handleMyChatMemberUpdate(update.my_chat_member);
+        handlerFinished = true;
         const nextOffset = update.update_id + 1;
         this.store.completeUpdate?.(this.botKey, update.update_id, nextOffset);
         this.offset = nextOffset;
         this.store.incrementMetric?.('telegram_updates_completed');
       } catch (error) {
-        this.store.failUpdate?.(this.botKey, update.update_id, error instanceof Error ? error.message : String(error));
+        const message = error instanceof Error ? error.message : String(error);
+        const attempts = this.store.updateAttempts?.(this.botKey, update.update_id) || 1;
+        const shouldDeadLetter = !handlerFinished
+          && typeof this.store.deadLetterUpdate === 'function'
+          && !error?.telegramRetryAfterMs
+          && (isPermanentTelegramClientError(error) || attempts >= this.maxUpdateHandlerAttempts);
+        if (shouldDeadLetter) {
+          const nextOffset = update.update_id + 1;
+          this.store.deadLetterUpdate(this.botKey, update.update_id, nextOffset, message);
+          this.offset = nextOffset;
+          this.store.incrementMetric?.('telegram_updates_dead_lettered');
+          console.error(`Dead-lettering Telegram update ${update.update_id} after ${attempts} attempt(s): ${message}`);
+          continue;
+        }
+        this.store.failUpdate?.(this.botKey, update.update_id, message);
         this.store.incrementMetric?.('telegram_updates_failed');
         throw error;
       } finally {

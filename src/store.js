@@ -319,7 +319,7 @@ export class EventStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.db.prepare('SELECT status FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get(botKey, update.update_id);
-      if (existing?.status === 'completed') {
+      if (existing?.status === 'completed' || existing?.status === 'dead_letter') {
         this.db.exec('COMMIT');
         return 'completed';
       }
@@ -355,6 +355,29 @@ export class EventStore {
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
+    }
+  }
+
+  updateAttempts(botKey, updateId) {
+    const row = this.db.prepare('SELECT attempts FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get(botKey, updateId);
+    return Number(row?.attempts || 0);
+  }
+
+  deadLetterUpdate(botKey, updateId, nextOffset, error) {
+    const now = new Date().toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const updated = this.db.prepare("UPDATE telegram_updates SET status='dead_letter', error=?, updated_at=? WHERE bot_key=? AND update_id=? AND status='processing'")
+        .run(String(error || '').slice(0, 500), now, botKey, updateId);
+      if (Number(updated.changes || 0) !== 1) throw new Error(`Telegram update ${updateId} is not processing`);
+      this.db.prepare(`
+        INSERT INTO polling_state (bot_key, next_offset, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(bot_key) DO UPDATE SET next_offset=MAX(next_offset, excluded.next_offset), updated_at=excluded.updated_at
+      `).run(botKey, Number(nextOffset), now);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
   }
 

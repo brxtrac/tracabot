@@ -258,3 +258,25 @@ test('activity cleanup expires cached text and old raw ban-context text without 
   assert.equal(store.db.prepare('SELECT text, caption FROM observed_messages WHERE message_id = 2').get(), undefined);
   assert.equal(store.pruneBanContextText(), 0);
 });
+
+test('deadLetterUpdate marks poison-pill update dead_letter, advances offset, and prevents replay', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-dead-letter-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const update = { update_id: 94452290, message: { text: '/ban@tracethembot' } };
+    assert.equal(store.claimUpdate('bot', update), 'claimed');
+    assert.equal(store.updateAttempts('bot', 94452290), 1);
+    store.failUpdate('bot', 94452290, 'temporary error');
+    assert.equal(store.claimUpdate('bot', update), 'claimed');
+    assert.equal(store.updateAttempts('bot', 94452290), 2);
+    store.deadLetterUpdate('bot', 94452290, 94452291, 'Telegram banChatMember failed: Bad Request: user is an administrator of the chat');
+    assert.equal(store.pollingOffset('bot'), 94452291);
+    const row = store.db.prepare('SELECT status, attempts, error FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get('bot', 94452290);
+    assert.equal(row.status, 'dead_letter');
+    assert.equal(row.attempts, 2);
+    assert.match(row.error, /Bad Request/);
+    assert.equal(store.claimUpdate('bot', update), 'completed');
+  } finally {
+    store.close();
+  }
+});
