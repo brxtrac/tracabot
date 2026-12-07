@@ -547,7 +547,7 @@ export function loadConfig(env = process.env) {
     dkgWrites,
     dkgPublishVerified: parseBoolean(env.TRACABOT_DKG_PUBLISH_VERIFIED, false),
     dkgPseudonymKey,
-    openClawDkgAdapterPath: env.OPENCLAW_DKG_ADAPTER_PATH || '',
+    openClawDkgAdapterPath: env.TRACABOT_DKG_ADAPTER_PATH || env.OPENCLAW_DKG_ADAPTER_PATH || '',
     storePath: databasePath,
     databasePath,
     legacyStorePath,
