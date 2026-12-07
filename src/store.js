@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -8,6 +8,9 @@ const OBSERVED_MESSAGE_MAX_PER_USER = 100;
 const OBSERVED_MESSAGE_TEXT_MAX = 2000;
 const BAN_CONTEXT_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const CLAIM_TTL_MS = 5 * 60 * 1000;
+const RISK_CHECK_ZERO_TTL_MS = 24 * 60 * 60 * 1000;
+const RISK_CHECK_LOW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const RISK_CHECK_MAX_ROWS = 2000;
 
 function boundedMessageText(value = '') {
   return String(value || '').slice(0, OBSERVED_MESSAGE_TEXT_MAX);
@@ -1212,7 +1215,8 @@ export class EventStore {
     this.lastContextPruneAt = now;
     return {
       observedMessages: this.pruneExpiredObservedMessages(),
-      banContexts: this.pruneBanContextText()
+      banContexts: this.pruneBanContextText(),
+      riskChecks: this.pruneRiskChecks({ now })
     };
   }
 
@@ -1429,6 +1433,55 @@ export class EventStore {
       params.push(Math.floor(Number(limit)));
     }
     return this.db.prepare(sql).all(...params).map((row) => JSON.parse(row.body));
+  }
+
+  eventsByTypes(types = [], { since = '', limit = 0 } = {}) {
+    const list = [...new Set((Array.isArray(types) ? types : []).map((t) => String(t || '').trim()).filter(Boolean))];
+    if (!list.length) return [];
+    const placeholders = list.map(() => '?').join(', ');
+    let sql = `SELECT body FROM events WHERE event_type IN (${placeholders})`;
+    if (since) sql += ' AND timestamp >= ?';
+    sql += ' ORDER BY sequence';
+    if (Number(limit) > 0) sql += ' LIMIT ?';
+    const params = [...list, ...(since ? [since] : []), ...(Number(limit) > 0 ? [Number(limit)] : [])];
+    return this.db.prepare(sql).all(...params).map((row) => JSON.parse(row.body));
+  }
+
+  countByType() {
+    const rows = this.db.prepare('SELECT event_type, COUNT(*) AS count FROM events GROUP BY event_type').all();
+    return Object.fromEntries(rows.map((r) => [r.event_type || 'unknown', Number(r.count || 0)]));
+  }
+
+  storageStats() {
+    let dbBytes = 0;
+    try { dbBytes = statSync(this.path).size; } catch { dbBytes = 0; }
+    let walBytes = 0;
+    try { walBytes = statSync(`${this.path}-wal`).size; } catch { walBytes = 0; }
+    const countsByType = this.countByType();
+    const totalEvents = Object.values(countsByType).reduce((sum, n) => sum + Number(n || 0), 0);
+    const observedMessages = Number(this.db.prepare('SELECT COUNT(*) AS c FROM observed_messages').get()?.c || 0);
+    const outboxRows = this.db.prepare('SELECT status, COUNT(*) AS c FROM community_evidence_outbox GROUP BY status').all();
+    const outboxByStatus = Object.fromEntries(outboxRows.map((r) => [r.status || 'unknown', Number(r.c || 0)]));
+    return { dbBytes, walBytes, totalEvents, countsByType, observedMessages, outboxByStatus };
+  }
+
+  pruneRiskChecks({ now = Date.now(), zeroConfidenceMaxAgeMs = RISK_CHECK_ZERO_TTL_MS, lowConfidenceMaxAgeMs = RISK_CHECK_LOW_TTL_MS, maxKeep = RISK_CHECK_MAX_ROWS } = {}) {
+    return this.withTransaction(() => {
+      const zeroCutoff = new Date(now - zeroConfidenceMaxAgeMs).toISOString();
+      const lowCutoff = new Date(now - lowConfidenceMaxAgeMs).toISOString();
+      const r1 = this.db.prepare("DELETE FROM events WHERE event_type = 'risk_check' AND timestamp < ? AND CAST(COALESCE(json_extract(body, '$.payload.confidence'), 0) AS INTEGER) <= 0").run(zeroCutoff);
+      const r2 = this.db.prepare("DELETE FROM events WHERE event_type = 'risk_check' AND timestamp < ? AND CAST(COALESCE(json_extract(body, '$.payload.confidence'), 0) AS INTEGER) < 60").run(lowCutoff);
+      const keepLimit = Math.max(0, Math.floor(Number(maxKeep)));
+      const r3 = this.db.prepare("DELETE FROM events WHERE event_type = 'risk_check' AND sequence NOT IN (SELECT sequence FROM events WHERE event_type = 'risk_check' ORDER BY sequence DESC LIMIT ?)").run(keepLimit);
+      const capDeleted = Number(r3.changes || 0);
+      const totalDeleted = Number(r1.changes || 0) + Number(r2.changes || 0) + capDeleted;
+      if (totalDeleted > 0) {
+        this.eventsCache = null;
+        this.eventsDataVersion = null;
+        this.incrementMetric('risk_checks_pruned', totalDeleted);
+      }
+      return totalDeleted;
+    });
   }
 
   pruneOldRiskChecks(maxAgeMs = 30 * 24 * 60 * 60 * 1000) {
