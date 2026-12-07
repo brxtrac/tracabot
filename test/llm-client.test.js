@@ -140,3 +140,34 @@ test('opencode-go honors explicit model, reasoning effort, and max token overrid
     globalThis.fetch = originalFetch;
   }
 });
+
+test('completeHttp sends stream:false and parses trailing SSE data:[DONE] sentinel cleanly', async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url: String(url), body: JSON.parse(options.body), headers: options.headers });
+    return {
+      ok: true,
+      async text() {
+        return JSON.stringify({
+          choices: [{ message: { content: '{"action":"manage_banned_words","parameters":{"operation":"add","phrases":["进群了解"],"scope":"chat"}}' } }]
+        }) + 'data: [DONE]\n';
+      }
+    };
+  };
+  try {
+    const llm = new LlmClient({
+      llmProvider: 'openclaw-chat',
+      llmBaseUrl: 'http://127.0.0.1:20128',
+      llmModel: 'ocg/deepseek-v4.1-flash',
+      llmReasoningEffort: 'low',
+      llmApiKey: 'test-key'
+    });
+    const result = await llm.complete({ system: 'sys', user: 'user', maxTokens: 500 });
+    assert.equal(calls[0].body.stream, false);
+    assert.equal(result.ok, true);
+    assert.match(result.text, /manage_banned_words/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

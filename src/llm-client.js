@@ -28,6 +28,37 @@ function withTimeout(ms = 30000) {
   return { controller, done: () => clearTimeout(timeout) };
 }
 
+function parseChatJsonResponse(raw = '') {
+  const cleaned = String(raw ?? '').trim().replace(/\s*data:\s*\[DONE\]\s*$/i, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (parseError) {
+    const dataLines = cleaned
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trim())
+      .filter((item) => item && item !== '[DONE]');
+    if (dataLines.length) {
+      let mergedContent = '';
+      let lastComplete = null;
+      for (const line of dataLines) {
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed?.choices?.[0]?.message?.content !== undefined) lastComplete = parsed;
+          const delta = parsed?.choices?.[0]?.delta?.content;
+          if (typeof delta === 'string') mergedContent += delta;
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      }
+      if (lastComplete) return lastComplete;
+      if (mergedContent) return { choices: [{ message: { content: mergedContent } }] };
+    }
+    throw parseError;
+  }
+}
+
 async function postJson(url, body, token, timeoutMs, extraHeaders = {}) {
   const parsed = new URL(url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -49,6 +80,9 @@ async function postJson(url, body, token, timeoutMs, extraHeaders = {}) {
     if (!response.ok) {
       await response.body?.cancel?.().catch(() => null);
       throw new Error(`${response.status} ${response.statusText}`);
+    }
+    if (typeof response.text === 'function') {
+      return parseChatJsonResponse(await response.text());
     }
     return await response.json();
   } finally {
@@ -171,7 +205,8 @@ export class LlmClient {
       model,
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
       temperature: resolvedTemperature,
-      max_tokens: resolvedMaxTokens
+      max_tokens: resolvedMaxTokens,
+      stream: false
     };
     if (effort) body.reasoning_effort = effort;
     const extraHeaders = isOpenCodeGo
@@ -223,7 +258,8 @@ export class LlmClient {
           model,
           messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
           temperature: resolvedTemperature,
-          max_tokens: maxTokens
+          max_tokens: maxTokens,
+          stream: false
         };
         if (effort) payload.reasoning_effort = effort;
         const response = await postJson(`${base}/chat/completions`, payload, discovered.token, timeoutMs);
@@ -236,7 +272,8 @@ export class LlmClient {
       model: discovered.model || 'default',
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
       temperature: resolvedTemperature,
-      max_tokens: maxTokens
+      max_tokens: maxTokens,
+      stream: false
     };
     if (effort) body.reasoning_effort = effort;
     for (const path of OPENCLAW_CHAT_PATHS) {
