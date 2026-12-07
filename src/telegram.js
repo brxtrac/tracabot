@@ -1308,6 +1308,39 @@ export class TelegramShieldBot {
     });
   }
 
+  async maybeRestoreFalselyRestrictedMember(chatId, target = {}, admin = {}) {
+    const targetId = String(target?.id || '');
+    if (!chatId || !/^\d{4,24}$/.test(targetId)) return false;
+    const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
+    let latestRestrictMs = 0;
+    let latestRestoreMs = 0;
+    for (const event of this.store.all()) {
+      if (!sameChat(eventChatKey(event), chatId)) continue;
+      const subjectId = String(event.payload?.target?.id || event.user?.id || '');
+      if (subjectId !== targetId) continue;
+      const ts = Date.parse(event.timestamp || '') || 0;
+      if (!ts) continue;
+      if (event.event_type === 'restrict_executed' && event.payload?.source === 'tracabot_campaign_protection' && ts >= dayAgo) {
+        if (ts > latestRestrictMs) latestRestrictMs = ts;
+      } else if (event.event_type === 'restrict_restored' && ts > latestRestoreMs) {
+        latestRestoreMs = ts;
+      }
+    }
+    if (!latestRestrictMs || latestRestoreMs >= latestRestrictMs) return false;
+    const caps = await this.getGroupCapabilities(chatId).catch(() => null);
+    if (!caps?.canRestrictMembers) return false;
+    const ok = await this.restoreMemberPermissions(chatId, Number(targetId) || targetId).then(() => true).catch(() => false);
+    if (!ok) return false;
+    await this.record('restrict_restored', { chat: { id: chatId }, from: target }, {
+      target,
+      target_key: targetKey(target),
+      restored_by: admin,
+      reason: 'admin_rejected_false_positive_flag',
+      local_only: true
+    }, { writeDkg: false });
+    return true;
+  }
+
   async groupAccessLink(chat = {}) {
     if (chat.username) return `https://t.me/${String(chat.username).replace(/^@/, '')}`;
     if (chat.invite_link) return chat.invite_link;
@@ -3572,7 +3605,8 @@ export class TelegramShieldBot {
     const reason = messageText(message).replace(/@(?:tracabot|tracethembot)\b/ig, '').trim() || 'natural-language false positive review';
     const { reviewed, artifactWrites } = await this.recordReviewDecisionForEvents(message, targetEvents, 'reject', reason, { target, evidencePrefix: 'natural language admin rejected scam flag' });
     const displayTarget = reviewed[0]?.user || reviewed[0]?.payload?.target || target;
-    await this.sendCommandReply(message.chat.id, `✅ Marked ${userMention(displayTarget)} as false positive and cleared ${reviewed.length} pending review${reviewed.length === 1 ? '' : 's'}.`, { reply_to_message_id: message.message_id, parse_mode: 'HTML' });
+    const restored = await this.maybeRestoreFalselyRestrictedMember(eventChatKey(reviewed[0]) || message.chat.id, displayTarget, actorFromMessage(message)).catch(() => false);
+    await this.sendCommandReply(message.chat.id, `✅ Marked ${userMention(displayTarget)} as false positive and cleared ${reviewed.length} pending review${reviewed.length === 1 ? '' : 's'}.${restored ? ' Restored chat permissions.' : ''}`, { reply_to_message_id: message.message_id, parse_mode: 'HTML' });
     for (const { reviewedEvent, event } of artifactWrites) {
       this.recordConversationArtifact(message, { risk: { confidence: 80, local_confidence: 80, scam_type: 'false_positive', evidence: [`false positive correction for ${reviewedEvent.id}: ${reason}`] }, text: reason, artifactKind: 'false_positive_signal', conversationRole: 'moderator', sourceEventIds: [reviewedEvent.id, event.id], operatorNote: reason, forceDkg: true })
         .catch((error) => console.error(`False positive artifact write failed after review ${event.id}: ${error instanceof Error ? error.message : String(error)}`));
@@ -4136,7 +4170,7 @@ export class TelegramShieldBot {
         canBan,
         canDelete,
         autoDelete: this.config.autonomousAutoDelete !== false && this.config.autoDelete !== false,
-        autoRestrict: this.config.autoRestrict !== false,
+        autoRestrict: this.config.autoRestrict === true,
         allowActiveScamAutoBan: this.config.autoBan !== false
       }
     });
@@ -8998,6 +9032,7 @@ export class TelegramShieldBot {
       this.store.incrementMetric?.(finalDecision === 'confirm' ? 'reviews_confirmed' : 'reviews_rejected');
       let enforcement;
       let reviewed;
+      let restored = false;
       try {
         const enforcementKey = `review:v2:${chatId}:${reviewBatchId}:confirm`;
         enforcement = finalDecision === 'confirm'
@@ -9037,6 +9072,9 @@ export class TelegramShieldBot {
             delete_failure_count: enforcement.failed,
             evidence: [`admin confirmed review ${event.id}; user banned and ${enforcement.deleted}/${enforcement.attempted} known messages deleted`]
           }, { idempotencyKey: `${decisionKey}:ban` });
+        } else if (finalDecision === 'reject') {
+          const restoreChatId = eventChatKey(event) || chatId;
+          restored = await this.maybeRestoreFalselyRestrictedMember(restoreChatId, target, from).catch(() => false);
         }
         this.store.completeEffect?.(decisionKey, { decision: finalDecision, reviewed: reviewed.length });
       } catch (error) {
@@ -9049,7 +9087,9 @@ export class TelegramShieldBot {
         ? enforcement.banned
           ? `\nBanned ${userMention(target)} and deleted ${enforcement.deleted}/${enforcement.attempted} known messages.`
           : `\nEnforcement not applied: ${escapeHtml(enforcement.reason.replaceAll('_', ' '))}.`
-        : '';
+        : restored
+          ? `\nRestored chat permissions for ${userMention(target)}.`
+          : '';
       await this.editInteractiveMessage(chatId, message.message_id, `${finalDecision === 'confirm' ? '🚫 Confirmed scam.' : '✅ Rejected flag as false positive.'}${enforcementLine}${cleared}\n\nSaving evidence to TRACaBot context memory.`, [[button('↩️ Back to queue', callbackData('review-list', requester)), button('✖️ Close', callbackData('close', requester))]], { parse_mode: 'HTML' });
       return true;
     }

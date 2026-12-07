@@ -290,13 +290,13 @@ export function extractCampaignIndicators({
     ...(Array.isArray(risk.patterns) ? risk.patterns : [])
   ].map((p) => publicEvidencePattern(p) || String(p || '').trim()).filter(Boolean))].slice(0, 10);
 
-  const promoSpamWithLink = /\b(?:buy now|limited time|promo(?:tion)?|discount code|free spins|casino|betting|bet now|referral code|bonus|giveaway|claim now|dm me|join (?:my|our|this) (?:channel|group))\b/i.test(normalizedText)
+  const promoSpamWithLink = /\b(?:free spins|casino|betting|bet now|referral code|claim\s+(?:your\s+)?(?:bonus|reward|airdrop|prize|tokens?|usdt|eth|btc)|claim\s+now|bonus\s+now|free\s+(?:bonus|usdt|crypto|money|cash)|giveaway)\b/i.test(normalizedText)
     && (exactHostnames.length > 0 || telegramTargets.length > 0 || wallets.length > 0);
 
-  const substantivePatterns = patterns.filter((p) => !['impersonation', 'urgency-pressure'].includes(p));
+  const substantivePatterns = patterns.filter((p) => !['impersonation', 'urgency-pressure', 'investment-partnership-lure'].includes(p));
   const hasScamContent = !warningContext && Boolean(
-    risk.is_scam
-    || Number(risk.confidence || 0) >= 40
+    risk.is_scam === true
+    || Number(risk.confidence || 0) >= 70
     || substantivePatterns.length > 0
     || promoSpamWithLink
   );
@@ -954,6 +954,10 @@ export function detectCampaignClusters({
       reasons.push(`Single-root ${bucket.indicatorType.replace(/_/g, ' ')} signal awaiting independent corroboration`);
     }
 
+    const rootKeys = [...bucket.roots.keys()];
+    const externalRootCount = rootKeys.filter((k) => !k.startsWith('wave:')).length;
+    const localWaveOnly = rootKeys.length > 0 && externalRootCount === 0;
+
     clusters.push({
       detectorVersion: CAMPAIGN_DETECTOR_VERSION,
       campaignKey: bucket.campaignKey,
@@ -971,6 +975,8 @@ export function detectCampaignClusters({
       distinctCommunityCount,
       affectedCommunityIds: [...bucket.communityIds],
       independentRootCount,
+      externalRootCount,
+      localWaveOnly,
       corroboratedRootCount: bucket.corroboratedRootCount,
       adminVerifiedCount: bucket.adminVerifiedCount,
       creatorVerifiedCount: bucket.creatorVerifiedCount,
@@ -1025,10 +1031,22 @@ export function matchMessageToCampaigns({
     template: 2,
     ban_history_alias: 1
   };
+  const targetId = indicators.targetId;
+  const isSelfOnlyWaveCluster = (cluster) => Boolean(
+    cluster
+    && cluster.status !== 'confirmed_campaign'
+    && cluster.localWaveOnly === true
+    && Number(cluster.distinctActorCount || 0) <= 1
+    && Number(cluster.dkgRootCount || 0) === 0
+    && Number(cluster.adminVerifiedCount || 0) === 0
+    && Number(cluster.creatorVerifiedCount || 0) === 0
+    && Number(cluster.banHistoryActorCount || 0) === 0
+    && (!targetId || !Array.isArray(cluster.distinctActorIds) || !cluster.distinctActorIds.length || cluster.distinctActorIds.every((id) => String(id) === targetId))
+  );
   const byKey = new Map((clusters || []).map((cluster) => [cluster.campaignKey, cluster]));
   const matches = indicators.campaignKeys
     .map((key) => byKey.get(key))
-    .filter(Boolean)
+    .filter((cluster) => cluster && !isSelfOnlyWaveCluster(cluster))
     .sort((a, b) => (
       (b.status === 'confirmed_campaign' ? 1 : 0) - (a.status === 'confirmed_campaign' ? 1 : 0)
       || (typePriority[b.indicatorType] || 0) - (typePriority[a.indicatorType] || 0)

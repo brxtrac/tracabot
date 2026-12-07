@@ -456,8 +456,17 @@ export function mergeLlmFallbackVerdict({ risk = {}, llmOutcome = null, config =
   const rawMin = Number(cfg.llmScamReasoningMinConfidence || 85);
   const minConf = Math.max(70, Math.min(100, Number.isFinite(rawMin) ? rawMin : 85));
   const corroborators = asArray(llmOutcome.structural?.concreteCorroborators);
+  const strongCorroboration = corroborators.length >= 2
+    || corroborators.includes('wallet_address')
+    || corroborators.includes('swm_or_campaign_match')
+    || corroborators.includes('hidden_text_link')
+    || (corroborators.length >= 1 && (
+      Number(base.confidence || 0) >= 40
+      || base.has_hard_scam_signal === true
+      || llmOutcome.structural?.hasNonLatin === true
+    ));
   const corroborated =
-    verdict.confidence >= minConf && corroborators.length > 0 && base.warning_context !== true;
+    verdict.confidence >= minConf && strongCorroboration && base.warning_context !== true;
   const evidence = asArray(base.evidence);
 
   if (!corroborated) {

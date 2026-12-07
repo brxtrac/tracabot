@@ -35,10 +35,9 @@ const PARTNERSHIP_LURE_PATTERNS = [
   /\b(partnership|collab(?:oration)?|listing|marketing)\s+(proposal|offer|opportunity)\b/i
 ];
 const DM_HELP_PATTERNS = [
-  /\b(dm|pm|message|inbox)\s+(me|us|support|admin|moderator|mod)\b/i,
-  /\b(contact|reach out to)\s+(me|support|admin|moderator|mod)\b/i,
-  /\bneed\s+help\b.*\b(dm|pm|message|inbox|contact)\b/i,
-  /\b(help|support)\b.*\b(dm|pm|message|inbox)\b/i
+  /\b(?:dm|pm|message|inbox|contact|reach out to)\s+(?:support|admin|moderator|mod)\b/i,
+  /\b(?:dm|pm|message|inbox|contact|reach out to)\s+(?:me|us)\b[^.!?\n]{0,60}\b(?:help|support|assist(?:ance)?|wallet|fix|resolve|verify|validate|sync|connect|claim|recover(?:y)?|account|funds|refund|airdrop|bonus|reward|giveaway|signal|profit|invest(?:ment)?|withdraw(?:al)?|deposit|unlock|restore|ticket)\b/i,
+  /\b(?:need\s+help|can\s+help|here\s+to\s+help|for\s+help|help\s+with|support|wallet\s+issue|account\s+issue|claim|recover(?:y)?|funds)\b[^.!?\n]{0,60}\b(?:dm|pm|message|inbox|contact|reach out to)\s+(?:me|us|support|admin|moderator|mod)\b/i
 ];
 
 function matchesAny(text, terms) {
@@ -168,7 +167,23 @@ export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
     evidence.push(`DKG Shared Memory reports for this actor: ${globalIntel.reportsAcrossCommunities}`);
   }
 
-  const confidence = Math.max(0, Math.min(99, score));
+  const hasHardScamSignal = !warningContext && Boolean(
+    lures.length
+    || walletLures.length
+    || explicitSeedTheft
+    || multilingualOffer.matched
+    || investmentTestimonials.length
+    || gamblingPromotion.matched
+    || tradingOrRecovery.matched
+    || adminCopycats.length
+    || adminRenameCopycat
+    || (identityImpersonation.length && (links.length || walletLures.length || lures.length || dmHelp.length))
+  );
+  const rawConfidence = Math.max(0, Math.min(99, score));
+  const hasGlobalIntel = !warningContext && Number(globalIntel?.reportsAcrossCommunities || 0) > 0;
+  const confidence = (!hasHardScamSignal && !partnershipLures.length && !hasGlobalIntel && rawConfidence >= 70)
+    ? 69
+    : rawConfidence;
   const looksLikeTestimonial = /\bfrom\s+(?:zero|nothing)\b|\bwithin\s+(?:the\s+past\s+)?\d+\s+(?:months?|weeks?|days?)\b|\b(?:months?|weeks?|days?)\s+ago\b|\bmr\s+[a-z]+\b/i.test(normalizedText);
   const scamType = (tradingOrRecovery.kind && !partnershipLures.length && !looksLikeTestimonial)
     ? tradingOrRecovery.kind
@@ -189,7 +204,9 @@ export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
                 : 'other';
   const isScam = confidence >= 70;
   const recommendedAction = confidence >= 90 ? 'ban' : confidence >= 70 ? 'warn' : 'ignore';
-  const templateFingerprint = !warningContext && (score >= 40 || multilingualOffer.matched) ? scamTemplateFingerprint(normalizedText) : '';
+  const templateFingerprint = !warningContext && ((hasHardScamSignal && confidence >= 60) || multilingualOffer.matched)
+    ? scamTemplateFingerprint(normalizedText)
+    : '';
 
   return {
     is_scam: isScam,
@@ -199,6 +216,7 @@ export function analyzeMessage({ text = '', user = {}, globalIntel = null }) {
     recommended_action: recommendedAction,
     warning_context: warningContext,
     concrete_signal_count: concreteSignalCount,
+    has_hard_scam_signal: hasHardScamSignal,
     template_fingerprint: templateFingerprint,
     explanation: isScam
       ? `Likely ${scamType} scam based on message content and shared intelligence.`

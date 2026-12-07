@@ -442,3 +442,160 @@ test('audit regression: non-admin banlist/stats denied, promoted ban single-coun
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('audit regression: production false positives (a_51_50 advisory, mod/now, 1-char admin, legit dev release) never mute/delete/ban and real scams still enforce', async () => {
+  const advisoryText = "Hi @branarakic @zigadre @tomazlevak — I just submitted a private GitHub Security Advisory on OriginTrail/dkg (GHSA-hqcm-9848-jr5q, under a-51-50) for a verified security issue in DKG v10.1.3, with a PoC and a tested patch ready if you'd like it on a private fork. I'm still finishing a deeper local security review of v10.1.3 and have already verified several additional findings across other components. Happy to share them responsibly once you've had a look at this one — feel free to DM me, and let me know if you have a security bounty/grant program or handle these via GHSA credits only";
+  const advisoryRisk = analyzeMessage({ text: advisoryText, user: { id: 579572435, username: 'a_51_50', first_name: 'a-51-50' } });
+  assert.equal(advisoryRisk.confidence, 0);
+  assert.equal(advisoryRisk.is_scam, false);
+  assert.equal(advisoryRisk.has_hard_scam_signal, false);
+  assert.equal(advisoryRisk.template_fingerprint, '');
+
+  // Direct policy & LLM-reasoner edge guards
+  const waveOnlySuspected = evaluateAutonomousEnforcement({
+    target: { id: 579572435 },
+    risk: { is_scam: false, confidence: 65, concrete_signal_count: 1, patterns: ['phishing-link'] },
+    campaignMatch: {
+      bestMatch: {
+        campaignKey: 'template:tpl_sha256:abbb4a6b910bf758557052aa',
+        indicatorType: 'template',
+        status: 'suspected_campaign',
+        confidence: 70,
+        localWaveOnly: true,
+        evidenceRootIds: ['wave:1234']
+      }
+    },
+    chatId: '-100555',
+    policy: { enabled: true, autoRestrict: true, autoDelete: true, canBan: true, canDelete: true, findingProvenance: 'target_authored' }
+  });
+  assert.equal(waveOnlySuspected.action, 'flag');
+
+  const aliasSuspected = evaluateAutonomousEnforcement({
+    target: { id: 579572436 },
+    risk: { is_scam: false, confidence: 65, concrete_signal_count: 1, patterns: [] },
+    campaignMatch: {
+      bestMatch: {
+        campaignKey: 'ban_history_alias:somegroup',
+        indicatorType: 'ban_history_alias',
+        status: 'suspected_campaign',
+        confidence: 70,
+        banHistoryActorCount: 1,
+        evidenceRootIds: ['dkg-ban-1']
+      }
+    },
+    chatId: '-100555',
+    policy: { enabled: true, autoRestrict: true, autoDelete: true, canBan: true, canDelete: true, findingProvenance: 'target_authored' }
+  });
+  assert.equal(aliasSuspected.action, 'flag');
+
+  const noHardSignalMulti = evaluateAutonomousEnforcement({
+    target: { id: 579572437 },
+    risk: { is_scam: true, confidence: 95, concrete_signal_count: 4, has_hard_scam_signal: false, domains: ['my-project.org'], patterns: ['urgency-pressure', 'impersonation'] },
+    campaignMatch: { indicators: { domains: ['my-project.org'] }, bestMatch: null, confirmedMatch: null },
+    chatId: '-100555',
+    policy: { enabled: true, allowActiveScamAutoBan: true, autoRestrict: true, autoDelete: true, canBan: true, canDelete: true, findingProvenance: 'target_authored' }
+  });
+  assert.equal(noHardSignalMulti.action, 'flag');
+
+  const weakLlmSingleLink = mergeLlmFallbackVerdict({
+    risk: { is_scam: false, confidence: 15, evidence: ['Suspicious link or claim-link pattern'], domains: ['my-project.org'], has_hard_scam_signal: false },
+    llmOutcome: {
+      ok: true,
+      structural: { concreteCorroborators: ['external_domain'] },
+      verdict: { is_scam: true, confidence: 92, scam_type: 'phishing', english_summary: 'Link mentioned.', matches_swm_pattern: false, reasoning: 'External URL.' }
+    }
+  });
+  assert.equal(weakLlmSingleLink.llm_corroborated, false);
+  const weakLlmDecision = evaluateAutonomousEnforcement({
+    target: { id: 579572438 },
+    risk: weakLlmSingleLink,
+    campaignMatch: null,
+    chatId: '-100555',
+    policy: { enabled: true, allowActiveScamAutoBan: true, canBan: true, findingProvenance: 'target_authored' }
+  });
+  assert.equal(weakLlmDecision.action, 'flag');
+
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-reg-fp-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const { bot, calls } = makeTestBot({
+      store,
+      config: { adminUsernames: new Set(['k', 'brx86']), autonomousCampaignAutoBan: true, autoRestrict: true, autoDelete: true, autoBan: true }
+    });
+    const chat = { id: -100555, title: 'OriginTrail V10 Red Team', type: 'supergroup' };
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. a_51_50 advisory
+    await bot.handleMessage({ chat, from: { id: 579572435, username: 'a_51_50', first_name: 'a-51-50' }, message_id: 3430, date: nowSec, text: advisoryText });
+    // 2. RonsenBurnsen ("mod" + "now")
+    await bot.handleMessage({ chat, from: { id: 610001, username: 'RonsenBurnsen', first_name: 'Ronsen' }, message_id: 3431, date: nowSec + 1, text: 'Hey can a mod check if the node upgrade docs are live now?' });
+    // 3. Da_Magician with 1-char admin 'k'
+    await bot.handleMessage({ chat, from: { id: 610002, username: 'Da_Magician', first_name: 'Da Magician' }, message_id: 3432, date: nowSec + 2, text: 'I can explain how staking works if you have questions' });
+    // 4. Legitimate developers sharing release announcement twice in 1 minute
+    const releaseText = 'Our official v2 release is live now at https://my-project.org — DM me if you need help with setup!';
+    await bot.handleMessage({ chat, from: { id: 610003, username: 'dev_alice', first_name: 'Alice' }, message_id: 3433, date: nowSec + 3, text: releaseText });
+    await bot.handleMessage({ chat, from: { id: 610004, username: 'dev_bob', first_name: 'Bob' }, message_id: 3434, date: nowSec + 4, text: releaseText });
+
+    const fpIds = new Set([579572435, 610001, 610002, 610003, 610004]);
+    assert.equal(calls.some((c) => ['banChatMember', 'restrictChatMember', 'deleteMessage'].includes(c.method) && fpIds.has(Number(c.payload.user_id || 0))), false);
+    assert.equal(calls.some((c) => c.method === 'deleteMessage' && [3430, 3431, 3432, 3433, 3434].includes(c.payload.message_id)), false);
+    assert.equal(store.all().some((e) => ['risk_review_needed', 'autonomous_campaign_detected'].includes(e.event_type) && fpIds.has(Number(e.user?.id || 0))), false);
+
+    // 5. Real multi-actor airdrop/wallet scam wave STILL auto-bans!
+    await bot.handleMessage({ chat, from: { id: 990001, username: 'scammer1', first_name: 'Claim1' }, message_id: 3501, date: nowSec + 10, text: 'URGENT claim your free USDT airdrop now verify your wallet at https://airdrop-steal.example' });
+    await bot.handleMessage({ chat, from: { id: 990002, username: 'scammer2', first_name: 'Claim2' }, message_id: 3502, date: nowSec + 11, text: 'Hurry claim airdrop bonus connect your wallet fast at https://airdrop-steal.example' });
+    const bannedIds = new Set(calls.filter((c) => c.method === 'banChatMember').map((c) => Number(c.payload.user_id)));
+    assert.equal(bannedIds.has(990001), true);
+    assert.equal(bannedIds.has(990002), true);
+    assert.equal(fpIds.has(990001), false);
+
+    await bot.shutdown();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit regression: rejecting a pending review flag automatically unmutes falsely restricted users', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-reg-unmute-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const chat = { id: -100555, title: 'OriginTrail V10 Red Team', type: 'supergroup' };
+    const fpUser = { id: 579572435, username: 'a_51_50', first_name: 'a-51-50' };
+    const ts = new Date().toISOString();
+    store.append({
+      id: 'restrict-fp-1',
+      event_type: 'restrict_executed',
+      timestamp: ts,
+      chat,
+      user: fpUser,
+      payload: { target: fpUser, target_key: 'id:579572435', source: 'tracabot_campaign_protection', confidence: 40 }
+    });
+    const reviewEv = {
+      id: 'review-fp-1234567890',
+      event_type: 'risk_review_needed',
+      timestamp: ts,
+      chat,
+      user: fpUser,
+      payload: { target: fpUser, target_key: 'id:579572435', confidence: 40, recommended_action: 'admin_review' }
+    };
+    store.append(reviewEv);
+
+    const { bot, calls } = makeTestBot({ store });
+    await bot.handleCallbackQuery({
+      id: 'cb-reject-fp',
+      from: { id: 1, username: 'admin' },
+      data: `tc:v1:review-reject:1:${reviewEv.id.slice(0, 16)}`,
+      message: { message_id: 90, chat }
+    });
+
+    const restoreCall = calls.find((c) => c.method === 'restrictChatMember' && Number(c.payload.user_id) === 579572435 && c.payload.until_date === 0);
+    assert.ok(restoreCall);
+    assert.equal(restoreCall.payload.permissions.can_send_messages, true);
+    assert.ok(store.all().some((e) => e.event_type === 'restrict_restored' && Number(e.payload?.target?.id) === 579572435));
+    await bot.shutdown();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

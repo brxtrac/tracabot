@@ -10,7 +10,7 @@ const CONFUSABLE_CHAR_MAP = Object.freeze({
   τ: 't', Τ: 'T', χ: 'x', Χ: 'X'
 });
 const GAMBLING_CONTEXT = /\b(?:casino|gambl(?:e|ing)|sportsbooks?|bet(?:s|ting)?|wager(?:s|ing)?|slots?|jackpots?|roulette|poker)\b/i;
-const PROMOTIONAL_OFFER = /\b(?:bonuses?|free\s+(?:money|cash|credit)|giveaways?|new\s+(?:players?|users?|customers?)|sign[ -]?up|welcome\s+(?:offers?|bonuses?)|dropping\s+\$?\s*\d|claim\s+\$?\s*\d)\b/i;
+const PROMOTIONAL_OFFER = /\b(?:bonus(?:es)?|free\s+(?:money|cash|credit)|giveaways?|new\s+(?:players?|users?|customers?)|sign[ -]?up|welcome\s+(?:offers?|bonus(?:es)?)|dropping\s+\$?\s*\d|claim\s+\$?\s*\d)\b/i;
 const PRESSURE_OR_PAYMENT = /\b(?:urgent|hurry|last chance|limited|now|expires?|instant(?:ly)?|get in|hit(?:s)?\s+(?:your\s+)?wallet|funds?\s+(?:hit|arrive|credit))\b/i;
 const PROMOTIONAL_ACTION = /\b(?:claim\s+(?:the\s+)?bonus|claim\s+\$?\s*\d|sign[ -]?up\s+now|join\s+now|get\s+in\s+now|funds?\s+(?:hit|arrive|credit)(?:s)?\s+(?:your\s+)?wallet|wallet\s+instant(?:ly)?)\b/i;
 const WARNING_CONTEXT = /\b(?:do not|don't|never)\s+(?:click|trust|send|share|pay|invest|connect|approve|claim|join|sign|visit|open|follow|use|enter|scan)\b|\b(?:admins?|mods?|moderators?|please|we)\s+warn\b|\b(?:scam alert|scammers?\s+(?:are|is|will|may|have|say)|report(?:ed|ing)?\s+(?:this|these)|example of)\b|\b(?:warning|warned|beware|heads?\s*up)\b(?=.{0,80}\b(?:scam(?:mer)?s?|phish(?:ing)?|fraud|fake|impersonat|drainer|malicious|suspicious|do not|don't|never|avoid|watch out|not real|be careful)\b)|\b(?:scam(?:mer)?s?|phish(?:ing)?|fraud|fake|impersonat|drainer|malicious|suspicious|do not|don't|never|avoid|watch out|not real|be careful)\b.{0,80}\b(?:warning|warned|beware|heads?\s*up)\b/i;
