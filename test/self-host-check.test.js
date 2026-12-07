@@ -24,7 +24,7 @@ function runCheck(dir) {
   return spawnSync('bash', ['scripts/self-host.sh', '--check'], { cwd: dir, encoding: 'utf8' });
 }
 
-test('--check never creates .env on a clean checkout and fails until it exists', () => {
+test('--check never creates .env on a clean checkout and fails until it exists', { skip: process.platform === 'win32' }, () => {
   const dir = makeCheckout();
   const result = runCheck(dir);
 
@@ -33,7 +33,7 @@ test('--check never creates .env on a clean checkout and fails until it exists',
   assert.equal(existsSync(join(dir, '.env')), false);
 });
 
-test('--check is read-only for an existing .env, including its mode', () => {
+test('--check is read-only for an existing .env, including its mode', { skip: process.platform === 'win32' }, () => {
   const dir = makeCheckout();
   const envPath = join(dir, '.env');
   const bytes = 'TELEGRAM_BOT_TOKEN=your-bot-token\nTRACABOT_ADMINS=123456789\n';
@@ -50,7 +50,7 @@ test('--check is read-only for an existing .env, including its mode', () => {
   assert.equal(statSync(envPath).mtimeMs, mtimeBefore);
 });
 
-test('--check passes a real token with local-only DKG flags and still does not chmod', () => {
+test('--check passes a real token with local-only DKG flags and still does not chmod', { skip: process.platform === 'win32' }, () => {
   const dir = makeCheckout();
   const envPath = join(dir, '.env');
   writeFileSync(

@@ -1,9 +1,14 @@
 name: Publish npm package
 
 on:
-  release:
-    types: [published]
+  # README.md and docs/DEVELOPMENT_PLAN.md prohibit unapproved public release.
   workflow_dispatch:
+    inputs:
+      confirm_public_release:
+        description: Type RELEASE_PUBLIC_CONFIRMED to authorize public npm publish (repository is private by default)
+        required: true
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -11,8 +16,8 @@ permissions:
 
 jobs:
   publish:
-    # Manual runs may only publish from main; releases publish their tag.
-    if: ${{ github.event_name == 'release' || github.ref == 'refs/heads/main' }}
+    # Manual runs may only publish from main after explicit public-release confirmation.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_public_release == 'RELEASE_PUBLIC_CONFIRMED' }}
     runs-on: ubuntu-latest
     # Configure required reviewers on this environment in the repo settings.
     environment: npm-publish

@@ -62,7 +62,7 @@ test('setup check requires a pseudonym key for DKG writes and blocks empty proje
   assert.equal(configured.ok, true);
 });
 
-test('setup check reports .env permissions without reading values into output', () => {
+test('setup check reports .env permissions without reading values into output', { skip: process.platform === 'win32' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'tracabot-setup-'));
   const path = join(dir, '.env');
   writeFileSync(path, 'TELEGRAM_BOT_TOKEN=123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi\n');

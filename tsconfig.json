@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": false,
+    "skipLibCheck": true
+  },
+  "include": [
+    "src/auto-ban-policy.js",
+    "src/protection-policy.js",
+    "src/evidence-policy.js",
+    "src/community-evidence.js",
+    "src/campaign-detector.js",
+    "src/scam-analyzer.js",
+    "src/risk-engine.js",
+    "src/hostname-advisory.js"
+  ]
+}

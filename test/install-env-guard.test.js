@@ -30,7 +30,7 @@ test('manual install docs never copy .env.example over an existing .env', () => 
   assert.match(doc, /existing installation preserves `\.env`/);
 });
 
-test('the documented manual command preserves an existing .env byte-for-byte and sets 0600', () => {
+test('the documented manual command preserves an existing .env byte-for-byte and sets 0600', { skip: process.platform === 'win32' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'tracabot-env-guard-'));
   const snippet = manualEnvSnippet();
   const existing = 'TELEGRAM_BOT_TOKEN=123:keep\nTRACABOT_ADMINS=42\nTRACABOT_DKG_PSEUDONYM_KEY=keep-this-key\n';
@@ -45,7 +45,7 @@ test('the documented manual command preserves an existing .env byte-for-byte and
   }
 });
 
-test('the documented manual command creates a missing .env with mode 0600', () => {
+test('the documented manual command creates a missing .env with mode 0600', { skip: process.platform === 'win32' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'tracabot-env-create-'));
   const example = 'TELEGRAM_BOT_TOKEN=replace-me\nTRACABOT_ADMINS=42\n';
   writeFileSync(join(dir, '.env.example'), example);

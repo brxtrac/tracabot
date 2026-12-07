@@ -24,7 +24,7 @@ function successfulChild() {
   return child;
 }
 
-test('default curator cleanup runs without an injected finishSession', async () => {
+test('default curator cleanup runs without an injected finishSession', { skip: process.platform === 'win32' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tracabot-cleanup-'));
   const path = process.env.PATH;
   const log = join(dir, 'cleanup.log');
