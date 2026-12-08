@@ -42,6 +42,8 @@ import { curateForwardedReports, FORWARDED_CURATION_LIMITS } from './forwarded-c
 import {
   banEvidenceRecord,
   banWithdrawalRecord,
+  botBanEvidenceRecord,
+  botBanWithdrawalRecord,
   enqueueCommunityEvidence,
   formatCommunityCheck,
   projectCommunityEvidence,
@@ -3612,6 +3614,9 @@ export class TelegramShieldBot {
       writeDkg: false,
       idempotencyKey: extra.idempotencyKey || ''
     });
+    if (this.banContextSharingAllowed(message.chat?.id) && !this.config.testMode) {
+      await this.enqueueCommunityEvidenceRecord(botBanEvidenceRecord(event, { config: this.config }));
+    }
     Promise.resolve()
       .then(async () => {
         if (this.banContextSharingAllowed(message.chat?.id) && !this.config.testMode && hasEvidenceForDkg('ban_executed', payload)) {
@@ -4177,7 +4182,7 @@ export class TelegramShieldBot {
       && this.banEventTargets(event, resolved.id)
     ));
     if (priorBan && !this.autoBanOverturned(priorBan.id)) {
-      await this.record('review_overturned', { ...message, from: resolved }, {
+      const overturnEvent = await this.record('review_overturned', { ...message, from: resolved }, {
         target_event_id: priorBan.id,
         evidence_root_ids: this.localProtectionLineage(priorBan),
         review_decision: 'reject',
@@ -4192,6 +4197,15 @@ export class TelegramShieldBot {
         reason: boundedText(reason || 'admin unbanned user via AI co-admin', 300),
         evidence: [`Current group admin unbanned user via AI co-admin for ban ${priorBan.id}`]
       }, { writeDkg: false });
+      const banDenied = sharingDenied(priorBan.payload || {});
+      if (!banDenied && this.banContextSharingAllowed(chatId) && !this.config.testMode) {
+        const isNativeBan = priorBan.payload?.source === 'native_chat_member_admin_ban'
+          || priorBan.payload?.enforcement_observed_from === 'telegram_chat_member';
+        const withdrawal = isNativeBan
+          ? banWithdrawalRecord({ banEvent: priorBan, unbanEvent: overturnEvent, config: this.config })
+          : botBanWithdrawalRecord({ banEvent: priorBan, unbanEvent: overturnEvent, config: this.config });
+        await this.enqueueCommunityEvidenceRecord(withdrawal);
+      }
     }
     await this.record('unban_executed', { ...message, from: resolved }, {
       target: resolved,
@@ -6537,12 +6551,18 @@ export class TelegramShieldBot {
     const deleteMessages = this.chatAutoDeleteEnabled(message.chat?.id);
     const result = await this.enforceConfirmedScam(message.chat.id, target, [message.message_id].filter(Boolean), effectKey, { deleteMessages });
     if (!result.banned) return false;
-    await this.record('ban_executed', { ...message, from: target }, {
-      ...risk, target, target_key: targetKey(target), admin_verified: false,
+    const banContext = this.buildBanContext(message.chat?.id, target.id, Date.now());
+    const event = await this.record('ban_executed', { ...message, from: target }, {
+      ...risk,
+      ...(banContext && banContext.observed_message_count > 0 ? { ban_context: banContext } : {}),
+      target, target_key: targetKey(target), admin_verified: false,
       source: 'confirmed_campaign_auto_ban', auto_ban_reason: decision.reason,
       evidence_root_ids: decision.roots, confidence: 100,
       evidence: [...(risk.evidence || []), `Auto-ban based on active same-chat local admin review roots: ${decision.roots.join(', ')}`]
     }, { writeDkg: this.banContextSharingAllowed(message.chat?.id), idempotencyKey: `${effectKey}:evidence` });
+    if (this.banContextSharingAllowed(message.chat?.id) && !this.config.testMode) {
+      await this.enqueueCommunityEvidenceRecord(botBanEvidenceRecord(event, { config: this.config }));
+    }
     return true;
   }
 
@@ -7525,7 +7545,8 @@ export class TelegramShieldBot {
           idempotencyKey: decisionKey
         }));
         if (finalDecision === 'confirm' && enforcement.banned) {
-          await this.record('ban_executed', { ...callbackMessage, from: target }, {
+          const banContext = target?.id ? this.buildBanContext(chatId, target.id, Date.now()) : null;
+          const banEvent = await this.record('ban_executed', { ...callbackMessage, from: target }, {
             target,
             target_key: targetKey(target),
             moderator: from,
@@ -7537,11 +7558,15 @@ export class TelegramShieldBot {
             review_batch_event_ids: reviewBatchEventIds,
             review_batch_cutoff: reviewBatchCutoff,
             reason,
+            ...(banContext && banContext.observed_message_count > 0 ? { ban_context: banContext } : {}),
             deleted_message_count: enforcement.deleted,
             delete_attempt_count: enforcement.attempted,
             delete_failure_count: enforcement.failed,
             evidence: [`admin confirmed review ${event.id}; user banned and ${enforcement.deleted}/${enforcement.attempted} known messages deleted`]
           }, { idempotencyKey: `${decisionKey}:ban` });
+          if (this.banContextSharingAllowed(eventChatKey(event) || chatId) && !this.config.testMode) {
+            await this.enqueueCommunityEvidenceRecord(botBanEvidenceRecord(banEvent, { config: this.config }));
+          }
         } else if (finalDecision === 'reject') {
           const restoreChatId = eventChatKey(event) || chatId;
           restored = await this.maybeRestoreFalselyRestrictedMember(restoreChatId, target, from).catch(() => false);
@@ -8080,7 +8105,12 @@ export class TelegramShieldBot {
       writeDkg: !sourceDenied && this.banContextSharingAllowed(chatMemberUpdate.chat?.id),
       idempotencyKey: `native-admin-unban:${chatMemberUpdate.chat?.id || ''}:${member.id}:${ban.id}`
     });
-    await this.enqueueCommunityEvidenceRecord(banWithdrawalRecord({ banEvent: ban, unbanEvent: event, config: this.config }));
+    const isNativeBan = ban.payload?.source === 'native_chat_member_admin_ban'
+      || ban.payload?.enforcement_observed_from === 'telegram_chat_member';
+    const withdrawal = isNativeBan
+      ? banWithdrawalRecord({ banEvent: ban, unbanEvent: event, config: this.config })
+      : botBanWithdrawalRecord({ banEvent: ban, unbanEvent: event, config: this.config });
+    await this.enqueueCommunityEvidenceRecord(withdrawal);
     this.communityCheckCache.clear();
     this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
     this.scheduleEvidencePromotion();

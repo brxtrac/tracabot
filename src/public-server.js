@@ -23,6 +23,12 @@ import {
   normalizeExactHostname
 } from './campaign-detector.js';
 import { AUTO_BAN_POLICY_VERSION } from './auto-ban-policy.js';
+import {
+  DEFAULT_CURATOR_ISSUER,
+  DEFAULT_PUBLIC_CONTEXT_GRAPH,
+  PUBLIC_HASH_SPEC
+} from './public-identifiers.js';
+import { TRACABOT_QUERY_CATALOG_SLUG } from './query-catalog-definitions.js';
 
 const SITE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'site');
 const STATIC_FILES = new Map([
@@ -334,6 +340,7 @@ function onboarding(config = {}) {
       baseUrl: config.publicBaseUrl || '',
       endpoints: [
         'GET /api/public/status',
+        'GET /api/public/context-graph',
         'GET /api/public/incidents?limit=20',
         'GET /api/public/campaigns?limit=20',
         'GET /api/public/policy',
@@ -582,6 +589,29 @@ export function createPublicServer({
                 controlsOverride: 'reversible via live admin /controls override or private /appeal; fails closed without live bot ban rights or admin verification'
               },
               privateAppeals: 'banned users start a private chat and use /appeal; own local cases only; only current affected-group admins resolve; configured owners without live group admin status cannot; local overturn does not revoke the creator global record and remains through same-lineage wrappers'
+            });
+          }
+          if (pathname === '/api/public/context-graph') {
+            const contextGraphId = String(config.graphProjectionGraph || config.contextGraph || DEFAULT_PUBLIC_CONTEXT_GRAPH);
+            const curatorIssuer = String(config.graphProjectionIssuer || DEFAULT_CURATOR_ISSUER);
+            return json(res, 200, {
+              contextGraphId,
+              subscribeCommand: `dkg subscribe ${contextGraphId}`,
+              memoryLayer: 'shared-working-memory',
+              verifiableMemoryEnabled: config.dkgPublishVerified === true,
+              curatorIssuer,
+              ontologyNamespace: 'https://tracabot.org/ontology#',
+              queryCatalogSlug: TRACABOT_QUERY_CATALOG_SLUG,
+              publicHashSpec: PUBLIC_HASH_SPEC,
+              mcpEntrypoint: 'tracabot-intel-mcp',
+              trustPolicySummary: {
+                confirmed_scam: 'Verified local scam review or corroborated campaign; recommend block_or_escalate.',
+                high_confidence_scam: 'Corroborated high-confidence scam signals; recommend block_or_escalate.',
+                multi_community_banned: 'Banned in 2+ distinct communities; recommend warn_and_review.',
+                single_community_enforcement: 'Single-group admin ban (reason often unavailable); recommend flag_only.',
+                reported_or_contextual: 'Provisional report or non-unique alias match; recommend flag_only.',
+                retracted: 'Overturned or unbanned; recommend clear_retracted.'
+              }
             });
           }
           if (pathname === '/api/public/onboarding') return json(res, 200, onboarding(config));

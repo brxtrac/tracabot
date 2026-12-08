@@ -3,6 +3,11 @@ import { createHmac } from 'node:crypto';
 import { canonicalizeMessageText, extractScamPatterns } from './message-patterns.js';
 import { normalizeExactHostname, publicTelegramTargetRef } from './campaign-detector.js';
 import {
+  PUBLIC_ALIAS_HASH_RE,
+  publicTelegramAliasHash,
+  publicTelegramUserHash
+} from './public-identifiers.js';
+import {
   ADAPTER_PACKAGE,
   ADAPTER_PATHS,
   adapterCandidatePaths,
@@ -109,6 +114,11 @@ function actorIdentityClauses(pseudonymKey, { username = '', userId = '', aliase
       exact.push(`{ ?s <${NS}targetKey> ${literal(normalizedUserId)} . }`);
     }
   }
+  const pubUserHash = publicTelegramUserHash(userId);
+  if (pubUserHash) {
+    exact.push(`{ ?s <${NS}publicActorHash> ${literal(pubUserHash)} . }`);
+    if (includeTargets) exact.push(`{ ?s <${NS}publicTargetHash> ${literal(pubUserHash)} . }`);
+  }
   const identifiers = [...new Set([username, ...aliases].map(normalizedIdentity).filter(Boolean))];
   for (const identifier of identifiers) {
     fallback.push(`{ ?s <${NS}actorAliasToken> ${literal(pseudonym(pseudonymKey, 'telegram-alias', identifier))} . }`);
@@ -119,6 +129,10 @@ function actorIdentityClauses(pseudonymKey, { username = '', userId = '', aliase
       fallback.push(`{ ?s <${NS}targetUsername> ${literal(identifier)} . }`);
       fallback.push(`{ ?s <${NS}targetKey> ${literal(identifier)} . }`);
     }
+  }
+  const pubAliasHashes = [...new Set([username, ...aliases].map((item) => publicTelegramAliasHash(item)).filter(Boolean))];
+  for (const pubAliasHash of pubAliasHashes) {
+    fallback.push(`{ ?s <${NS}publicAliasHash> ${literal(pubAliasHash)} . }`);
   }
   return { exact, fallback };
 }
@@ -515,6 +529,7 @@ function eventTriples(event, pseudonymKey = '') {
     addProjection('evidenceSubjectAttributable', projection.subject_attributable === true ? 'true' : 'false');
     if (projection.subject_type !== 'telegram_user') addProjection('evidenceSubjectValue', projection.subject_exact);
     for (const evidenceClass of boundedList(projection.evidence_classes || [])) addProjection('evidenceClass', evidenceClass);
+    for (const reason of boundedList(projection.reasons || [], 8, 240)) addProjection('evidenceReason', reason);
     for (const rootId of boundedList(projection.root_ids || [])) addProjection('evidenceRootId', rootId);
     addProjection('evidenceTier', projection.evidence_tier);
     addProjection('observedAction', projection.observed_action);
@@ -646,6 +661,29 @@ function eventTriples(event, pseudonymKey = '') {
   }
   for (const affectedCommunityId of boundedList(event.payload?.affected_community_ids || [])) {
     addToken('affectedCommunityToken', 'community', affectedCommunityId);
+  }
+  const pubActorHash = publicTelegramUserHash(event.user?.id);
+  if (pubActorHash) shared.push({ subject, predicate: `${NS}publicActorHash`, object: literal(pubActorHash) });
+  const pubTargetHash = publicTelegramUserHash(targetId);
+  if (pubTargetHash) shared.push({ subject, predicate: `${NS}publicTargetHash`, object: literal(pubTargetHash) });
+  const aliasHashes = new Set();
+  const collectAliasHashes = (candidates = []) => {
+    for (const candidate of candidates) {
+      const hash = publicTelegramAliasHash(candidate);
+      if (hash) aliasHashes.add(hash);
+    }
+  };
+  collectAliasHashes(actorAliases(event.user));
+  collectAliasHashes(actorAliases(reviewed));
+  if (reportedAlias) collectAliasHashes(actorAliases({ username: reportedAlias, first_name: reportedAlias }));
+  if (Array.isArray(event.payload?.target_aliases)) collectAliasHashes(event.payload.target_aliases);
+  if (Array.isArray(event.payload?.public_alias_hashes)) {
+    for (const h of event.payload.public_alias_hashes) {
+      if (PUBLIC_ALIAS_HASH_RE.test(String(h || ''))) aliasHashes.add(String(h));
+    }
+  }
+  for (const aliasHash of [...aliasHashes].slice(0, MAX_INDICATORS)) {
+    shared.push({ subject, predicate: `${NS}publicAliasHash`, object: literal(aliasHash) });
   }
   return shared;
 }

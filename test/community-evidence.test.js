@@ -8,6 +8,8 @@ import {
   COMMUNITY_EVIDENCE_SCHEMA,
   banEvidenceRecord,
   banWithdrawalRecord,
+  botBanEvidenceRecord,
+  botBanWithdrawalRecord,
   campaignEvidenceRecord,
   enqueueCommunityEvidence,
   formatCommunityCheck,
@@ -18,6 +20,7 @@ import {
   sharingConsentFor,
   validateGraphProjection
 } from '../src/community-evidence.js';
+import { publicTelegramAliasHash, publicTelegramUserHash } from '../src/public-identifiers.js';
 import { curateForwardedReports } from '../src/forwarded-curator.js';
 import { DkgClient } from '../src/dkg-client.js';
 
@@ -544,4 +547,116 @@ test('campaignEvidenceRecord validates exact_stable_id domain/wallet projections
     subject: { ...validCampaign.subject, exact: 'https://bad-host.example/path' }
   };
   assert.equal(validateGraphProjection(invalidDomain, { expectedIssuer: CONFIG.graphProjectionIssuer }).ok, false);
+});
+
+test('banEvidenceRecord and botBanEvidenceRecord preserve indicators and emit keyless hashes without leaking raw IDs or usernames', async () => {
+  const store = makeStore();
+  let quads = [];
+  const adapter = {
+    async createContextGraph() { return { ok: true }; },
+    async createKnowledgeAsset(contextGraph, name, options) {
+      quads = options.quads;
+      return { graph: `did:dkg:context-graph:${contextGraph}/_shared_memory`, triplesWritten: quads.length };
+    },
+    async getAgentIdentity() {
+      return { ok: true, identity: { agentDid: CONFIG.graphProjectionIssuer } };
+    },
+    async listContextGraphs() {
+      return { contextGraphs: [{ id: CONFIG.graphProjectionGraph, accessPolicy: 'public', subscribed: true, curator: CONFIG.graphProjectionIssuer }] };
+    }
+  };
+  const dkg = new DkgClient({
+    contextGraph: 'tracabot',
+    dkgPseudonymKey: 'p'.repeat(32),
+    dkgWrites: true,
+    dkgPublishVerified: false,
+    agentDid: 'did:dkg:agent:test',
+    graphProjectionGraph: CONFIG.graphProjectionGraph,
+    graphProjectionIssuer: CONFIG.graphProjectionIssuer,
+    graphProjectionAuthToken: CONFIG.graphProjectionAuthToken,
+    telegramTimeoutMs: 30000
+  }, { adapterClient: adapter, projectionAdapterClient: adapter });
+
+  const ban = banEvent({
+    user: { id: '777', username: 'scammer_handle' },
+    payload: {
+      target: { id: '777', username: 'scammer_handle' },
+      occurred_at: '2026-12-06T10:00:00.000Z',
+      reason_provided: false,
+      domains: ['drainer.example'],
+      wallets: ['0x1111111111111111111111111111111111111111'],
+      patterns: ['wallet-drain'],
+      ban_context: {
+        category: 'suspected_scam',
+        severity: 'high',
+        confidence: 88,
+        observed_message_count: 3,
+        text_message_count: 3,
+        chats_observed: 1,
+        partial: false,
+        causal_link: 'unverified',
+        indicators: {
+          domains: ['drainer.example'],
+          wallets: ['0x1111111111111111111111111111111111111111'],
+          patterns: ['wallet-drain']
+        }
+      }
+    }
+  });
+  const record = banEvidenceRecord(ban, { config: CONFIG });
+  assert.deepEqual(record.evidence.indicators.domains, ['drainer.example']);
+  assert.deepEqual(record.evidence.indicators.wallets, ['0x1111111111111111111111111111111111111111']);
+  assert.equal(record.evidence.ban_context.category, 'suspected_scam');
+  assert.deepEqual(record.subject.alias_hashes, [publicTelegramAliasHash('scammer_handle')]);
+  assert.deepEqual(validateGraphProjection(record, { expectedIssuer: CONFIG.graphProjectionIssuer }), { ok: true, errors: [] });
+
+  assert.equal(enqueueCommunityEvidence({ store, record, config: CONFIG }).enqueued, true);
+  const proj = await projectCommunityEvidence({ store, dkg, config: CONFIG, now: Date.now() + 1000 });
+  assert.equal(proj.results[0].status, 'sent');
+
+  const predObj = quads.map((q) => `${q.predicate}=${q.object}`);
+  const allObjects = quads.map((q) => String(q.object)).join(' ');
+  assert.equal(allObjects.includes('"777"'), false);
+  assert.equal(allObjects.includes('scammer_handle'), false);
+  assert.ok(predObj.some((entry) => entry.endsWith(`scamDomain="drainer.example"`)));
+  assert.ok(predObj.some((entry) => entry.endsWith(`wallet="0x1111111111111111111111111111111111111111"`)));
+  assert.ok(predObj.some((entry) => entry.endsWith(`banContextCategory="suspected_scam"`)));
+  assert.ok(predObj.some((entry) => entry.endsWith(`publicTargetHash="${publicTelegramUserHash('777')}"`)));
+  assert.ok(predObj.some((entry) => entry.endsWith(`publicAliasHash="${publicTelegramAliasHash('scammer_handle')}"`)));
+  assert.ok(predObj.some((entry) => entry.includes('#evidenceReason=')));
+
+  const botBan = botBanEvidenceRecord({
+    id: 'event-bot-ban-1',
+    event_type: 'ban_executed',
+    timestamp: '2026-12-06T11:00:00.000Z',
+    chat: { id: '-1001' },
+    user: { id: '777', username: 'scammer_handle' },
+    payload: {
+      target: { id: '777', username: 'scammer_handle' },
+      source: 'confirmed_campaign_auto_ban',
+      admin_verified: false,
+      confidence: 100,
+      domains: ['drainer.example'],
+      evidence_root_ids: ['root-1', 'root-2']
+    }
+  }, { config: CONFIG });
+  assert.equal(botBan.origin.source_type, 'bot_moderation_action');
+  assert.equal(botBan.evidence.inferred_finding, 'corroborated_scam');
+  assert.deepEqual(validateGraphProjection(botBan, { expectedIssuer: CONFIG.graphProjectionIssuer }), { ok: true, errors: [] });
+
+  const botWithdrawn = botBanWithdrawalRecord({
+    banEvent: {
+      id: 'event-bot-ban-1',
+      event_type: 'ban_executed',
+      timestamp: '2026-12-06T11:00:00.000Z',
+      chat: { id: '-1001' },
+      user: { id: '777' },
+      payload: { target: { id: '777' }, source: 'confirmed_campaign_auto_ban', confidence: 100 }
+    },
+    unbanEvent: { event_type: 'review_overturned', timestamp: '2026-12-06T12:00:00.000Z' },
+    config: CONFIG
+  });
+  assert.equal(botWithdrawn.state, 'withdrawn');
+  assert.equal(botWithdrawn.revision, 2);
+  assert.deepEqual(validateGraphProjection(botWithdrawn, { expectedIssuer: CONFIG.graphProjectionIssuer }), { ok: true, errors: [] });
 });

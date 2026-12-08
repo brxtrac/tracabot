@@ -20,7 +20,8 @@
     "tracabot-web": "bin/tracabot-web.js",
     "tracabot-promote": "bin/tracabot-promote.js",
     "tracabot-membership": "bin/tracabot-membership.js",
-    "tracabot-setup": "bin/tracabot-setup.js"
+    "tracabot-setup": "bin/tracabot-setup.js",
+    "tracabot-intel-mcp": "bin/tracabot-intel-mcp.js"
   },
   "scripts": {
     "start": "node ./bin/tracabot.js",
@@ -32,7 +33,9 @@
     "audit:production": "npm audit --omit=dev",
     "web": "node ./bin/tracabot-web.js",
     "promote": "node ./bin/tracabot-promote.js --once",
-    "membership": "node ./bin/tracabot-membership.js"
+    "membership": "node ./bin/tracabot-membership.js",
+    "mcp:intel": "node ./bin/tracabot-intel-mcp.js",
+    "catalog:seed": "node ./scripts/seed-query-catalog.js"
   },
   "keywords": [
     "origintrail",
@@ -73,6 +76,7 @@
     "SECURITY.md",
     "AGENT_INSTALL.md",
     "site",
-    "docs/PUBLIC_GRAPH.md"
+    "docs/PUBLIC_GRAPH.md",
+    "docs/CONNECTING_AGENTS.md"
   ]
 }

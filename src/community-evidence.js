@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import { normalizeExactHostname } from './campaign-detector.js';
 import { extractDomains, extractPatterns, extractWallets } from './dkg-client.js';
+import {
+  PUBLIC_ALIAS_HASH_RE,
+  normalizePublicDomain,
+  normalizePublicWallet,
+  publicTelegramAliasHash
+} from './public-identifiers.js';
 
 export const COMMUNITY_EVIDENCE_SCHEMA = 'tracabot-community-evidence-v2';
 export const COMMUNITY_EVIDENCE_AUDIENCE = 'shared-working-memory';
@@ -52,12 +58,15 @@ const ALLOWED_CERTAINTY = new Set(['exact_stable_id', 'content_only']);
 const ALLOWED_KEYS = new Set([
   'schema_version', 'claim_id', 'revision', 'state', 'origin', 'platform',
   'source_type', 'source_time', 'recorded_at', 'subject', 'type', 'exact',
-  'attributable', 'identity_certainty', 'evidence', 'classes', 'reasons',
-  'indicators', 'domains', 'wallets', 'patterns', 'content_digest',
-  'safe_excerpt', 'excerpt_permitted', 'observed_action', 'inferred_finding',
-  'root_ids', 'authority', 'issuer', 'authority_class', 'instance_id',
-  'verification', 'admin_verified', 'human_verified', 'scope', 'community_id',
-  'policy_id', 'audience', 'consent', 'policy_version', 'confidence', 'content',
+  'attributable', 'identity_certainty', 'alias_hashes', 'evidence', 'classes',
+  'reasons', 'indicators', 'domains', 'wallets', 'patterns', 'templates',
+  'telegram_targets', 'content_digest', 'safe_excerpt', 'excerpt_permitted',
+  'observed_action', 'inferred_finding', 'ban_context', 'category', 'severity',
+  'score', 'observed_message_count', 'text_message_count', 'chats_observed',
+  'prior_bans', 'behavior_flags', 'causal_link', 'provenance', 'root_ids',
+  'authority', 'issuer', 'authority_class', 'instance_id', 'verification',
+  'admin_verified', 'human_verified', 'scope', 'community_id', 'policy_id',
+  'audience', 'consent', 'policy_version', 'confidence', 'content',
   'independence', 'authentication', 'source_authenticity', 'coverage',
   'partial', 'prior_evidence_lookup', 'limitations', 'freshness', 'observed_at',
   'expires_at', 'correction', 'corrects_claim_id', 'supersedes_revision', 'reason'
@@ -316,6 +325,90 @@ function banReasonClass(context = {}) {
   return category === 'unknown' ? 'admin_enforcement' : `admin_enforcement_context_${category}`;
 }
 
+const TEMPLATE_FP_RE = /^tpl_sha256:[a-f0-9]{12,64}$/;
+const TG_TARGET_REF_RE = /^tg_target_sha256:[a-f0-9]{12,64}$/;
+
+function extractTargetAliasHashes(event = {}) {
+  const candidates = [];
+  const collectUser = (user) => {
+    if (!user || typeof user !== 'object') return;
+    if (user.username) candidates.push(user.username);
+    if (user.first_name) candidates.push(user.first_name);
+    if (user.first_name && user.last_name) candidates.push(`${user.first_name} ${user.last_name}`);
+  };
+  collectUser(event.user);
+  collectUser(event.payload?.target);
+  collectUser(event.payload?.reviewed_target);
+  if (event.payload?.reported_alias) candidates.push(event.payload.reported_alias);
+  if (Array.isArray(event.payload?.target_aliases)) candidates.push(...event.payload.target_aliases);
+  const hashes = new Set();
+  for (const item of candidates) {
+    const hash = publicTelegramAliasHash(item);
+    if (hash) hashes.add(hash);
+  }
+  if (Array.isArray(event.payload?.public_alias_hashes)) {
+    for (const h of event.payload.public_alias_hashes) {
+      if (PUBLIC_ALIAS_HASH_RE.test(String(h || ''))) hashes.add(String(h));
+    }
+  }
+  return [...hashes].slice(0, 8);
+}
+
+function sanitizeBanIndicators(payload = {}, banContext = {}) {
+  const domains = boundedList([
+    ...(banContext.indicators?.domains || []),
+    ...(payload.domains || []),
+    ...(payload.exact_hostnames || [])
+  ].map((item) => normalizePublicDomain(item) || normalizeExactHostname(item)).filter((d) => DOMAIN_RE.test(d)), 8, 253);
+  const wallets = boundedList([
+    ...(banContext.indicators?.wallets || []),
+    ...(payload.wallets || [])
+  ].map((item) => normalizePublicWallet(item) || (WALLET_RE.test(String(item || '').trim()) ? String(item).trim() : '')).filter(Boolean), 8, 128);
+  const patterns = boundedList([
+    ...(banContext.indicators?.patterns || []),
+    ...(payload.patterns || [])
+  ], 8, 64);
+  const templates = boundedList([
+    ...(banContext.indicators?.templates || []),
+    ...(payload.templates || [])
+  ].map((v) => String(v || '').trim()).filter((v) => TEMPLATE_FP_RE.test(v)), 8, 96);
+  const telegramTargets = boundedList([
+    ...(banContext.indicators?.telegram_targets || []),
+    ...(payload.telegram_target_refs || [])
+  ].map((v) => String(v || '').trim()).filter((v) => TG_TARGET_REF_RE.test(v)), 8, 96);
+  return {
+    domains,
+    wallets,
+    patterns,
+    ...(templates.length ? { templates } : {}),
+    ...(telegramTargets.length ? { telegram_targets: telegramTargets } : {})
+  };
+}
+
+function sanitizeBanContextSummary(banContext = {}) {
+  if (!banContext || typeof banContext !== 'object') return null;
+  const hasSignals = (banContext.category && banContext.category !== 'unknown')
+    || Number(banContext.observed_message_count || 0) > 0
+    || Number(banContext.history?.prior_bans || 0) > 0
+    || (banContext.behavior_flags?.length || 0) > 0
+    || (banContext.indicators?.domains?.length || 0) > 0
+    || (banContext.indicators?.wallets?.length || 0) > 0
+    || (banContext.indicators?.patterns?.length || 0) > 0;
+  if (!hasSignals) return null;
+  return {
+    category: bounded(banContext.category || 'unknown', 64),
+    severity: bounded(banContext.severity || 'unknown', 32),
+    score: clamp(banContext.confidence || 0),
+    observed_message_count: Math.max(0, Math.min(1000, Number(banContext.observed_message_count) || 0)),
+    text_message_count: Math.max(0, Math.min(1000, Number(banContext.text_message_count) || 0)),
+    chats_observed: Math.max(0, Math.min(50, Number(banContext.chats_observed) || 0)),
+    prior_bans: Math.max(0, Math.min(1000, Number(banContext.history?.prior_bans) || 0)),
+    behavior_flags: boundedList(banContext.behavior_flags || [], 5, 64),
+    causal_link: 'unverified',
+    provenance: 'recent_pre_ban_context'
+  };
+}
+
 /** Build a structured, non-accusatory record from a native admin ban event. */
 export function banEvidenceRecord(event = {}, { config = {}, now = Date.now(), excerptPermitted = false } = {}) {
   const payload = event.payload || {};
@@ -324,6 +417,9 @@ export function banEvidenceRecord(event = {}, { config = {}, now = Date.now(), e
   const recordedAt = iso(event.timestamp) || new Date(now).toISOString();
   const occurredAt = iso(payload.occurred_at) || recordedAt;
   const claimId = evidenceClaimId('native_admin_ban', event.id || '');
+  const indicators = sanitizeBanIndicators(payload, banContext);
+  const banContextSummary = sanitizeBanContextSummary(banContext);
+  const aliasHashes = extractTargetAliasHashes(event);
   const reasons = boundedList([
     'Telegram chat_member observed a live ban transition by a community administrator',
     'ban reason was not provided through the Telegram Bot API',
@@ -343,16 +439,25 @@ export function banEvidenceRecord(event = {}, { config = {}, now = Date.now(), e
       recorded_at: recordedAt
     },
     subject: target
-      ? { type: 'telegram_user', exact: target, attributable: true, identity_certainty: 'exact_stable_id' }
-      : { type: 'content', exact: `content:${sha256(event.id || '')}`, attributable: false, identity_certainty: 'content_only' },
+      ? {
+          type: 'telegram_user',
+          exact: target,
+          attributable: true,
+          identity_certainty: 'exact_stable_id',
+          ...(aliasHashes.length ? { alias_hashes: aliasHashes } : {})
+        }
+      : {
+          type: 'content',
+          exact: `content:${sha256(event.id || '')}`,
+          attributable: false,
+          identity_certainty: 'content_only',
+          ...(aliasHashes.length ? { alias_hashes: aliasHashes } : {})
+        },
     evidence: {
       classes: boundedList([banReasonClass(banContext), 'native_admin_enforcement'], 6),
       reasons,
-      indicators: {
-        domains: boundedList(banContext.indicators?.domains || [], 8, 253),
-        wallets: boundedList(banContext.indicators?.wallets || [], 8, 128),
-        patterns: boundedList(banContext.indicators?.patterns || [], 8, 64)
-      },
+      indicators,
+      ...(banContextSummary ? { ban_context: banContextSummary } : {}),
       content_digest: sha256(event.id || '').slice(0, 64),
       safe_excerpt: '',
       excerpt_permitted: false,
@@ -399,6 +504,149 @@ export function banEvidenceRecord(event = {}, { config = {}, now = Date.now(), e
       corrects_claim_id: '',
       supersedes_revision: 0,
       reason: ''
+    }
+  };
+}
+
+/** Build a structured record from a bot-mediated or reviewed ban action. */
+export function botBanEvidenceRecord(event = {}, { config = {}, now = Date.now() } = {}) {
+  const payload = event.payload || {};
+  const target = numeric(payload.target?.id || event.user?.id);
+  const banContext = payload.ban_context || {};
+  const recordedAt = iso(event.timestamp) || new Date(now).toISOString();
+  const occurredAt = iso(payload.occurred_at) || recordedAt;
+  const claimId = evidenceClaimId('bot_moderation_action', event.id || '');
+  const indicators = sanitizeBanIndicators(payload, banContext);
+  const banContextSummary = sanitizeBanContextSummary(banContext);
+  const aliasHashes = extractTargetAliasHashes(event);
+  const sourceLabel = bounded(payload.source || 'bot_moderation_action', 64);
+  const isAutoBan = sourceLabel === 'confirmed_campaign_auto_ban' || sourceLabel === 'silent_join_protection';
+  const verification = !isAutoBan && payload.admin_verified === true
+    ? 'local_human_review'
+    : 'automated_local';
+  const rawReason = String(payload.reason || '').trim();
+  const scrubbedReason = rawReason && rawReason !== 'reason not provided' ? safeEvidenceExcerpt(rawReason) : '';
+  const reasons = boundedList([
+    `Bot moderation ban executed (${sourceLabel})`,
+    scrubbedReason ? `moderation summary: ${scrubbedReason}` : '',
+    banContext.category && banContext.category !== 'unknown' ? `recent observed context category: ${banContext.category}` : '',
+    indicators.domains.length ? `domains flagged: ${indicators.domains.length}` : '',
+    indicators.wallets.length ? `wallets flagged: ${indicators.wallets.length}` : '',
+    indicators.patterns.length ? `patterns flagged: ${indicators.patterns.join(', ')}` : ''
+  ], 8, 240);
+  const safeScamClass = payload.scam_type ? `scam:${bounded(payload.scam_type, 48).replace(/[^a-z0-9_:-]/gi, '_')}` : '';
+  const safeSourceClass = `source:${sourceLabel.replace(/[^a-z0-9_:-]/gi, '_')}`;
+  const contentConfidence = clamp(payload.confidence ?? banContext.confidence ?? 0);
+  const independenceScore = clamp((Array.isArray(payload.evidence_root_ids) ? payload.evidence_root_ids.length : 0) * 20);
+  return {
+    schema_version: COMMUNITY_EVIDENCE_SCHEMA,
+    claim_id: claimId,
+    revision: 1,
+    state: 'active',
+    origin: {
+      platform: 'telegram',
+      source_type: 'bot_moderation_action',
+      source_time: occurredAt,
+      recorded_at: recordedAt
+    },
+    subject: target
+      ? {
+          type: 'telegram_user',
+          exact: target,
+          attributable: true,
+          identity_certainty: 'exact_stable_id',
+          ...(aliasHashes.length ? { alias_hashes: aliasHashes } : {})
+        }
+      : {
+          type: 'content',
+          exact: `content:${sha256(event.id || '')}`,
+          attributable: false,
+          identity_certainty: 'content_only',
+          ...(aliasHashes.length ? { alias_hashes: aliasHashes } : {})
+        },
+    evidence: {
+      classes: boundedList([banReasonClass(banContext), 'bot_moderation_ban', safeSourceClass, safeScamClass].filter(Boolean), 8),
+      reasons,
+      indicators,
+      ...(banContextSummary ? { ban_context: banContextSummary } : {}),
+      content_digest: sha256(event.id || '').slice(0, 64),
+      safe_excerpt: '',
+      excerpt_permitted: false,
+      observed_action: 'ban',
+      inferred_finding: isAutoBan || payload.scam_type === 'confirmed_scam' ? 'corroborated_scam' : 'moderation_ban',
+      root_ids: boundedList([claimId, event.id, ...(payload.evidence_root_ids || [])], 20, 96)
+    },
+    authority: {
+      issuer: projectionIssuer(config),
+      authority_class: 'curator_promotion',
+      instance_id: bounded(payload.instance_id || config.instanceId || '', 64),
+      verification,
+      admin_verified: false,
+      human_verified: verification === 'local_human_review'
+    },
+    scope: {
+      community_id: String(event.chat?.id || payload.target_chat_id || ''),
+      policy_id: bounded(payload.policy_id || config.policyId || 'default', 64),
+      audience: COMMUNITY_EVIDENCE_AUDIENCE,
+      consent: 'explicit',
+      policy_version: COMMUNITY_EVIDENCE_SCHEMA
+    },
+    confidence: {
+      content: contentConfidence,
+      independence: independenceScore,
+      authentication: verification === 'local_human_review' ? 100 : 0,
+      source_authenticity: 100
+    },
+    coverage: {
+      partial: banContext.partial === true,
+      prior_evidence_lookup: 'not_checked',
+      limitations: boundedList([
+        verification === 'local_human_review'
+          ? 'community admin or moderation command confirmed this ban locally'
+          : 'automated bot moderation enforcement; local community context only',
+        banContext.observed_message_count ? `observed messages before ban: ${Number(banContext.observed_message_count)}` : 'no pre-ban messages observed'
+      ], 5, 240)
+    },
+    freshness: {
+      observed_at: occurredAt,
+      expires_at: iso(payload.expires_at)
+        || new Date(Date.parse(recordedAt) + COMMUNITY_EVIDENCE_LIMITS.defaultTtlMs).toISOString()
+    },
+    correction: {
+      corrects_claim_id: '',
+      supersedes_revision: 0,
+      reason: ''
+    }
+  };
+}
+
+/** Build the correction/withdrawal revision for a previously recorded bot moderation ban. */
+export function botBanWithdrawalRecord({ banEvent = {}, unbanEvent = {}, config = {}, now = Date.now() } = {}) {
+  const base = botBanEvidenceRecord(banEvent, { config, now });
+  return {
+    ...base,
+    revision: 2,
+    state: 'withdrawn',
+    origin: {
+      ...base.origin,
+      source_type: unbanEvent?.event_type === 'review_overturned' ? 'local_human_review' : 'native_admin_unban',
+      source_time: iso(unbanEvent?.payload?.occurred_at || unbanEvent?.timestamp) || new Date(now).toISOString(),
+      recorded_at: iso(unbanEvent?.timestamp) || new Date(now).toISOString()
+    },
+    evidence: {
+      ...base.evidence,
+      classes: boundedList([...base.evidence.classes, 'enforcement_withdrawn'], 8),
+      reasons: boundedList([
+        ...base.evidence.reasons,
+        'a later admin unban or overturned review withdrew the prior ban claim'
+      ], 10, 240),
+      observed_action: 'unban',
+      inferred_finding: 'none'
+    },
+    correction: {
+      corrects_claim_id: base.claim_id,
+      supersedes_revision: 1,
+      reason: 'ban overturned or unbanned'
     }
   };
 }
@@ -583,6 +831,24 @@ export function validateGraphProjection(record = {}, { expectedIssuer = '' } = {
   const exactSubject = ['telegram_user', 'domain', 'wallet'].includes(record.subject?.type);
   if (exactSubject !== (record.subject?.identity_certainty === 'exact_stable_id')) errors.push('identity_certainty does not match subject type');
   if (!Array.isArray(record.evidence?.root_ids) || record.evidence.root_ids.length > 20) errors.push('invalid evidence.root_ids');
+  if (record.subject?.alias_hashes !== undefined) {
+    if (!Array.isArray(record.subject.alias_hashes) || record.subject.alias_hashes.length > 8
+      || record.subject.alias_hashes.some((h) => !PUBLIC_ALIAS_HASH_RE.test(String(h || '')))) {
+      errors.push('invalid subject.alias_hashes');
+    }
+  }
+  if (record.evidence?.indicators?.templates !== undefined) {
+    if (!Array.isArray(record.evidence.indicators.templates)
+      || record.evidence.indicators.templates.some((t) => !TEMPLATE_FP_RE.test(String(t || '')))) {
+      errors.push('invalid indicator templates');
+    }
+  }
+  if (record.evidence?.indicators?.telegram_targets !== undefined) {
+    if (!Array.isArray(record.evidence.indicators.telegram_targets)
+      || record.evidence.indicators.telegram_targets.some((t) => !TG_TARGET_REF_RE.test(String(t || '')))) {
+      errors.push('invalid indicator telegram_targets');
+    }
+  }
   if (record.evidence?.excerpt_permitted === true) {
     if (!record.evidence?.safe_excerpt) errors.push('excerpt_permitted requires safe_excerpt');
     if (String(record.evidence.safe_excerpt).length > COMMUNITY_EVIDENCE_LIMITS.maxExcerptChars) errors.push('excerpt too long');
@@ -729,6 +995,15 @@ export function enqueueCommunityEvidence({ store, record, report = null, config 
 
 function projectionEvent(record, now = Date.now(), { testMode = false } = {}) {
   const subject = record.subject || {};
+  const indicators = record.evidence?.indicators || {};
+  const banContextSummary = record.evidence?.ban_context || null;
+  const domains = boundedList(indicators.domains || [], 8, 253);
+  const exactHostnames = boundedList(domains.map(normalizeExactHostname).filter(Boolean), 8, 253);
+  const wallets = boundedList(indicators.wallets || [], 8, 128);
+  const patterns = boundedList(indicators.patterns || [], 8, 64);
+  const templates = boundedList(indicators.templates || [], 8, 96);
+  const telegramTargetRefs = boundedList(indicators.telegram_targets || [], 8, 96);
+  const publicAliasHashes = boundedList((subject.alias_hashes || []).filter((h) => PUBLIC_ALIAS_HASH_RE.test(String(h || ''))), 8, 96);
   const safePayload = {
     claim_id: record.claim_id,
     claim_revision: record.revision,
@@ -742,9 +1017,35 @@ function projectionEvent(record, now = Date.now(), { testMode = false } = {}) {
     subject_type: subject.type || '',
     subject_exact: subject.type === 'telegram_user' ? '' : (subject.exact || ''),
     subject_attributable: subject.attributable === true,
+    ...(publicAliasHashes.length ? { public_alias_hashes: publicAliasHashes } : {}),
     evidence_classes: record.evidence?.classes || [],
     evidence_tier: record.authority?.human_verified === true ? 'local_human_review' : 'curator_promotion',
     reasons: record.evidence?.reasons || [],
+    ...(domains.length ? { domains } : {}),
+    ...(exactHostnames.length ? { exact_hostnames: exactHostnames } : {}),
+    ...(wallets.length ? { wallets } : {}),
+    ...(patterns.length ? { patterns } : {}),
+    ...(templates.length ? { templates } : {}),
+    ...(telegramTargetRefs.length ? { telegram_target_refs: telegramTargetRefs } : {}),
+    ...(banContextSummary ? {
+      ban_context: {
+        category: banContextSummary.category || 'unknown',
+        severity: banContextSummary.severity || 'unknown',
+        confidence: Number(banContextSummary.score || 0),
+        observed_message_count: Number(banContextSummary.observed_message_count || 0),
+        text_message_count: Number(banContextSummary.text_message_count || 0),
+        chats_observed: Number(banContextSummary.chats_observed || 0),
+        history: { prior_bans: Number(banContextSummary.prior_bans || 0) },
+        behavior_flags: boundedList(banContextSummary.behavior_flags || [], 5, 64),
+        causal_link: banContextSummary.causal_link || 'unverified',
+        provenance: banContextSummary.provenance || 'recent_pre_ban_context',
+        indicators: { domains, wallets, patterns, templates, telegram_targets: telegramTargetRefs }
+      },
+      context_category: banContextSummary.category || 'unknown',
+      context_severity: banContextSummary.severity || 'unknown',
+      context_confidence: Number(banContextSummary.score || 0),
+      context_message_count: Number(banContextSummary.observed_message_count || 0)
+    } : {}),
     observed_action: record.evidence?.observed_action || '',
     inferred_finding: record.evidence?.inferred_finding || 'none',
     root_ids: record.evidence?.root_ids || [],

@@ -568,6 +568,16 @@ test('public policy, onboarding, and campaigns expose Suite 1 exact-host advisor
     assert.deepEqual(rec.suite1Advisory?.exactHostnames, ['sub.phish-wave.example']);
     assert.equal(campaignsRes.advisories.length, 1);
     assert.doesNotMatch(JSON.stringify(campaignsRes), /SecretChatTitle|900112233|scammer_raw_name|SecretPrivateSlug/);
+
+    const cgRes = await fetch(`${base}/api/public/context-graph`);
+    assert.equal(cgRes.status, 200);
+    const cg = await cgRes.json();
+    assert.equal(cg.contextGraphId, 'tracabot');
+    assert.equal(cg.memoryLayer, 'shared-working-memory');
+    assert.equal(cg.verifiableMemoryEnabled, false);
+    assert.equal(cg.queryCatalogSlug, 'tracabot-scam-intel');
+    assert.equal(cg.mcpEntrypoint, 'tracabot-intel-mcp');
+    assert.equal(cg.publicHashSpec.user.prefix, 'tg_uid_sha256:v1:');
   } finally {
     await close(server);
   }
