@@ -69,7 +69,7 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
   }
 
   async challengeText(chatId, member, challenge = null) {
-    const ttl = this.config.joinChallengeTtlSeconds || 60;
+    const ttl = typeof this.chatJoinChallengeTtlSeconds === 'function' ? this.chatJoinChallengeTtlSeconds(chatId) : (this.config.joinChallengeTtlSeconds || 60);
     const username = await this.botUsername().catch(() => 'tracethembot');
     const dmLink = `https://t.me/${username}?start=${verifyStartPayload(chatId, member.id)}`;
     const memoryCard = challenge?.memoryCard || this.selectMemoryCardChallenge(chatId, member);
@@ -165,9 +165,11 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
       }, { writeDkg: false });
       return false;
     }
-    const expiresAt = Date.now() + (this.config.joinChallengeTtlSeconds ?? 60) * 1000;
+    const ttlSeconds = typeof this.chatJoinChallengeTtlSeconds === 'function' ? this.chatJoinChallengeTtlSeconds(chatId) : (this.config.joinChallengeTtlSeconds ?? 60);
+    const modeSetting = typeof this.chatJoinChallengeMode === 'function' ? this.chatJoinChallengeMode(chatId) : this.config.joinChallengeMode;
+    const expiresAt = Date.now() + ttlSeconds * 1000;
     const key = this.challengeKey(chatId, member.id);
-    if (this.config.joinChallengeMode === 'memory-card') {
+    if (modeSetting === 'memory-card') {
       await this.liveJoinCards.refresh().catch(() => null);
     }
     const memoryCard = this.selectMemoryCardChallenge(chatId, member);
@@ -206,7 +208,7 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
       alias_keys: challengeAliasSignals(member),
       challenge_type: challenge.mode === 'memory-card' ? 'memory_card' : (qa ? 'dkg_asset_qa' : 'dkg_ual'),
       challenge_id: memoryCard?.id || qa?.id || '',
-      ttl_seconds: this.config.joinChallengeTtlSeconds || 60,
+      ttl_seconds: ttlSeconds || 60,
       restricted_text_only: restricted,
       evidence: [challenge.mode === 'memory-card' ? 'new user asked to answer a TRACaBot memory-card challenge' : (qa ? 'new user asked to answer a DKG Knowledge Asset question' : 'new user asked to verify with a DKG Knowledge Asset UAL')]
     }, { writeDkg: false });
@@ -266,9 +268,11 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
   }
 
   selectJoinChallengeQa(chatId, member = {}) {
-    if (this.config.joinChallengeMode !== 'qa') return null;
+    const modeSetting = typeof this.chatJoinChallengeMode === 'function' ? this.chatJoinChallengeMode(chatId) : this.config.joinChallengeMode;
+    if (modeSetting !== 'qa') return null;
     if (!this.config.joinChallengeAssetUrl || !Array.isArray(this.config.joinChallengeQaBank) || this.config.joinChallengeQaBank.length === 0) return null;
-    const bucket = Math.floor(Date.now() / Math.max(1, (this.config.joinChallengeTtlSeconds || 60) * 1000));
+    const ttlSeconds = typeof this.chatJoinChallengeTtlSeconds === 'function' ? this.chatJoinChallengeTtlSeconds(chatId) : (this.config.joinChallengeTtlSeconds || 60);
+    const bucket = Math.floor(Date.now() / Math.max(1, ttlSeconds * 1000));
     const seed = `${chatId}:${member.id}:${bucket}`;
     let hash = 0;
     for (const char of seed) hash = ((hash * 31) + char.charCodeAt(0)) >>> 0;
@@ -276,8 +280,9 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
     return { ...entry, assetUrl: this.config.joinChallengeAssetUrl };
   }
 
-  selectMemoryCardChallenge(_chatId, _member = {}) {
-    if (this.config.joinChallengeMode !== 'memory-card') return null;
+  selectMemoryCardChallenge(chatId = '', _member = {}) {
+    const modeSetting = typeof this.chatJoinChallengeMode === 'function' ? this.chatJoinChallengeMode(chatId) : this.config.joinChallengeMode;
+    if (modeSetting !== 'memory-card') return null;
     return this.liveJoinCards.selectCard({ allowLive: this.config.dkgReads !== false });
   }
 
@@ -323,7 +328,7 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
   }
 
   async applyJoinChallengeFailureAction(challenge, reason = 'max_attempts') {
-    const action = this.config.joinChallengeAction || 'kick';
+    const action = typeof this.chatJoinChallengeAction === 'function' ? this.chatJoinChallengeAction(challenge.chat.id) : (this.config.joinChallengeAction || 'kick');
     if (!await this.hasRestrictRights(challenge.chat.id)) return false;
     if (action === 'ban') {
       await this.ban(challenge.chat.id, challenge.user.id).catch(() => null);
@@ -348,7 +353,7 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
     if (!capabilities?.canRunJoinChallenge) {
       return this.deactivateJoinChallenge(challenge, { dm: options.dm === true, replyChatId: options.sourceChatId || '' });
     }
-    const maxAttempts = this.config.joinChallengeMaxAttempts || 3;
+    const maxAttempts = typeof this.chatJoinChallengeMaxAttempts === 'function' ? this.chatJoinChallengeMaxAttempts(challenge.chat.id) : (this.config.joinChallengeMaxAttempts || 3);
     // Wrong memory-card answers must fail before every option could have been
     // tried, or clicking the buttons in turn always passes.
     const optionCount = challenge.memoryCard?.options?.length || 0;
@@ -357,12 +362,13 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
     const chatId = challenge.chat.id;
     const key = this.challengeKey(chatId, challenge.user.id);
     this.clearJoinChallengeEntry(key);
+    const failureAction = typeof this.chatJoinChallengeAction === 'function' ? this.chatJoinChallengeAction(chatId) : (this.config.joinChallengeAction || 'kick');
     const actionApplied = await this.applyJoinChallengeFailureAction(challenge, 'max_attempts');
     const event = await this.record('join_challenge_failed_max_attempts', { ...message, chat: challenge.chat, from: challenge.user }, {
       target: challenge.user,
       target_key: targetKey(challenge.user),
       alias_keys: challengeAliasSignals(challenge.user),
-      action: this.config.joinChallengeAction || 'kick',
+      action: failureAction,
       action_applied: actionApplied,
       attempts: challenge.attempts,
       max_attempts: maxAttempts,
@@ -893,13 +899,16 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
     }
     const targetIsOwner = this.config.botOwnerIds?.has?.(String(member.id)) === true;
     const episode = String(episodeKey || `${chat.id}:${member.id}:${this.currentUpdateId || Date.now()}`);
+    const autoRemoveEnabled = typeof this.chatJoinAutoRemoveEnabled === 'function'
+      ? this.chatJoinAutoRemoveEnabled(chat.id)
+      : (this.config.joinAutoRemove === true);
     const localOverride = this.localProtectionOverride(member, chat.id);
     if (localOverride) {
       const decision = {
         policyVersion: PROTECTION_POLICY_VERSION,
         action: 'allow',
         reason: 'local_overturn',
-        autoRemove: this.config.joinAutoRemove === true,
+        autoRemove: autoRemoveEnabled,
         exactIdentity: true,
         evidenceCount: 0,
         confirmedEvidenceCount: 0,
@@ -917,7 +926,7 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
         admin_lookup_ok: adminLookupOk,
         evidence_complete: true,
         membership_episode: episode,
-        auto_remove: this.config.joinAutoRemove === true,
+        auto_remove: autoRemoveEnabled,
         appeal_overturn_event_id: localOverride.id,
         evidence: [`Local admin override ${localOverride.id}; creator global record is unchanged.`]
       }, { writeDkg: false, idempotencyKey: `join-protection:${chat.id}:${member.id}:${episode}:local-overturn:${localOverride.id}` });
@@ -949,7 +958,7 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
       evidence,
       chatId: chat.id,
       policy: {
-        autoRemove: this.config.joinAutoRemove === true,
+        autoRemove: autoRemoveEnabled,
         allowedChatIds: this.config.joinAutoRemoveChats || [],
         maxAgeDays: this.config.joinEvidenceMaxAgeDays || 180,
         minRoots: this.config.joinMinConfirmedRoots || 1,
@@ -984,7 +993,7 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
       membership_episode: episode,
       graph_error: remote.error ? String(remote.error).slice(0, 200) : '',
       creator_error: creator.error ? String(creator.error).slice(0, 200) : '',
-      auto_remove: this.config.joinAutoRemove === true,
+      auto_remove: autoRemoveEnabled,
       trusted_layers: auditDecision.trustedLayers,
       evidence_ref: auditDecision.evidenceRef,
       evidence_roots: (auditDecision.roots || []).slice(0, 5),
@@ -1087,15 +1096,17 @@ export function attachJoinGuardMethods(TelegramShieldBot, deps = {}) {
       this.clearJoinChallengeEntry(key);
       const verifyKind = challenge.mode === 'memory-card' ? 'memory verification' : 'DKG verification';
       const message = { chat: challenge.chat, from: challenge.user, text: 'join challenge expired' };
+      const failureAction = typeof this.chatJoinChallengeAction === 'function' ? this.chatJoinChallengeAction(challenge.chat.id) : (this.config.joinChallengeAction || 'kick');
       if (await this.hasRestrictRights(challenge.chat.id)) {
-        if (this.config.joinChallengeAction === 'ban') await this.ban(challenge.chat.id, challenge.user.id).catch(() => null);
-        else if (this.config.joinChallengeAction === 'kick') await this.ban(challenge.chat.id, challenge.user.id).then(() => this.unbanMember(challenge.chat.id, challenge.user.id, { onlyIfBanned: true })).catch(() => null);
+        if (failureAction === 'ban') await this.ban(challenge.chat.id, challenge.user.id).catch(() => null);
+        else if (failureAction === 'kick') await this.ban(challenge.chat.id, challenge.user.id).then(() => this.unbanMember(challenge.chat.id, challenge.user.id, { onlyIfBanned: true })).catch(() => null);
+        else if (failureAction === 'mute') await this.allowTextOnly(challenge.chat.id, challenge.user.id, Math.floor(Date.now() / 1000) + 24 * 60 * 60).catch(() => null);
       }
       const event = await this.record('join_challenge_expired', message, {
         target: challenge.user,
         target_key: targetKey(challenge.user),
         alias_keys: challengeAliasSignals(challenge.user),
-        action: this.config.joinChallengeAction || 'kick',
+        action: failureAction,
         attempts: challenge.attempts,
         evidence: [`new user did not complete ${verifyKind} before timeout`]
       }, { writeDkg: false });

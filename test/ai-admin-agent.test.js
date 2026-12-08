@@ -287,3 +287,101 @@ test('handles LlmClient { ok, text } response objects and pendingKey isolation',
   assert.match(capturedPrompts[0].user, /assistant: hello/);
   assert.equal(store.hasActive('chat-1:userA', 2000), true);
 });
+
+test('restart_bot enforces owner gate, confirms cleanly, and handles cancel', async () => {
+  const denied = await runCoAdminTurn({
+    messageText: 'restart yourself',
+    isAdmin: true,
+    isLiveChatAdmin: true,
+    isBotOwner: false,
+    chat: baseChat,
+    llm: plannerReturning({ action: 'restart_bot', parameters: { reason: 'admin asked' } }),
+  });
+  assert.equal(denied.handled, true);
+  assert.match(denied.reply, /restricted to configured bot owners/i);
+
+  let restarts = 0;
+  const store = createPendingFollowupStore();
+  const prompt = await runCoAdminTurn({
+    messageText: 'reboot yourself please',
+    chatId: 'chat-1',
+    pendingKey: 'chat-1:owner',
+    pendingStore: store,
+    isAdmin: true,
+    isBotOwner: true,
+    chat: baseChat,
+    llm: plannerReturning({ action: 'restart_bot', parameters: { reason: 'owner reboot' } }),
+    handlers: {
+      restartBot: async () => { restarts += 1; return { ok: true, summaryText: 'Restarting now.' }; },
+    },
+  });
+  assert.equal(prompt.action, 'ask_clarification');
+  assert.equal(prompt.nextPending.kind, 'confirm_restart');
+  assert.equal(restarts, 0);
+
+  const cancelled = await runCoAdminTurn({
+    messageText: 'cancel',
+    chatId: 'chat-1',
+    pendingKey: 'chat-1:owner',
+    pendingStore: store,
+    isAdmin: true,
+    isBotOwner: true,
+    chat: baseChat,
+  });
+  assert.equal(cancelled.reply, 'Cancelled — TRACaBot will keep running.');
+  assert.equal(restarts, 0);
+
+  const confirmed = await runCoAdminTurn({
+    messageText: 'yes',
+    pendingFollowup: prompt.nextPending,
+    isAdmin: true,
+    isBotOwner: true,
+    chat: baseChat,
+    handlers: {
+      restartBot: async () => { restarts += 1; return { ok: true, summaryText: 'Restarting now.' }; },
+    },
+  });
+  assert.equal(confirmed.action, 'restart_bot');
+  assert.equal(confirmed.reply, 'Restarting now.');
+  assert.equal(restarts, 1);
+});
+
+test('multi_step executes compound directives, hard-blocks nested ban, and pauses on confirm_restart', async () => {
+  const events = [];
+  const llm = plannerReturning({
+    action: 'multi_step',
+    parameters: {
+      steps: [
+        { action: 'manage_safe_domains', parameters: { operation: 'add', domains: ['origintrail.io'], scope: 'chat' } },
+        { action: 'ban', parameters: { target: '@someone' } },
+        { action: 'run_maintenance', parameters: { task: 'prune_storage' } },
+        { action: 'restart_bot', parameters: { reason: 'apply changes' } },
+        { action: 'post_safe_tip', parameters: {} },
+      ],
+    },
+  });
+  const store = createPendingFollowupStore();
+  const res = await runCoAdminTurn({
+    messageText: 'whitelist origintrail.io, prune logs, and restart',
+    chatId: 'chat-1',
+    pendingKey: 'chat-1:owner',
+    pendingStore: store,
+    isAdmin: true,
+    isLiveChatAdmin: true,
+    isBotOwner: true,
+    chat: baseChat,
+    llm,
+    handlers: {
+      manageSafeDomains: async ({ domains }) => { events.push(`domains:${domains.join(',')}`); return { ok: true, summaryText: 'Added origintrail.io.' }; },
+      runMaintenance: async ({ task }) => { events.push(`maint:${task}`); return { ok: true, summaryText: 'Pruned storage.' }; },
+      postSafeTip: async () => { events.push('tip'); return { ok: true, summaryText: 'Tip posted.' }; },
+    },
+  });
+  assert.equal(res.action, 'multi_step');
+  assert.deepEqual(events, ['domains:origintrail.io', 'maint:prune_storage']);
+  assert.match(res.reply, /Added origintrail\.io/);
+  assert.match(res.reply, /I can't run a ban through the co-admin assistant/);
+  assert.match(res.reply, /Pruned storage/);
+  assert.match(res.reply, /Confirm graceful restart/);
+  assert.equal(res.nextPending?.kind, 'confirm_restart');
+});

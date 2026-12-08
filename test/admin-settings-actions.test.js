@@ -13,15 +13,39 @@ import {
   validateAndApplySettingChanges,
 } from '../src/admin-settings-actions.js';
 
-test('registry has exactly the 7 canonical keys', () => {
+test('registry has all 31 canonical keys', () => {
   assert.deepEqual(Object.keys(ADMIN_SETTINGS_REGISTRY).sort(), [
+    'auto_delete',
+    'auto_delete_bot_messages',
     'autonomous_enforcement_paused',
     'autonomous_scam_campaigns',
+    'ban_threshold',
+    'bot_message_ttl_seconds',
+    'campaign_auto_ban_min_confidence',
+    'campaign_min_wave_actors',
+    'campaign_wave_window_hours',
+    'conversation_max_chars',
+    'conversation_rate_limit_seconds',
     'conversational',
+    'daily_safe_tip_interval_hours',
+    'join_auto_remove',
     'join_challenge',
+    'join_challenge_action',
+    'join_challenge_max_attempts',
+    'join_challenge_mode',
+    'join_challenge_ttl_seconds',
+    'known_campaign_auto_ban',
+    'llm_scam_reasoning',
+    'llm_scam_reasoning_min_confidence',
+    'observer_advisories',
     'pending_review_interval_hours',
     'pending_review_notifications',
     'policy_profile',
+    'proactive_alert_cross_group',
+    'proactive_scan_minutes',
+    'restrict_threshold',
+    'share_consent',
+    'warn_threshold',
   ]);
   assert.ok(Object.isFrozen(ADMIN_SETTINGS_REGISTRY));
 });
@@ -232,4 +256,101 @@ test('trailing on/off and unrelated profile question checks', () => {
     { setting: 'autonomous_scam_campaigns', value: true },
     { setting: 'pending_review_interval_hours', value: '12h' },
   ]);
+});
+
+test('extended unit parsing, enum aliases, reset to default, and threshold cross-validation', async () => {
+  assert.equal(normalizeSettingChange({ setting: 'join_challenge_ttl_seconds', value: '2 minutes' }).value, 120);
+  assert.equal(normalizeSettingChange({ setting: 'bot_message_ttl_seconds', value: '90s' }).value, 90);
+  assert.equal(normalizeSettingChange({ setting: 'proactive_scan_minutes', value: '1 hour' }).value, 60);
+  assert.equal(normalizeSettingChange({ setting: 'ban_threshold', value: '90%' }).value, 90);
+  assert.equal(normalizeSettingChange({ setting: 'join_challenge_mode', value: 'memory card' }).value, 'memory-card');
+  assert.equal(normalizeSettingChange({ setting: 'join_challenge_action', value: 'restrict' }).value, 'mute');
+  assert.equal(normalizeSettingChange({ setting: 'daily_safe_tip_interval_hours', value: 'off' }).value, 0);
+
+  const resetRes = normalizeSettingChange({ setting: 'warn_threshold', value: 'default' });
+  assert.equal(resetRes.ok, true);
+  assert.equal(resetRes.reset, true);
+  assert.deepEqual(resetRes.spec.toPayload(null, true), { key: 'warn_threshold', reset: true });
+
+  // Single threshold violating warn <= restrict <= ban is rejected
+  const badThreshold = await validateAndApplySettingChanges({
+    changes: [{ setting: 'warn_threshold', value: 80 }],
+    currentSettings: { warn_threshold: 60, restrict_threshold: 75, ban_threshold: 85 },
+    chat: { id: -100, type: 'supergroup' },
+    isTrustedAdmin: true,
+    isLiveChatAdmin: true,
+  });
+  assert.equal(badThreshold.applied.length, 0);
+  assert.equal(badThreshold.rejected[0].reason, 'threshold_order_violation');
+
+  // Joint consistent update of all three thresholds succeeds
+  const goodThresholds = await validateAndApplySettingChanges({
+    changes: [
+      { setting: 'warn_threshold', value: 80 },
+      { setting: 'restrict_threshold', value: 85 },
+      { setting: 'ban_threshold', value: 90 },
+    ],
+    currentSettings: { warn_threshold: 60, restrict_threshold: 75, ban_threshold: 85 },
+    chat: { id: -100, type: 'supergroup' },
+    isTrustedAdmin: true,
+    isLiveChatAdmin: true,
+  });
+  assert.equal(goodThresholds.ok, true);
+  assert.equal(goodThresholds.applied.length, 3);
+});
+
+test('ownerOnly, allowlist, share_consent guards, and >7 batch changes', async () => {
+  const nonOwner = await validateAndApplySettingChanges({
+    changes: [{ setting: 'proactive_scan_minutes', value: 15 }],
+    isTrustedAdmin: true,
+    isLiveChatAdmin: true,
+    isBotOwner: false,
+  });
+  assert.equal(nonOwner.rejected[0].reason, 'owner_required');
+
+  const ownerOk = await validateAndApplySettingChanges({
+    changes: [{ setting: 'proactive_scan_minutes', value: 15 }],
+    currentSettings: { proactive_scan_minutes: 30 },
+    isTrustedAdmin: true,
+    isBotOwner: true,
+  });
+  assert.equal(ownerOk.applied.length, 1);
+  assert.equal(ownerOk.applied[0].value, 15);
+
+  const shareDenied = await validateAndApplySettingChanges({
+    changes: [{ setting: 'share_consent', value: true }],
+    chat: { id: -100, type: 'supergroup' },
+    isTrustedAdmin: true,
+    isLiveChatAdmin: true,
+    shareConsentAllowed: false,
+  });
+  assert.equal(shareDenied.rejected[0].reason, 'share_consent_not_allowed');
+
+  const joinRemoveBlocked = await validateAndApplySettingChanges({
+    changes: [{ setting: 'join_auto_remove', value: true }],
+    chat: { id: -100, type: 'supergroup' },
+    isTrustedAdmin: true,
+    isLiveChatAdmin: true,
+    joinAutoRemoveAllowlistBlocked: true,
+  });
+  assert.equal(joinRemoveBlocked.rejected[0].reason, 'not_in_allowlist');
+
+  const batch9 = await validateAndApplySettingChanges({
+    changes: [
+      { setting: 'auto_delete', value: false },
+      { setting: 'known_campaign_auto_ban', value: false },
+      { setting: 'join_challenge_ttl_seconds', value: 120 },
+      { setting: 'join_challenge_action', value: 'mute' },
+      { setting: 'join_challenge_max_attempts', value: 5 },
+      { setting: 'llm_scam_reasoning', value: true },
+      { setting: 'proactive_alert_cross_group', value: false },
+      { setting: 'observer_advisories', value: true },
+      { setting: 'daily_safe_tip_interval_hours', value: 12 },
+    ],
+    chat: { id: -100, type: 'supergroup' },
+    isTrustedAdmin: true,
+    isLiveChatAdmin: true,
+  });
+  assert.equal(batch9.ok, true);
+  assert.equal(batch9.applied.length, 9);
 });

@@ -17,7 +17,11 @@ export function normalizeHistoryTopic(topic = 'overview') {
   const value = String(topic || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (['ban', 'bans', 'banlist', 'banned', 'kick', 'kicks'].includes(value)) return 'bans';
   if (['mute', 'mutes', 'muted', 'restrict', 'restricted', 'restrictions'].includes(value)) return 'mutes';
-  if (['review', 'reviews', 'pending', 'pending_reviews', 'appeals', 'watchlist'].includes(value)) return 'reviews';
+  if (['review', 'reviews', 'pending', 'pending_reviews', 'watchlist'].includes(value)) return 'reviews';
+  if (['appeal', 'appeals', 'ban_appeals'].includes(value)) return 'appeals';
+  if (['banned_word', 'banned_words', 'word_banlist', 'ban_on_sight', 'blocked_words', 'blocklist'].includes(value)) return 'banned_words';
+  if (['safe_domain', 'safe_domains', 'whitelist', 'whitelisted_domains', 'allowlist'].includes(value)) return 'safe_domains';
+  if (['campaign_pattern', 'campaign_patterns', 'patterns', 'known_patterns'].includes(value)) return 'campaign_patterns';
   if (['user', 'target', 'member'].includes(value)) return 'user';
   if (['setting', 'settings', 'config', 'policy'].includes(value)) return 'settings';
   if (['campaign', 'campaigns', 'wave', 'waves'].includes(value)) return 'campaigns';
@@ -387,7 +391,7 @@ export function queryUserModerationHistory(events = [], options = {}) {
 }
 
 export function buildCoAdminContextPacket(input = {}) {
-  const { events = [], chatId = '', chatTitle = '', isAdmin = false, settings = {}, capabilities = null, llmStatus = null, memorySummary = null, bannedWords = null, now = Date.now() } = input || {};
+  const { events = [], chatId = '', chatTitle = '', isAdmin = false, isBotOwner = false, settings = {}, capabilities = null, llmStatus = null, memorySummary = null, bannedWords = null, safeDomains = null, campaignPatterns = null, now = Date.now() } = input || {};
   const all = Array.isArray(events) ? events : [];
   const scoped = all.filter((event) => inChat(event, chatId) && event?.payload?.provenance !== 'automatic_evidence_policy');
   const clock = num(now, Date.now());
@@ -397,6 +401,7 @@ export function buildCoAdminContextPacket(input = {}) {
   const mutes = scoped.filter((event) => event?.event_type === 'restrict_executed');
   const packet = {
     isAdmin: Boolean(isAdmin),
+    isBotOwner: Boolean(isBotOwner),
     settingsSnapshot: buildChatSettingsSnapshot({ chatId, chatTitle, settings, capabilities, llmStatus, memorySummary }),
     recentCounts: {
       bans7d: bans.length,
@@ -413,6 +418,18 @@ export function buildCoAdminContextPacket(input = {}) {
       packet.bannedWords = {
         chat: (Array.isArray(bannedWords.chat) ? bannedWords.chat : []).slice(0, 30).map((r) => r?.phrase || String(r)),
         global: (Array.isArray(bannedWords.global) ? bannedWords.global : []).slice(0, 30).map((r) => r?.phrase || String(r)),
+      };
+    }
+    if (safeDomains && typeof safeDomains === 'object') {
+      packet.safeDomains = {
+        chat: (Array.isArray(safeDomains.chat) ? safeDomains.chat : []).slice(0, 30).map((r) => r?.domain || String(r)),
+        global: (Array.isArray(safeDomains.global) ? safeDomains.global : []).slice(0, 30).map((r) => r?.domain || String(r)),
+      };
+    }
+    if (campaignPatterns && typeof campaignPatterns === 'object') {
+      packet.campaignPatterns = {
+        chat: (Array.isArray(campaignPatterns.chat) ? campaignPatterns.chat : []).slice(0, 30).map((r) => r?.pattern || String(r)),
+        global: (Array.isArray(campaignPatterns.global) ? campaignPatterns.global : []).slice(0, 30).map((r) => r?.pattern || String(r)),
       };
     }
   }
@@ -449,9 +466,24 @@ function formatUser(result) {
 }
 function formatSettings(result) {
   const snapshot = obj(result?.settingsSnapshot && typeof result.settingsSnapshot === 'object' ? result.settingsSnapshot : result);
-  const entries = Object.entries(obj(snapshot.settings)).slice(0, 12);
+  const entries = Object.entries(obj(snapshot.settings)).slice(0, 40);
   const header = 'Chat settings for ' + (snapshot.chatTitle || snapshot.chatId || 'this chat') + ':';
   return entries.length ? [header, ...entries.map(([key, value]) => '- ' + key + ': ' + formatScalar(value))].join('\n') : header + '\nNo chat settings are available for this chat.';
+}
+function formatScopedListSummary(title, listObj, field) {
+  const chatItems = Array.isArray(listObj?.chat) ? listObj.chat : [];
+  const globalItems = Array.isArray(listObj?.global) ? listObj.global : [];
+  if (!chatItems.length && !globalItems.length) return `No ${title} are configured for this chat.`;
+  const lines = [`Active ${title}:`];
+  lines.push(`- This chat (${chatItems.length}): ${chatItems.length ? chatItems.map((item) => item?.[field] || String(item)).join(', ') : 'none'}`);
+  if (globalItems.length) lines.push(`- Global (${globalItems.length}): ${globalItems.map((item) => item?.[field] || String(item)).join(', ')}`);
+  return lines.join('\n');
+}
+function formatAppeals(result) {
+  if (result?.summaryText) return String(result.summaryText);
+  const items = Array.isArray(result?.items) ? result.items : [];
+  if (!items.length) return 'No pending ban appeals are available for this chat.';
+  return ['Pending ban appeals:', ...items.slice(0, 12).map((item) => `- ${item.caseRef || 'case'} (${item.appealRef || 'ref'}) | ${item.reason || ''}`)].join('\n');
 }
 function formatCampaigns(result) {
   const items = Array.isArray(result?.items) ? result.items : [];
@@ -473,10 +505,14 @@ export function formatDeterministicHistoryReply(result = {}, options = {}) {
   const { isAdmin = false } = options || {};
   const rawTopic = text(result?.topic);
   const topic = rawTopic ? normalizeHistoryTopic(rawTopic) : '';
-  if (!isAdmin && ['bans', 'mutes', 'reviews', 'user', 'overview'].includes(topic)) return 'Ban, mute, and individual moderation history details are restricted to chat admins.';
+  if (!isAdmin && ['bans', 'mutes', 'reviews', 'user', 'overview', 'appeals', 'banned_words', 'safe_domains', 'campaign_patterns'].includes(topic)) return 'Ban, mute, and individual moderation history details are restricted to chat admins.';
   if (topic === 'bans') return formatBans(result);
   if (topic === 'mutes') return formatMutes(result);
   if (topic === 'reviews') return formatReviews(result);
+  if (topic === 'appeals') return formatAppeals(result);
+  if (topic === 'banned_words') return formatScopedListSummary('ban-on-sight words', result?.rules || result, 'phrase');
+  if (topic === 'safe_domains') return formatScopedListSummary('safe domains', result?.rules || result, 'domain');
+  if (topic === 'campaign_patterns') return formatScopedListSummary('campaign patterns', result?.rules || result, 'pattern');
   if (topic === 'user') return formatUser(result);
   if (topic === 'settings') return formatSettings(result);
   if (topic === 'campaigns') return formatCampaigns(result);

@@ -27,4 +27,7 @@ export async function main() {
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
   }
+  if (bot.pendingRestart) {
+    process.exit(0);
+  }
 }

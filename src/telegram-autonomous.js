@@ -97,17 +97,21 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
 
   async detectActiveCampaigns({ chatId = '', text = '', target = {}, risk = {}, messageId = '', messageDate = 0 } = {}) {
     const now = Date.now();
+    const safeDomains = typeof this.effectiveSafeDomains === 'function'
+      ? this.effectiveSafeDomains(chatId).hostnames
+      : this.config.campaignSafeDomains;
+    const ownBot = this.ownBotUsername() || this.config.telegramBotUsername || '';
     const indicators = extractCampaignIndicators({
       text,
       target,
       risk,
-      safeDomains: this.config.campaignSafeDomains,
-      ownBotUsername: this.config.telegramBotUsername
+      safeDomains,
+      ownBotUsername: ownBot
     });
     const dkgCampaigns = await this.queryCachedCampaignIndicators(chatId, indicators);
-    const waveWindowHours = Number(this.config.campaignWaveWindowHours || 24);
+    const waveWindowHours = Number(typeof this.chatCampaignWaveWindowHours === 'function' ? this.chatCampaignWaveWindowHours(chatId) : (this.config.campaignWaveWindowHours || 24));
     const waveWindowMs = waveWindowHours * 60 * 60 * 1000;
-    const minWaveActors = Math.max(2, Number(this.config.campaignMinWaveActors || 2));
+    const minWaveActors = Math.max(2, Number(typeof this.chatCampaignMinWaveActors === 'function' ? this.chatCampaignMinWaveActors(chatId) : (this.config.campaignMinWaveActors || 2)));
     const observed = typeof this.store.recentObservedMessages === 'function'
       ? this.store.recentObservedMessages({ since: now - waveWindowMs, limit: 400 })
       : [];
@@ -118,7 +122,6 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
       && String(row.user_id || '') === targetIdStr
       && (msgIdNum ? Number(row.message_id || 0) === msgIdNum : row.text === text)
     ));
-    const ownBot = this.ownBotUsername() || this.config.telegramBotUsername || '';
     const observedMessages = !hasCurrentObserved && text && targetIdStr
       ? [
           ...observed,
@@ -160,7 +163,7 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
       banHistoryWindowMs: 90 * 24 * 60 * 60 * 1000,
       waveWindowMs,
       minWaveActors,
-      safeDomains: this.config.campaignSafeDomains,
+      safeDomains,
       ownBotUsername: ownBot
     });
 
@@ -169,7 +172,7 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
       target,
       risk,
       clusters,
-      safeDomains: this.config.campaignSafeDomains,
+      safeDomains,
       ownBotUsername: ownBot
     });
 
@@ -191,7 +194,7 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
     const chatId = triggerMessage?.chat?.id;
     if (!chatId || !cluster?.waveParticipants?.length) return [];
     const results = [];
-    const waveWindowMs = Number(this.config.campaignWaveWindowHours || 24) * 60 * 60 * 1000;
+    const waveWindowMs = Number(typeof this.chatCampaignWaveWindowHours === 'function' ? this.chatCampaignWaveWindowHours(chatId) : (this.config.campaignWaveWindowHours || 24)) * 60 * 60 * 1000;
     const sinceMs = Date.now() - waveWindowMs;
     const allEvents = this.store.all();
     const overturnedBanIds = new Set();
@@ -279,17 +282,32 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
     const fullText = messageText(message);
     const chatPolicy = policy || this.chatPolicy(chatId);
     const ownBot = this.ownBotUsername() || this.config.telegramBotUsername || '';
+    const safeDomains = typeof this.effectiveSafeDomains === 'function'
+      ? this.effectiveSafeDomains(chatId).hostnames
+      : this.config.campaignSafeDomains;
+    const llmScamReasoningOn = typeof this.chatLlmScamReasoningEnabled === 'function'
+      ? this.chatLlmScamReasoningEnabled(chatId)
+      : (this.config.llmScamReasoning === true);
+    const llmScamReasoningMinConf = typeof this.chatLlmScamReasoningMinConfidence === 'function'
+      ? this.chatLlmScamReasoningMinConfidence(chatId)
+      : this.config.llmScamReasoningMinConfidence;
+    const effectiveLlmConfig = {
+      ...this.config,
+      llmScamReasoning: llmScamReasoningOn,
+      llmScamReasoningMinConfidence: llmScamReasoningMinConf,
+      campaignSafeDomains: safeDomains
+    };
     const quickIndicators = extractCampaignIndicators({
       text: fullText,
       target,
       risk,
-      safeDomains: this.config.campaignSafeDomains,
+      safeDomains,
       ownBotUsername: ownBot
     });
 
-    const hasFallbackTrigger = this.config.llmScamReasoning === true
+    const hasFallbackTrigger = llmScamReasoningOn
       && !quickIndicators.warningContext
-      && extractStructuralSuspicion({ text: fullText, message, risk, indicators: quickIndicators, safeDomains: this.config.campaignSafeDomains }).triggerSignals.length > 0;
+      && extractStructuralSuspicion({ text: fullText, message, risk, indicators: quickIndicators, safeDomains }).triggerSignals.length > 0;
 
     if (
       Number(risk?.confidence || 0) < chatPolicy.warnThreshold
@@ -344,7 +362,7 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
       };
     }
 
-    if (this.config.llmScamReasoning === true && !quickIndicators.warningContext && !localOverride) {
+    if (llmScamReasoningOn && !quickIndicators.warningContext && !localOverride) {
       const swmSummary = await this.cachedSwmBanSummary().catch(() => null);
       const llmOutcome = await reasonScamWithFallbackLlm({
         llm: this.llm,
@@ -356,10 +374,10 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
         swmSummary,
         localEvents: eventsByTypes(this.store, ['ban_executed', 'review_upheld', 'fraud_campaign']).slice(-200),
         policy: chatPolicy,
-        config: this.config,
+        config: effectiveLlmConfig,
         rateLimiter: this.llmScamRateLimiter
       });
-      effectiveRisk = mergeLlmFallbackVerdict({ risk: effectiveRisk, llmOutcome, config: this.config });
+      effectiveRisk = mergeLlmFallbackVerdict({ risk: effectiveRisk, llmOutcome, config: effectiveLlmConfig });
     }
 
     let targetIsAdmin = false;
@@ -393,7 +411,7 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
       policy: {
         enabled: true,
         profile: chatPolicy.profile,
-        safeDomains: this.config.campaignSafeDomains,
+        safeDomains,
         allowedChatIds: [...(this.config.autonomousAutoBanChats || [])],
         paused,
         targetIsOwner,
@@ -407,10 +425,10 @@ export function attachAutonomousMethods(TelegramShieldBot, deps = {}) {
         banThreshold: chatPolicy.banThreshold,
         restrictThreshold: chatPolicy.restrictThreshold,
         actionThreshold: chatPolicy.actionThreshold,
-        minWaveActors: this.config.campaignMinWaveActors,
+        minWaveActors: typeof this.chatCampaignMinWaveActors === 'function' ? this.chatCampaignMinWaveActors(chatId) : this.config.campaignMinWaveActors,
         canBan,
         canDelete,
-        autoDelete: this.config.autonomousAutoDelete !== false && this.config.autoDelete !== false,
+        autoDelete: typeof this.chatAutoDeleteEnabled === 'function' ? this.chatAutoDeleteEnabled(chatId) : (this.config.autonomousAutoDelete !== false && this.config.autoDelete !== false),
         autoRestrict: this.config.autoRestrict === true,
         allowActiveScamAutoBan: this.config.autoBan !== false
       }

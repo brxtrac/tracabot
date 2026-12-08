@@ -109,14 +109,17 @@ export function attachTransportMethods(TelegramShieldBot, deps = {}) {
     this.call('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
   }
 
-  scheduleDelete(chatId, messageId, ttlSeconds = this.config.botMessageTtlSeconds || 60) {
-    if (!this.config.autoDeleteBotMessages || !messageId || Number(ttlSeconds) <= 0) return;
+  scheduleDelete(chatId, messageId, ttlSeconds = (typeof this.chatBotMessageTtlSeconds === 'function' ? this.chatBotMessageTtlSeconds(chatId) : (this.config.botMessageTtlSeconds || 60))) {
+    const autoDeleteBot = typeof this.chatAutoDeleteBotMessagesEnabled === 'function'
+      ? this.chatAutoDeleteBotMessagesEnabled(chatId)
+      : Boolean(this.config.autoDeleteBotMessages);
+    if (!autoDeleteBot || !messageId || Number(ttlSeconds) <= 0) return;
     setTimeout(() => {
       this.deleteMessage(chatId, messageId).catch(() => null);
     }, Number(ttlSeconds) * 1000).unref?.();
   }
 
-  async sendEphemeral(chatId, text, extra = {}, ttlSeconds = this.config.botMessageTtlSeconds || 60) {
+  async sendEphemeral(chatId, text, extra = {}, ttlSeconds = (typeof this.chatBotMessageTtlSeconds === 'function' ? this.chatBotMessageTtlSeconds(chatId) : (this.config.botMessageTtlSeconds || 60))) {
     const sent = await this.send(chatId, text, extra);
     const isPrivate = extra.private === true || Number(chatId) > 0;
     // Only auto-delete bot messages for /help and challenge flows during testing.

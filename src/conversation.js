@@ -2,10 +2,10 @@ import { displayName } from './risk-engine.js';
 import { safetyCloser, safetyStyleInstruction } from './reply-style.js';
 
 const SAFETY_TERMS = /\b(scam|scammer|scamming|fraud|fraudster|phish|phishing|drain|drainer|wallet|seed phrase|private key|airdrop|giveaway|safe|unsafe|dangerous|suspicious|sus|risk|risky|trusted|trust|trustworthy|legit|legitimate|real|fake|blacklisted|flagged|known|malicious|impersonat|support|admin|dm)\b/i;
-const ASK_TERMS = /\b(is this|am i|are they|is he|is she|is it|can i|should i|trust|trust this|trusted|trustworthy|safe|unsafe|legit|legitimate|real|fake|scam|scammer|scammed|blacklisted|flagged|fraud|fraudster|suspicious|sus|dangerous|malicious|risk|risky)\b/i;
+const ASK_TERMS = /\b(?:is\s+(?:this|that|it|they|he|she|@?\w+)|am\s+i|are\s+(?:they|we|you)|can\s+i|should\s+i|would\s+you|does\s+(?:this|that|it)|do\s+you\s+trust|should\s+we\s+trust|trust\s+(?:this|that|him|her|them)|is\s+\S+(?:\s+\S+){0,3}\s+(?:legit|real|fake|safe|unsafe|scam|scammer|trusted|trustworthy|risky|malicious|suspicious|fraud))\b/i;
 const FORBIDDEN = /\b(seed phrase|private key)\b.*\b(send|share|paste|enter|provide)\b/i;
 const BODYGUARD_REDIRECT = 'I am here as the community anti-scam bodyguard: ask me to scan, report, review, open the menu, or explain scam evidence.';
-const ACTIONABLE_TOPIC_TERMS = /\b(scan|report|review|appeal|ban|stats?|statistics|digest|menu|settings|why|explain|evidence|campaigns?|pending reviews?|review queue|safe tip|scam|scammer|scamming|fraud|fraudster|phish|phishing|drain|drainer|wallet|seed phrase|private key|airdrop|giveaway|safe|unsafe|dangerous|suspicious|sus|risk|risky|trusted|trust|trustworthy|legit|legitimate|real|fake|blacklisted|flagged|known|malicious|impersonat|support|admin|dm|mute|mutes|muted|unmute|challenge|strict|balanced|monitor|profile|policy|policies|autonomous|auto-?ban|autoban|auto-?delete|pause|resume|history|modlog|banlist|banned|bans|toggle|enable|disable|interval|notifications?|notices?|conversational|natural language|protection|overturn|unban|watchlist|threshold|blocklist|blacklist|word|words|phrase|phrases|keyword|keywords|sight|filter|filters|rule|rules|global|directive|directives)\b/i;
+const ACTIONABLE_TOPIC_TERMS = /\b(scan|report|review|appeal|ban|stats?|statistics|digest|menu|settings|why|explain|evidence|campaigns?|pending reviews?|review queue|safe tip|scam|scammer|scamming|fraud|fraudster|phish|phishing|drain|drainer|wallet|seed phrase|private key|airdrop|giveaway|safe|unsafe|dangerous|suspicious|sus|risk|risky|trusted|trust|trustworthy|legit|legitimate|real|fake|blacklisted|flagged|known|malicious|impersonat|support|admin|dm|mute|mutes|muted|unmute|challenge|strict|balanced|monitor|profile|policy|policies|autonomous|auto-?ban|autoban|auto-?delete|autodelete|pause|resume|history|modlog|banlist|banned|bans|toggle|enable|disable|interval|notifications?|notices?|conversational|natural language|protection|overturn|unban|watchlist|threshold|blocklist|blacklist|word|words|phrase|phrases|keyword|keywords|sight|filter|filters|rule|rules|global|directive|directives|restart|reboot|reload|health|status|diagnostics|domain|domains|whitelist|allowlist|ttl|timeout|attempts|tip|tips|cross-group|restore|prune|cleanup|vacuum|outbox|flush|promote|sync|check|consent|sharing|projection|observer|advisory|advisories|llm|reasoning|pattern|patterns|controls|config|configuration|override|delete|mode|strictness|memory|dkg|storage|database|uptime|version|capabilities|reset|default|defaults|silence)\b/i;
 const SELF_INTRO_TERMS = /\b(help|commands?|what can you do|who are you|what are you|purpose|hello|hi|are you alive)\b/i;
 const OFF_TOPIC_BUILDER_TERMS = /\b(website|web site|landing page|frontend|front end|page|ui|ux|live feed|visuali[sz]ation|context graph|memory grow|build|make changes?|implement|code|stack|next\.js|react|static site|admin-only|public)\b/i;
 
@@ -14,6 +14,9 @@ export function isSafetyQuestion(message = {}) {
   const replyText = String(message.reply_to_message?.text || '');
   const mentionsBot = /@tracabot\b|@tracethembot\b/i.test(text);
   const compact = text.replace(/@(?:tracabot|tracethembot)\b/ig, ' ').replace(/\s+/g, ' ').trim();
+  if (/\b(?:campaign\s+patterns?|safe\s+domains?|whitelist|allowlist|banned\s+words?|ban[- ]?on[- ]?sight|settings?|thresholds?|safe\s+tip)\b/i.test(compact)) {
+    return false;
+  }
   const hasQuestion = ASK_TERMS.test(compact) || /\?/.test(text);
   return (mentionsBot || Boolean(message.reply_to_message)) && SAFETY_TERMS.test(`${compact}\n${replyText}`) && hasQuestion;
 }
