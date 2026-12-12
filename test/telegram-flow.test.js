@@ -8,6 +8,7 @@ import { evaluateEvidence } from '../src/evidence-policy.js';
 import { analyzeMessage } from '../src/scam-analyzer.js';
 import { extractDomains } from '../src/dkg-client.js';
 import { EventStore } from '../src/store.js';
+import { TracabotSkillService } from '../src/skill-service.js';
 
 function makeBot({ canBan, trustedUserIds = [1], analyzer: analyzerOverride = null, dkgIntel = null, adminIds = ['1234'], llm = null, conversational = false, chatAdmins = [], configOverrides = {}, validateUal = null, dkgWriteResult = null }) {
   const calls = [];
@@ -152,7 +153,7 @@ function makeBot({ canBan, trustedUserIds = [1], analyzer: analyzerOverride = nu
 
 function enableCampaignPolicy(bot, chatId = -100) {
   bot.store.append({ id: `campaign-opt-in:${chatId}`, event_type: 'campaign_policy_setting_changed',
-    chat: { id: chatId }, payload: { campaign_policy_id: 'bcgame', enabled: true } });
+    chat: { id: chatId }, payload: { campaign_policy_id: 'autonomous_scam_campaigns', enabled: true } });
 }
 
 function seedLocalReview(bot, target, chatId = -100, { overturned = false, targetEventId = 'underlying-finding' } = {}) {
@@ -220,36 +221,38 @@ test('record stamps claim levels and keeps admin bans as enforcement evidence on
   assert.equal(model.payload.claim_level, 'observation');
 });
 
-test('campaign settings add/remove persists per chat with explicit opt-in and safety text', async () => {
+test('campaign settings add/remove persists per chat with explicit opt-in and SWM/ban-history text', async () => {
   const { bot, calls, dkgWrites } = makeBot({ canBan: true });
   const chat = { id: -100, type: 'channel' };
   const panel = await openMenuPanel(bot, calls, chat, { id: 1 }, 'Settings');
   await bot.handleCallbackQuery({ id: 'campaign-menu', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(panel, 'Campaign policies').callback_data });
   const campaigns = lastPayload(calls, 'editMessageText');
-  assert.match(campaigns.text, /BC GAME: not added \(off\)/);
-  assert.match(campaigns.text, /exact Telegram ID trusted prior admin-ban OR/);
-  assert.match(campaigns.text, /shared domain or wallet/);
-  assert.match(campaigns.text, /Name alone never bans. Overturned decisions are protected/);
-  await bot.handleCallbackQuery({ id: 'campaign-add', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(campaigns, 'Add BC GAME').callback_data });
-  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'bcgame'), true);
-  assert.equal(bot.chatCampaignPolicyEnabled(-200, 'bcgame'), false);
+  assert.doesNotMatch(campaigns.text, /BC GAME/i);
+  assert.match(campaigns.text, /Autonomous Scam & Campaign Auto-Ban: ⚪ off \(opt-in\)/);
+  assert.match(campaigns.text, /Learned from SWM & admin ban history/);
+  assert.match(campaigns.text, /Display name alone, model output alone, single uncorroborated native admin bans, and warning\/quoted context never auto-ban\. Overturned decisions are protected/);
+  await bot.handleCallbackQuery({ id: 'campaign-add', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(campaigns, 'Enable Autonomous Scam & Campaign Auto-Ban').callback_data });
+  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'autonomous_scam_campaigns'), true);
+  assert.equal(bot.chatCampaignPolicyEnabled(-200, 'autonomous_scam_campaigns'), false);
+  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'bcgame'), false);
   assert.equal(bot.chatCampaignPolicyEnabled(-100, 'unknown'), false);
   const reopened = new EventStore(bot.store.path);
   assert.equal(reopened.all().at(-1).payload.enabled, true);
   reopened.db.close();
   const enabled = lastPayload(calls, 'editMessageText');
-  await bot.handleCallbackQuery({ id: 'campaign-remove', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(enabled, 'Remove BC GAME').callback_data });
-  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'bcgame'), false);
+  await bot.handleCallbackQuery({ id: 'campaign-remove', from: { id: 1 }, message: { chat, message_id: 45 }, data: buttonByText(enabled, 'Disable Autonomous Scam & Campaign Auto-Ban').callback_data });
+  assert.equal(bot.chatCampaignPolicyEnabled(-100, 'autonomous_scam_campaigns'), false);
   assert.equal(dkgWrites.length, 0);
 });
 
-test('campaign modifications reject configured non-chat admins, private chats and malformed policies', async () => {
+test('campaign modifications reject configured non-chat admins, private chats and malformed/removed policies', async () => {
   const { bot } = makeBot({ canBan: true, adminIds: ['2'] });
   for (const [from, chat, data] of [
-    [{ id: 2 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:2:bcgame:on'],
-    [{ id: 1 }, { id: 1, type: 'private' }, 'tc:v1:campaign-policy-set:1:bcgame:on'],
+    [{ id: 2 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:2:auto_scam:on'],
+    [{ id: 1 }, { id: 1, type: 'private' }, 'tc:v1:campaign-policy-set:1:auto_scam:on'],
+    [{ id: 1 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:1:bcgame:on'],
     [{ id: 1 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:1:unknown:on'],
-    [{ id: 1 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:1:bcgame:invalid']
+    [{ id: 1 }, { id: -100, type: 'supergroup' }, 'tc:v1:campaign-policy-set:1:auto_scam:invalid']
   ]) {
     await bot.handleCallbackQuery({ id: 'forged-policy', from, message: { chat, message_id: 45 }, data });
   }
@@ -265,13 +268,39 @@ test('campaign policy mutations reject cached admins after live demotion', async
     await bot.handleCallbackQuery({
       id: `demoted-admin-${value}`, from: { id: 1 },
       message: { chat: { id: -100, type: 'supergroup' }, message_id: 45 },
-      data: `tc:v1:campaign-policy-set:1:bcgame:${value}`
+      data: `tc:v1:campaign-policy-set:1:auto_scam:${value}`
     });
     assert.ok(calls.some((call) => call.method === 'getChatMember' && call.payload.user_id === 1));
     assert.equal(bot.store.all().length, before);
-    assert.equal(bot.chatCampaignPolicyEnabled(-100, 'bcgame'), value === 'off');
+    assert.equal(bot.chatCampaignPolicyEnabled(-100, 'autonomous_scam_campaigns'), value === 'off');
     assert.ok(calls.some((call) => call.method === 'answerCallbackQuery' && call.payload.text === 'Actual chat admin required'));
   }
+});
+
+test('review confirmation rechecks live group admin rights after demotion', async () => {
+  const { bot, calls } = makeBot({ canBan: true, trustedUserIds: [], chatAdmins: [{ id: 1 }] });
+  await bot.getChatAdmins(-100);
+  const chat = { id: -100, type: 'supergroup', title: 'demo' };
+  const eventId = '11111111-2222-4333-8444-555555555555';
+  bot.store.append({
+    id: eventId,
+    event_type: 'risk_review_needed',
+    timestamp: new Date().toISOString(),
+    chat,
+    user: { id: 777, username: 'target' },
+    payload: { target_chat_id: chat.id, confidence: 95, evidence: ['review evidence'] }
+  });
+
+  await bot.handleCallbackQuery({
+    id: 'demoted-review',
+    from: { id: 1, username: 'former-admin' },
+    message: { chat, message_id: 90 },
+    data: `tc:v1:review-confirm:1:${eventId.slice(0, 22)}`
+  });
+
+  assert.ok(calls.some((call) => call.method === 'getChatMember' && call.payload.user_id === 1));
+  assert.equal(calls.some((call) => call.method === 'banChatMember'), false);
+  assert.equal(bot.store.all().some((event) => event.event_type === 'review_upheld'), false);
 });
 
 test('campaign enforcement requires per-chat opt-in and preserves global, permission and overturn gates', async () => {
@@ -1126,7 +1155,7 @@ test('chat_member joins receive memory-card join challenge', async () => {
 });
 
 test('native admin ban is captured and auto-promoted as enforcement-only evidence', async () => {
-  const { bot, dkgWrites } = makeBot({ canBan: true });
+  const { bot, dkgWrites } = makeBot({ canBan: true, configOverrides: { shareConsentChats: ['-100'] } });
   const chat = { id: -100, title: 'demo', type: 'supergroup' };
   const member = { id: 500, username: 'banned_user', first_name: 'Banned', is_bot: false };
   bot.currentUpdateId = 777;
@@ -1251,7 +1280,7 @@ test('native admin unban records a correction and retracts the shared claim', as
   assert.equal(evaluateEvidence(ban, { history: bot.store.all() }).claimLevel, 'retracted');
 });
 
-test('native admin ban attaches bounded same-user same-chat pre-ban context with text and caption', async () => {
+test('native admin ban attaches bounded same-user cross-chat pre-ban context with text and caption', async () => {
   const { bot } = makeBot({ canBan: true, configOverrides: { banContextMaxAgeMinutes: 5 } });
   const chat = { id: -100, title: 'demo', type: 'supergroup' };
   const otherChat = { id: -200, title: 'other', type: 'supergroup' };
@@ -1279,17 +1308,123 @@ test('native admin ban attaches bounded same-user same-chat pre-ban context with
     && event.payload?.source === 'native_chat_member_admin_ban'
     && event.payload?.provenance !== 'automatic_evidence_policy');
   assert.equal(ban.payload.ban_context.causal_link, 'unverified');
-  assert.equal(ban.payload.ban_context.category, 'suspected_scam');
+  // The same scam text in a second watched chat is the campaign clue, so this
+  // now classifies as a suspected campaign rather than a single-chat incident.
+  assert.equal(ban.payload.ban_context.category, 'suspected_campaign');
   assert.equal(ban.payload.ban_context.confirmed_scam, false);
-  assert.equal(ban.payload.ban_context.observed_message_count, 3);
-  assert.equal(ban.payload.ban_context.text_message_count, 3);
+  assert.equal(ban.payload.ban_context.observed_message_count, 4);
+  assert.equal(ban.payload.ban_context.text_message_count, 4);
   assert.equal(ban.payload.ban_context.media_only_count, 0);
   assert.equal(ban.payload.ban_context.partial, false);
-  assert.deepEqual(ban.payload.ban_context.messages.map((message) => message.message_id), [3, 2, 1]);
-  assert.equal(ban.payload.ban_context.messages[1].text, scamText);
-  assert.equal(ban.payload.ban_context.messages[0].caption, 'wallet screenshot');
+  assert.equal(ban.payload.ban_context.chats_observed, 2);
+  assert.deepEqual(ban.payload.ban_context.messages.map((message) => message.message_id), [5, 3, 2, 1]);
+  assert.equal(ban.payload.ban_context.messages[0].chat_id, '-200');
+  assert.equal(ban.payload.ban_context.messages[2].text, scamText);
+  assert.equal(ban.payload.ban_context.messages[1].caption, 'wallet screenshot');
   assert.match(ban.payload.evidence.join(' '), /causal link unverified/i);
-  assert.doesNotMatch(JSON.stringify(ban.payload.ban_context), /other_user|after the ban|other chat|too old to include/);
+  assert.match(ban.payload.evidence.join(' '), /4 message\(s\) from 2 chat\(s\)/);
+  assert.doesNotMatch(JSON.stringify(ban.payload.ban_context), /other_user|after the ban|too old to include/);
+});
+
+test('native admin ban context excludes opted-out source chats from selection and derived counts', async () => {
+  const { bot } = makeBot({ canBan: true, configOverrides: { artifactOptOutChats: ['-200'], shareConsentChats: ['-100'] } });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  const otherChat = { id: -200, title: 'opted-out', type: 'supergroup' };
+  const member = { id: 510, username: 'context_optout', first_name: 'Context', is_bot: false };
+  bot.rememberUserMessage({ chat, from: member, message_id: 1, date: 1900, text: 'permitted https://good.example/claim' });
+  bot.rememberUserMessage({ chat: otherChat, from: member, message_id: 2, date: 1901, text: 'do not share https://optedout.example/claim' });
+
+  await bot.handleChatMemberUpdate({
+    chat, from: { id: 1, username: 'admin' }, date: 2000,
+    old_chat_member: { status: 'member', user: member },
+    new_chat_member: { status: 'kicked', user: member }
+  });
+  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed'
+    && event.payload?.source === 'native_chat_member_admin_ban');
+  assert.equal(ban.payload.ban_context.observed_message_count, 1);
+  assert.equal(ban.payload.ban_context.chats_observed, 1);
+  assert.deepEqual(ban.payload.ban_context.source_chat_ids, ['-100']);
+  assert.deepEqual(ban.payload.ban_context.indicators.domains, ['good.example']);
+  assert.doesNotMatch(JSON.stringify(ban.payload.ban_context), /optedout\.example/);
+  assert.equal(ban.payload.consent_to_share, true);
+
+  const denied = makeBot({ canBan: true, configOverrides: { artifactOptOutChats: ['-100'] } });
+  denied.bot.rememberUserMessage({ chat, from: member, message_id: 3, date: 1900, text: 'local context' });
+  await denied.bot.handleChatMemberUpdate({
+    chat, from: { id: 1, username: 'admin' }, date: 2000,
+    old_chat_member: { status: 'member', user: member },
+    new_chat_member: { status: 'kicked', user: member }
+  });
+  const deniedBan = denied.bot.store.all().find((event) => event.event_type === 'ban_executed'
+    && event.payload?.source === 'native_chat_member_admin_ban');
+  assert.equal(deniedBan.payload.ban_context.observed_message_count, 1);
+  assert.equal(deniedBan.payload.consent_to_share, false);
+});
+
+test('prior history is strict numeric Telegram ID, cutoff, correction-aware, and deduplicated', async () => {
+  const { bot } = makeBot({ canBan: true, configOverrides: { artifactOptOutChats: ['-600'] } });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  const member = { id: 700, username: 'prior_user', first_name: 'Prior', is_bot: false };
+  const before = '1970-01-01T00:20:00.000Z';
+  bot.store.append({
+    id: 'prior-local', event_type: 'ban_executed', timestamp: before,
+    chat: { id: -300 }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'prior-copy', event_type: 'ban_executed', timestamp: '1970-01-01T00:21:00.000Z',
+    chat: { id: -300 }, user: { id: 700 },
+    payload: { target: { id: 700 }, provenance: 'automatic_evidence_policy', source_event_id: 'prior-local' }
+  });
+  bot.store.append({
+    id: 'discord-ban', event_type: 'ban_executed', timestamp: before, platform: 'discord',
+    chat: { id: 'discord-channel' }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'other-user', event_type: 'ban_executed', timestamp: before,
+    chat: { id: -300 }, user: { id: 701, username: 'prior_user' }, payload: { target: { id: 701, username: 'prior_user' } }
+  });
+  bot.store.append({
+    id: 'prior-overturned', event_type: 'ban_executed', timestamp: '1970-01-01T00:23:00.000Z',
+    chat: { id: -400 }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'overturn-correction', event_type: 'review_overturned', timestamp: '1970-01-01T00:24:00.000Z',
+    chat: { id: -400 }, user: { id: 1 }, payload: { target_event_id: 'prior-overturned', decision: 'reject' }
+  });
+  bot.store.append({
+    id: 'prior-after', event_type: 'ban_executed', timestamp: '1970-01-01T01:00:00.000Z',
+    chat: { id: -500 }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'prior-opted', event_type: 'ban_executed', timestamp: before,
+    chat: { id: -600 }, user: { id: 700 }, payload: { target: { id: 700 } }
+  });
+  bot.store.append({
+    id: 'prior-finding', event_type: 'fraud_finding', timestamp: before,
+    chat: { id: -300 }, user: { id: 700 }, payload: { target: { id: 700 }, confidence: 90 }
+  });
+  bot.store.append({
+    id: 'prior-finding-copy', event_type: 'fraud_finding', timestamp: '1970-01-01T00:21:00.000Z',
+    chat: { id: -300 }, user: { id: 700 },
+    payload: { target: { id: 700 }, provenance: 'automatic_evidence_policy', source_event_id: 'prior-finding' }
+  });
+  bot.store.append({
+    id: 'prior-finding-opted', event_type: 'fraud_finding', timestamp: before,
+    chat: { id: -600 }, user: { id: 700 }, payload: { target: { id: 700 }, confidence: 90 }
+  });
+
+  await bot.handleChatMemberUpdate({
+    chat, from: { id: 1, username: 'admin' }, date: 3000,
+    old_chat_member: { status: 'member', user: member },
+    new_chat_member: { status: 'kicked', user: member }
+  });
+  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed'
+    && event.payload?.source === 'native_chat_member_admin_ban');
+  assert.equal(ban.payload.ban_context.history.prior_bans, 1);
+  assert.equal(ban.payload.ban_context.history.chats, 1);
+  assert.equal(ban.payload.ban_context.history.overturned_bans, 1);
+  assert.equal(ban.payload.ban_context.history.prior_findings, 1);
+  assert.equal(ban.payload.ban_context.history.last_prior_ban_at, before);
 });
 
 test('native admin ban records missing or media-only context without inventing content', async () => {
@@ -1369,9 +1504,12 @@ test('native admin ban keeps confirmed-scam gating distinct and documents reason
   assert.equal(TELEGRAM_COMMANDS.find((item) => item.command === 'ban').description.includes('automatically'), true);
 });
 
-test('chat_member identity change auto-bans opted-in known campaign with same-chat alias proof', async () => {
+test('chat_member identity change auto-bans opted-in campaign learned from admin bans with same-chat alias proof', async () => {
   const { bot, calls } = makeBot({ canBan: true });
   enableCampaignPolicy(bot, -1001532392671);
+  // Seed 2 distinct prior admin bans (4+ digit Telegram IDs) so campaign label is dynamically learned from ban history (not hardcoded)
+  bot.store.append({ id: 'prior-learned-1', event_type: 'ban_executed', timestamp: new Date().toISOString(), user: { id: '3001', first_name: 'Bc Game' }, payload: { admin_verified: true } });
+  bot.store.append({ id: 'prior-learned-2', event_type: 'ban_executed', timestamp: new Date().toISOString(), user: { id: '3002', first_name: 'Bc Game' }, payload: { admin_verified: true } });
   bot.dkg.queryAdminHistoryForActor = async () => ({
     hasPriorAdminAction: true,
     hasPriorFalsePositive: false,
@@ -1405,7 +1543,7 @@ test('chat_member identity change auto-bans opted-in known campaign with same-ch
   const check = bot.store.all().find((event) => event.event_type === 'identity_campaign_check');
   assert.equal(check.payload.identity_source_id, 94434936);
   assert.match(JSON.stringify(check.payload.evidence), /Rodasio Viela nueva -> Bc Game/);
-  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed');
+  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed' && String(event.user?.id) === '8420821339');
   assert.equal(ban.payload.admin_verified, false);
   assert.equal(ban.payload.identity_source, 'chat_member');
   assert.equal(ban.payload.identity_source_id, 94434936);
@@ -1475,7 +1613,7 @@ test('polling requests chat member updates for joins', async () => {
   const { bot, calls } = makeBot({ canBan: true });
   await bot.pollOnce();
   const poll = calls.find((call) => call.method === 'getUpdates');
-  assert.deepEqual(poll.payload.allowed_updates, ['message', 'channel_post', 'callback_query', 'chat_member', 'my_chat_member']);
+  assert.deepEqual(poll.payload.allowed_updates, ['message', 'edited_message', 'channel_post', 'edited_channel_post', 'callback_query', 'chat_member', 'my_chat_member']);
 });
 
 test('polling HTTP timeout exceeds Telegram long poll with minimum timeout config', async () => {
@@ -1633,6 +1771,31 @@ test('polling does not acknowledge an update whose handler failed', async () => 
   await bot.pollOnce();
   assert.equal(bot.offset, 43);
   assert.equal(attempts, 2);
+});
+
+test('polling waits and skips background work when an update is already claimed', async () => {
+  const { bot } = makeBot({ canBan: true });
+  bot.pollingProcessingWaitMs = 1;
+  let backgroundRuns = 0;
+  bot.call = async (method) => method === 'getUpdates'
+    ? [{ update_id: 70, message: { chat: { id: -100, type: 'supergroup' }, from: { id: 77 }, message_id: 7, text: '/start' } }]
+    : { ok: true };
+  bot.store.claimUpdate = () => 'processing';
+  bot.handleMessage = async () => { throw new Error('must not handle a claimed update'); };
+  bot.proactiveScan = async () => { backgroundRuns += 1; };
+  bot.maybeCurateForwardedReports = () => { backgroundRuns += 1; };
+  bot.expireJoinChallenges = async () => { backgroundRuns += 1; };
+  bot.maybePostDailySafeTip = async () => { backgroundRuns += 1; };
+  await bot.pollOnce();
+  assert.equal(backgroundRuns, 0);
+  assert.equal(bot.offset, 0);
+});
+
+test('polling honors Telegram retry_after for rate limits', () => {
+  const { bot } = makeBot({ canBan: true });
+  const delay = bot.notePollingFailure(Object.assign(new Error('rate limited'), { telegramRetryAfterMs: 60000 }));
+  assert.ok(delay >= 60000);
+  assert.equal(bot.store.metrics().telegram_poll_rate_limit_failures, 1);
 });
 
 test('polling does not advance in-memory offset when durable completion fails', async () => {
@@ -2571,13 +2734,30 @@ test('memory-card wrong answer is rejected and scoped to challenged user', async
   await bot.handleNewMembers({ chat: group, from: { id: 1, username: 'admin' }, new_chat_members: [user] });
   await bot.handleMessage({ chat: { id: 452, type: 'private' }, from: user, message_id: 1, text: '/start verify_m100_452' });
   const dmPrompt = calls.find((call) => call.method === 'sendMessage' && call.payload.chat_id === 452 && String(call.payload.text).includes('Memory card'))?.payload;
-  const wrong = dmPrompt.reply_markup.inline_keyboard.flat().find((item) => item.callback_data?.includes('join-answer') && item.callback_data.endsWith(':1'));
+  const wrongIndex = (bot.joinChallenges.get('-100:452').memoryCard.answerIndex + 1) % 3;
+  const wrong = dmPrompt.reply_markup.inline_keyboard.flat().filter((item) => item.callback_data?.includes('join-answer'))[wrongIndex];
   await bot.handleCallbackQuery({ id: 'memory-wrong-user', from: { id: 9999, username: 'other' }, message: { chat: { id: 9999, type: 'private' }, message_id: 21 }, data: wrong.callback_data });
   assert.ok(calls.some((call) => call.method === 'answerCallbackQuery' && String(call.payload.text || '').includes('belongs to another user')));
   await bot.handleCallbackQuery({ id: 'memory-wrong', from: user, message: { chat: { id: 452, type: 'private' }, message_id: dmPrompt.message_id || 22 }, data: wrong.callback_data });
   assert.equal(bot.joinChallenges.has('-100:452'), true);
   assert.ok(!calls.some((call) => call.method === 'restrictChatMember' && call.payload.chat_id === -100 && call.payload.user_id === 452 && call.payload.until_date === 0));
   assert.ok(bot.store.all().some((event) => event.event_type === 'join_challenge_bad_attempt' && event.payload.challenge_type === 'memory_card'));
+});
+
+test('memory-card options are shuffled per challenge so the first button is not always correct', () => {
+  const { bot } = makeBot({ canBan: true, configOverrides: { joinChallenge: true } });
+  const positions = [0, 0, 0];
+  let firstButtonWins = 0;
+  const runs = 200;
+  for (let i = 0; i < runs; i += 1) {
+    const card = bot.selectMemoryCardChallenge(-100, { id: 452 });
+    const template = card.options[card.answerIndex];
+    assert.ok(template, 'answer index points at a real option');
+    positions[card.answerIndex] += 1;
+    if (card.answerIndex === 0) firstButtonWins += 1;
+  }
+  for (const count of positions) assert.ok(count > 0, `correct answer must appear in every position: ${positions}`);
+  assert.ok(firstButtonWins / runs < 0.5, `always picking the first button passed ${firstButtonWins}/${runs}`);
 });
 
 test('memory-card text fallback accepts option letters', async () => {
@@ -2591,7 +2771,8 @@ test('memory-card text fallback accepts option letters', async () => {
   const user = { id: 453, username: 'textmem', first_name: 'Text', is_bot: false };
   await bot.handleNewMembers({ chat: group, from: { id: 1, username: 'admin' }, new_chat_members: [user] });
   await bot.handleMessage({ chat: { id: 453, type: 'private' }, from: user, message_id: 1, text: '/start verify_m100_453' });
-  await bot.handleMessage({ chat: { id: 453, type: 'private' }, from: user, message_id: 2, text: 'A' });
+  const letter = 'ABC'[bot.joinChallenges.get('-100:453').memoryCard.answerIndex];
+  await bot.handleMessage({ chat: { id: 453, type: 'private' }, from: user, message_id: 2, text: letter });
   assert.equal(bot.joinChallenges.has('-100:453'), false);
   assert.ok(calls.some((call) => call.method === 'restrictChatMember' && call.payload.chat_id === -100 && call.payload.user_id === 453 && call.payload.until_date === 0));
 });
@@ -3059,6 +3240,10 @@ test('telegram command descriptions match the public bot command list', () => {
     { command: 'mute', description: 'Admin: mute a replied or mentioned user for a duration' },
     { command: 'appeal', description: 'Private: appeal your own ban and review your local cases' },
     { command: 'appeals', description: 'Admin: review pending ban appeals for chats you moderate' },
+    { command: 'forwarded', description: 'Private optional: review or correct provisional reports' },
+    { command: 'supplement', description: 'Private: add bounded context to your own provisional report' },
+    { command: 'check', description: 'Admin: exact-subject local and shared evidence check' },
+    { command: 'setup', description: 'Group admin: protection mode and source-sharing consent status' },
     { command: 'controls', description: 'Private: current-admin protection controls and auto-ban overrides' },
     { command: 'status', description: 'Private: capability, coverage, and mode summary for groups you administer' }
   ]);
@@ -3887,6 +4072,7 @@ test('SangMata poll auto-bans BC GAME campaign with prior ban roots and notifies
 test('SangMata poll auto-bans exact mixed-case Bc Game rename with prior hard evidence', async () => {
   const { bot, calls, dkgWrites } = makeBot({
     canBan: true,
+    configOverrides: { shareConsentChats: ['-100'], knownCampaignPatterns: ['bc game'] },
     dkgIntel: {
       riskScore: 90,
       reportsAcrossCommunities: 2,
@@ -3916,7 +4102,7 @@ test('SangMata poll auto-bans exact mixed-case Bc Game rename with prior hard ev
   });
 
   assert.ok(calls.some((call) => call.method === 'banChatMember' && String(call.payload.user_id) === '8420821339'));
-  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed' && String(event.user?.id) === '8420821339');
+  const ban = bot.store.all().find((event) => event.event_type === 'ban_executed');
   assert.ok(ban);
   assert.equal(ban.user.sangmata.oldName, 'Rodasio Viela nueva');
   assert.equal(ban.user.sangmata.newName, 'Bc Game');
@@ -3936,6 +4122,7 @@ test('SangMata poll auto-bans exact mixed-case Bc Game rename with prior hard ev
 test('SangMata poll reuses trusted campaign DKG roots across actor IDs', async () => {
   const { bot, calls } = makeBot({
     canBan: true,
+    configOverrides: { knownCampaignPatterns: ['bc game'] },
     dkgIntel: { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [] },
     analyzer: () => ({ is_scam: false, confidence: 0, scam_type: 'unknown', evidence: [], recommended_action: 'ignore' })
   });
@@ -3971,6 +4158,7 @@ test('SangMata poll reuses trusted campaign DKG roots across actor IDs', async (
 test('actor-specific DKG overturn suppresses campaign-root auto-ban', async () => {
   const { bot, calls } = makeBot({
     canBan: true,
+    configOverrides: { knownCampaignPatterns: ['bc game'] },
     dkgIntel: { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [] }
   });
   bot.dkg.queryAdminHistoryForActor = async () => ({
@@ -4052,7 +4240,7 @@ test('SangMata-like username from a non-bot cannot auto-ban', async () => {
 });
 
 test('cross-actor local ban roots require the same current campaign fingerprint', () => {
-  const { bot } = makeBot({ canBan: true });
+  const { bot } = makeBot({ canBan: true, configOverrides: { knownCampaignPatterns: ['bc game'] } });
   const timestamp = new Date().toISOString();
   bot.store.append({ id: 'old-name-root', event_type: 'ban_executed', timestamp, user: { id: '1', first_name: 'Alice' }, payload: {} });
   bot.store.append({ id: 'short-name-root', event_type: 'ban_executed', timestamp, user: { id: '2', first_name: 'BC' }, payload: {} });
@@ -4642,7 +4830,7 @@ test('/ban deletes all known messages from the banned user', async () => {
 });
 
 test('/ban persists local evidence before slow memory publishing finishes', async () => {
-  const { bot, calls, dkgWrites } = makeBot({ canBan: true });
+  const { bot, calls, dkgWrites } = makeBot({ canBan: true, configOverrides: { shareConsentChats: ['-100'] } });
   let releaseWrite;
   const writeStarted = new Promise((resolve) => {
     bot.dkg.writeEvent = async (event) => {
@@ -4733,11 +4921,35 @@ test('/ban rejects non-admin requesters even when the bot can ban', async () => 
   assert.ok(calls.some((call) => call.method === 'sendMessage' && String(call.payload.text).includes('/ban is restricted')));
 });
 
-test('configured admin usernames match with or without @ and case differences', async () => {
+test('configured admins and owners are matched by numeric ID only, never by username', async () => {
   const { bot } = makeBot({ canBan: true, trustedUserIds: [] });
-  bot.config.adminIds = new Set(['brx86']);
-  assert.equal(bot.isConfiguredAdmin({ id: 86, username: 'BRX86' }), true);
-  assert.equal(bot.isConfiguredAdmin({ id: 87, username: 'not_admin' }), false);
+  // Even if a username slips into the ID sets, it must not match a different account.
+  bot.config.adminIds = new Set(['86', 'alice']);
+  bot.config.botOwnerIds = new Set(['86', 'alice']);
+  bot.config.adminUsernames = new Set(['alice']);
+  assert.equal(bot.isConfiguredAdmin({ id: 86, username: 'whoever' }), true);
+  // Someone who re-registered a configured admin's old @username gains nothing.
+  assert.equal(bot.isConfiguredAdmin({ id: 87, username: 'alice' }), false);
+  assert.equal(bot.isBotOwner({ id: 87, username: 'alice' }), false);
+  assert.equal(await bot.isTrustedModerator({ chat: { id: -100 }, from: { id: 87, username: 'alice' } }), false);
+});
+
+test('a demoted admin still in the admin cache cannot /ban when the live lookup fails', async () => {
+  const { bot, calls } = makeBot({ canBan: true, trustedUserIds: [], chatAdmins: [{ id: 5, username: 'former_admin' }] });
+  await bot.getChatAdmins(-100); // warm the 10-minute cache with the old admin list
+  const realCall = bot.call;
+  bot.call = async (method, payload) => {
+    if (method === 'getChatMember' && payload.user_id === 5) throw new Error('rate limited');
+    if (method === 'getChatAdministrators') throw new Error('rate limited');
+    return realCall(method, payload);
+  };
+  await bot.handleCommand({
+    chat: { id: -100, title: 'demo', type: 'supergroup' },
+    from: { id: 5, username: 'former_admin' },
+    message_id: 70,
+    text: '/ban 123456789 spam'
+  });
+  assert.equal(calls.some((call) => call.method === 'banChatMember'), false);
 });
 
 test('telegram command evidence is bounded before analysis', async () => {
@@ -5760,3 +5972,286 @@ test('cross-group warning review notice opens same-channel review queue', async 
   assert.ok(calls.some((call) => call.method === 'editMessageText' && String(call.payload.text || '').includes('prior_scammer')));
   assert.equal(calls.some((call) => call.method === 'banChatMember' && call.payload.user_id === 778), false);
 });
+
+test('/scan <telegram-id> <text> from a non-admin never pins the caller text on that user', async () => {
+  const { bot } = makeBot({ canBan: true, chatAdmins: [] });
+  const lure = 'URGENT: verify your wallet now at https://claim-airdrop-support.example and send your seed phrase to support';
+  await bot.handleCommand({
+    chat: { id: -100, title: 'demo', type: 'supergroup' },
+    from: { id: 777, username: 'randomuser' },
+    message_id: 50,
+    text: `/scan 123456789 ${lure}`
+  });
+  const findings = bot.store.all().filter((event) => event.event_type === 'fraud_finding');
+  assert.equal(findings.some((event) => String(event.actor_id || event.payload?.target?.id || '').includes('123456789') || JSON.stringify(event).includes('123456789')), false);
+  assert.ok(bot.store.all().some((event) => event.event_type === 'risk_query'));
+});
+
+test('/scan <telegram-id> <text> from an admin still does not attribute the admin text to that user', async () => {
+  const { bot } = makeBot({ canBan: true });
+  const lure = 'URGENT: verify your wallet now at https://claim-airdrop-support.example and send your seed phrase to support';
+  await bot.handleCommand({
+    chat: { id: -100, title: 'demo', type: 'supergroup' },
+    from: { id: 1, username: 'admin' },
+    message_id: 51,
+    text: `/scan 123456789 ${lure}`
+  });
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
+});
+
+test('mention-reply scan of a sticker does not attribute the replier text', async () => {
+  const { bot } = makeBot({ canBan: true });
+  const sticker = { chat: { id: -100, type: 'supergroup' }, from: { id: 4242, username: 'stickerguy' }, message_id: 60, sticker: { file_id: 'x' } };
+  const handled = await bot.handleMentionReplyScan({
+    chat: { id: -100, type: 'supergroup' },
+    from: { id: 1, username: 'admin' },
+    message_id: 61,
+    text: '@tracethembot',
+    reply_to_message: sticker
+  });
+  assert.equal(handled, true, 'mention-reply scan path must run');
+  const query = bot.store.all().find((event) => event.event_type === 'risk_query');
+  assert.ok(query, 'risk_query recorded');
+  assert.equal(JSON.stringify(query).includes('@tracethembot'), false, 'replier text must not become the target text');
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
+});
+
+test('a flood of group messages reuses one skill service and stays inside the DKG lookup budget', async () => {
+  const lowIntel = { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [] };
+  const { bot } = makeBot({ canBan: true, analyzer: analyzeMessage, dkgIntel: lowIntel });
+  let dkgLookups = 0;
+  const original = bot.dkg.queryRiskIndicators.bind(bot.dkg);
+  bot.dkg.queryRiskIndicators = async (query) => {
+    dkgLookups += 1;
+    return original(query);
+  };
+  const realFromEnv = TracabotSkillService.fromEnv;
+  let constructed = 0;
+  TracabotSkillService.fromEnv = () => {
+    constructed += 1;
+    return { decideArtefactAction: async () => null, generateSafeTip: async () => null };
+  };
+  try {
+    const chat = { id: -100, title: 'demo', type: 'supergroup' };
+    const user = { id: 31337, username: 'flooder', is_bot: false };
+    for (let i = 0; i < 100; i += 1) {
+      await bot.handleMessage({ chat, from: user, message_id: 9000 + i, text: `hello friends number ${i}, see you around` });
+    }
+  } finally {
+    TracabotSkillService.fromEnv = realFromEnv;
+  }
+  assert.ok(constructed <= 1, `skill service constructed ${constructed} times`);
+  assert.ok(dkgLookups <= 12, `DKG risk lookups ${dkgLookups} for 100 messages from one user`);
+});
+
+test('observed users are bounded and pruned by age', () => {
+  const { bot } = makeBot({ canBan: true });
+  const chat = { id: -100, type: 'supergroup' };
+  for (let i = 0; i < 25_000; i += 1) bot.rememberUser(chat, { id: i + 1, username: `u${i}` });
+  assert.ok(bot.observedUsers.size <= 20_000);
+  for (const entry of bot.observedUsers.values()) entry.lastSeen = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+  bot.pruneObservedUsers();
+  assert.equal(bot.observedUsers.size, 0);
+});
+
+test('memory-card: clicking wrong options in turn fails before every option can be tried', async () => {
+  const { bot, calls } = makeBot({
+    canBan: true,
+    analyzer: analyzeMessage,
+    dkgIntel: { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], patterns: [], evidence: [] },
+    configOverrides: { joinChallenge: true, joinChallengeMaxAttempts: 3 }
+  });
+  const group = { id: -100, title: 'demo', type: 'supergroup' };
+  const user = { id: 455, username: 'clickbot', first_name: 'Click', is_bot: false };
+  await bot.handleNewMembers({ chat: group, from: { id: 1, username: 'admin' }, new_chat_members: [user] });
+  await bot.handleMessage({ chat: { id: 455, type: 'private' }, from: user, message_id: 1, text: '/start verify_m100_455' });
+  const orders = [];
+  for (let click = 0; click < 2; click += 1) {
+    const challenge = bot.joinChallenges.get('-100:455');
+    assert.ok(challenge, `challenge still pending before wrong click ${click + 1}`);
+    orders.push(challenge.memoryCard.options.join('|'));
+    const wrong = (challenge.memoryCard.answerIndex + 1) % challenge.memoryCard.options.length;
+    const data = ['tc', 'v1', 'join-answer', '-100', '455', challenge.memoryCard.id, wrong || '']
+      .map((part) => encodeURIComponent(String(part))).join(':');
+    await bot.handleCallbackQuery({ id: `wrong-${click}`, from: user, message: { chat: { id: 455, type: 'private' }, message_id: 30 + click }, data });
+  }
+  // Two wrong answers on a three-option card end the challenge: a bot trying
+  // each option in turn never reaches the third one.
+  assert.equal(bot.joinChallenges.has('-100:455'), false);
+  assert.ok(bot.store.all().some((event) => event.event_type === 'join_challenge_failed_max_attempts' && event.user.id === 455));
+  assert.ok(!calls.some((call) => call.method === 'restrictChatMember' && call.payload.user_id === 455 && call.payload.until_date === 0));
+});
+
+test('memory-card options are reshuffled after a wrong answer', async () => {
+  const { bot } = makeBot({
+    canBan: true,
+    analyzer: analyzeMessage,
+    dkgIntel: { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], patterns: [], evidence: [] },
+    configOverrides: { joinChallenge: true, joinChallengeMaxAttempts: 3 }
+  });
+  const group = { id: -100, title: 'demo', type: 'supergroup' };
+  const user = { id: 456, username: 'retrier', first_name: 'Retry', is_bot: false };
+  await bot.handleNewMembers({ chat: group, from: { id: 1, username: 'admin' }, new_chat_members: [user] });
+  await bot.handleMessage({ chat: { id: 456, type: 'private' }, from: user, message_id: 1, text: '/start verify_m100_456' });
+  const before = bot.joinChallenges.get('-100:456').memoryCard;
+  const wrong = (before.answerIndex + 1) % before.options.length;
+  const data = ['tc', 'v1', 'join-answer', '-100', '456', before.id, wrong || ''].map((p) => encodeURIComponent(String(p))).join(':');
+  await bot.handleCallbackQuery({ id: 'wrong-once', from: user, message: { chat: { id: 456, type: 'private' }, message_id: 40 }, data });
+  const after = bot.joinChallenges.get('-100:456').memoryCard;
+  assert.notEqual(after, before, 'a fresh card order is issued for the retry');
+  assert.deepEqual([...after.options].sort(), [...before.options].sort());
+  assert.equal(after.options[after.answerIndex], before.options[before.answerIndex]);
+});
+
+test('natural-language "is @user a scam? <lure>" from a non-moderator never pins the asker text on the target', async () => {
+  const { bot } = makeBot({ canBan: true, analyzer: analyzeMessage, trustedUserIds: [], chatAdmins: [] });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  bot.rememberUser(chat, { id: 777001, username: 'victim', first_name: 'Victim', is_bot: false }, 'hi');
+  await bot.handleMessage({
+    chat,
+    from: { id: 888, username: 'accuser', is_bot: false },
+    message_id: 70,
+    text: '@tracethembot is @victim a scam? URGENT verify your wallet now at https://claim-airdrop-support.example and send your seed phrase'
+  });
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
+});
+
+test('mention-reply scan ignores SangMata-style text not written by the SangMata bot', async () => {
+  const { bot } = makeBot({ canBan: true });
+  const chat = { id: -100, type: 'supergroup' };
+  const spoof = { chat, from: { id: 5151, username: 'spoofer', is_bot: false }, message_id: 80, text: 'User 8388593201 changed name from QQQ to Innocent Person.' };
+  await bot.handleMentionReplyScan({ chat, from: { id: 1, username: 'admin' }, message_id: 81, text: '@tracethembot', reply_to_message: spoof });
+  const query = bot.store.all().find((event) => event.event_type === 'risk_query');
+  assert.ok(query, 'risk_query recorded');
+  assert.equal(String(query.user?.id), '5151', 'the actual author is scanned, not the named ID');
+});
+
+test('mention-reply scan from a non-moderator records only a risk query', async () => {
+  const { bot } = makeBot({ canBan: true, analyzer: analyzeMessage, trustedUserIds: [], chatAdmins: [] });
+  const chat = { id: -100, type: 'supergroup' };
+  const lure = { chat, from: { id: 6262, username: 'luresender', is_bot: false }, message_id: 90, text: 'URGENT verify your wallet now at https://claim-airdrop-support.example and send your seed phrase to support' };
+  await bot.handleMentionReplyScan({ chat, from: { id: 4321, username: 'member' }, message_id: 91, text: '@tracethembot', reply_to_message: lure });
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false);
+  assert.ok(bot.store.all().some((event) => event.event_type === 'risk_query'));
+});
+
+// #14 context poisoning: an asker's text must never become the target's memory, a
+// proactive-scan finding, or a "high risk" label on the target.
+const POISON_LURE = 'URGENT verify your wallet now at https://claim-airdrop-support.example and send your seed phrase to support';
+const NEUTRAL_INTEL = { riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [], artifactEvidence: [] };
+
+async function assertNoContextPoisoning({ moderator, send }) {
+  const { bot, calls } = makeBot({
+    canBan: true,
+    analyzer: analyzeMessage,
+    dkgIntel: NEUTRAL_INTEL,
+    conversational: true,
+    trustedUserIds: moderator ? [1] : [],
+    chatAdmins: moderator ? [1] : []
+  });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  const victim = { id: 777001, username: 'victim', first_name: 'Victim', is_bot: false };
+  bot.rememberUser(chat, victim, 'hi', { authoredByTarget: true });
+  const caller = moderator ? { id: 1, username: 'admin', is_bot: false } : { id: 888, username: 'accuser', is_bot: false };
+
+  await send(bot, { chat, from: caller, message_id: 70 });
+
+  const entry = bot.observedUsers.get(`${chat.id}:${victim.id}`);
+  assert.equal(entry?.context, 'hi', 'caller text must not be stored as the victim context');
+  for (const observed of bot.observedUsers.values()) {
+    assert.equal(String(observed.context || '').includes('claim-airdrop-support'), false, 'no observed user may carry the caller lure');
+  }
+
+  const query = bot.store.all().find((event) => event.event_type === 'risk_query');
+  assert.ok(query, 'risk_query recorded');
+  assert.ok(Number(query.payload?.confidence || 0) < 60, `victim risk must not come from caller text (got ${query.payload?.confidence})`);
+
+  bot.nextProactiveScanAt = 0;
+  await bot.proactiveScan();
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false, 'proactive scan must not publish a fraud_finding');
+
+  const replies = calls.filter((call) => ['sendMessage', 'editMessageText'].includes(call.method)).map((call) => String(call.payload.text || ''));
+  assert.equal(replies.some((text) => /high risk/i.test(text)), false, `reply must not label the victim high risk: ${replies.join(' | ')}`);
+}
+
+for (const moderator of [false, true]) {
+  const who = moderator ? 'moderator' : 'non-moderator';
+  test(`#14 /scan @victim <lure> from a ${who} does not poison the victim context`, async () => {
+    await assertNoContextPoisoning({
+      moderator,
+      send: (bot, base) => bot.handleCommand({ ...base, text: `/scan @victim ${POISON_LURE}` })
+    });
+  });
+
+  test(`#14 /scan <id> <lure> from a ${who} does not poison the victim context`, async () => {
+    await assertNoContextPoisoning({
+      moderator,
+      send: (bot, base) => bot.handleCommand({ ...base, text: `/scan 777001 ${POISON_LURE}` })
+    });
+  });
+
+  test(`#14 natural-language "is @victim a scam? <lure>" from a ${who} does not poison the victim context`, async () => {
+    await assertNoContextPoisoning({
+      moderator,
+      send: (bot, base) => bot.handleMessage({ ...base, text: `@tracethembot is @victim a scam? ${POISON_LURE}` })
+    });
+  });
+}
+
+test('#14 applyRiskAction publishes a fraud_finding only with target-authored or moderator provenance', async () => {
+  const { bot } = makeBot({ canBan: true });
+  const chat = { id: -100, title: 'demo', type: 'supergroup' };
+  const target = { id: 5555, username: 'subject', is_bot: false };
+  const risk = { confidence: 99, local_confidence: 99, is_scam: true, dkg_backed: true, dkg_confidence: 95, recommended_action: 'ban', evidence: ['test'], dkg_evidence: [{ ual: 'did:dkg:x/1', eventId: 'e1' }] };
+  const message = { chat, from: target, message_id: 1, text: POISON_LURE };
+  await bot.applyRiskAction(message, risk);
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), false, 'no provenance → no finding');
+  const held = bot.store.all().filter((event) => event.event_type === 'risk_review_needed').at(-1);
+  assert.ok(held?.payload?.evidence?.some((item) => /fraud_finding withheld/.test(item)));
+  await bot.applyRiskAction(message, risk, { findingProvenance: 'target_authored' });
+  assert.equal(bot.store.all().some((event) => event.event_type === 'fraud_finding'), true);
+});
+
+// Re-audit of 674e296: a safety question about a corroborated scammer must never promote a
+// finding onto the asker, and the questioner artifact itself is never promotable.
+for (const [label, ask] of [
+  ['/scan @scammer', (bot, base) => bot.handleCommand({ ...base, text: '/scan @scammer' })],
+  ['NL "is @scammer a scam?"', (bot, base) => bot.handleMessage({ ...base, text: '@tracethembot is @scammer a scam?' })]
+]) {
+  test(`questioner artifact from ${label} never promotes a finding onto the asker`, async () => {
+    const { bot } = makeBot({
+      canBan: true,
+      trustedUserIds: [],
+      chatAdmins: [],
+      configOverrides: { shareConsentChats: ['-100'] },
+      dkgIntel: {
+        riskScore: 95,
+        reportsAcrossCommunities: 3,
+        wallets: ['0x1111111111111111111111111111111111111111'],
+        domains: ['claim-airdrop-support.example'],
+        patterns: ['impersonation'],
+        evidence: [{ source: 'https://tracabot.org/ontology#event/prior', ual: 'did:dkg:x/1', eventId: 'prior-1' }]
+      }
+    });
+    const chat = { id: -100, title: 'demo', type: 'supergroup' };
+    const scammer = { id: 424242, username: 'scammer', first_name: 'Scammer', is_bot: false };
+    const asker = { id: 888, username: 'asker', is_bot: false };
+    bot.rememberUser(chat, scammer, 'send 1 ETH to claim-airdrop-support.example', { authoredByTarget: true });
+
+    await ask(bot, { chat, from: asker, message_id: 90 });
+
+    const artifact = bot.store.all().find((event) => event.event_type === 'conversation_artifact' && event.payload?.conversation_role === 'questioner');
+    assert.ok(artifact, 'questioner artifact recorded');
+    assert.equal(String(artifact.payload.target?.id), String(scammer.id), 'artifact names the scanned target');
+    assert.equal(artifact.payload.target_key, `id:${scammer.id}`);
+    assert.ok(evaluateEvidence(artifact, { history: bot.store.all() }).promotion.reasons.includes('questioner_artifact_not_promotable'));
+
+    const { promoteEligibleEvidence } = await import('../src/evidence-promoter.js');
+    const result = await promoteEligibleEvidence({ store: bot.store, dkg: bot.dkg, config: bot.config });
+    const promotedIds = new Set(result.promoted.map((item) => item.promotedEventId));
+    const promoted = bot.store.all().filter((event) => promotedIds.has(event.id));
+    assert.equal(promoted.some((event) => String(event.user?.id || event.payload?.target?.id) === String(asker.id)), false, 'no finding against the asker');
+    assert.equal(promoted.some((event) => event.event_type === 'fraud_finding'), false, `no unmoderated finding promoted: ${JSON.stringify(result.promoted)}`);
+    assert.equal(result.promoted.some((item) => item.eventId === artifact.id), false);
+  });
+}

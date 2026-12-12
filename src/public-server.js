@@ -6,14 +6,30 @@ import { fileURLToPath } from 'node:url';
 import {
   CLAIM_LEVELS,
   EVIDENCE_POLICY_VERSION,
+  PUBLIC_EVENT_TYPES,
+  isPublicEvidence,
   publicCampaignKey,
   publicIdFor,
   sanitizePublicEvidence,
-  sanitizePublicEvidenceList
+  sanitizePublicEvidenceList,
+  sharingDeniedInLineage
 } from './evidence-policy.js';
 import { promoteEligibleEvidence } from './evidence-promoter.js';
 import { flushFederationQueue } from './federation-client.js';
 import { createCreatorAttestation, creatorStatus, revokeCreatorAttestation } from './creator-curator.js';
+import {
+  CAMPAIGN_DETECTOR_VERSION,
+  SUITE1_ADVISORY_SCHEMA,
+  buildSuite1CampaignAdvisory,
+  normalizeExactHostname
+} from './campaign-detector.js';
+import { AUTO_BAN_POLICY_VERSION } from './auto-ban-policy.js';
+import {
+  DEFAULT_CURATOR_ISSUER,
+  DEFAULT_PUBLIC_CONTEXT_GRAPH,
+  PUBLIC_HASH_SPEC
+} from './public-identifiers.js';
+import { TRACABOT_QUERY_CATALOG_SLUG } from './query-catalog-definitions.js';
 
 const SITE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'site');
 const STATIC_FILES = new Map([
@@ -39,9 +55,17 @@ function json(res, status, value) {
     ...SECURITY_HEADERS,
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
-    'cache-control': 'no-store'
+    'cache-control': 'no-store',
+    ...(status === 413 ? { connection: 'close' } : {})
   });
   res.end(body);
+}
+
+function creatorRouteError(res, error, fallbackStatus = 400) {
+  const msg = error instanceof Error ? error.message : String(error);
+  const looksLikeFsPath = Boolean(error?.code) || /[A-Za-z]:\\/.test(msg) || /(?:^|[\s(])\/[^\s]+\//.test(msg);
+  if (looksLikeFsPath) return json(res, 500, { error: 'creator curator store error' });
+  return json(res, fallbackStatus, { error: msg });
 }
 
 function text(res, status, value) {
@@ -86,12 +110,23 @@ function curatorWriteAuthorized(req, config = {}) {
   return matchesConfiguredToken(curatorToken(req), config.creatorCuratorToken);
 }
 
-function rateLimiter(limit, windowMs = 60 * 60 * 1000) {
+const RATE_LIMIT_MAX_KEYS = 10000;
+
+function rateLimiter(limit, windowMs = 60 * 60 * 1000, { maxKeys = RATE_LIMIT_MAX_KEYS } = {}) {
   const buckets = new Map();
+  function sweep(cutoff) {
+    for (const [key, stamps] of buckets) {
+      if (!stamps.length || stamps[stamps.length - 1] <= cutoff) buckets.delete(key);
+    }
+    // Still over the cap (many active keys): drop the least recently touched.
+    while (buckets.size >= maxKeys) buckets.delete(buckets.keys().next().value);
+  }
   return {
     allow(key, now = Date.now()) {
       const cutoff = now - windowMs;
       const recent = (buckets.get(key) || []).filter((stamp) => stamp > cutoff);
+      buckets.delete(key);
+      if (!recent.length && buckets.size >= maxKeys) sweep(cutoff);
       if (recent.length >= limit) {
         buckets.set(key, recent);
         return false;
@@ -99,8 +134,35 @@ function rateLimiter(limit, windowMs = 60 * 60 * 1000) {
       recent.push(now);
       buckets.set(key, recent);
       return true;
+    },
+    size() {
+      return buckets.size;
     }
   };
+}
+
+function normalizeAddress(value = '') {
+  const address = String(value || '').trim().replace(/^\[|\]$/g, '');
+  return address.toLowerCase().startsWith('::ffff:') && address.includes('.') ? address.slice(7) : address;
+}
+
+/**
+ * Client address for rate limiting. X-Forwarded-For is honoured only when the
+ * direct peer is a configured trusted proxy (TRACABOT_PUBLIC_TRUSTED_PROXIES);
+ * the client is the right-most forwarded address that is not itself trusted.
+ */
+function clientAddress(req, config = {}) {
+  const peer = normalizeAddress(req.socket?.remoteAddress) || 'unknown';
+  const trusted = new Set((config.publicTrustedProxies || []).map(normalizeAddress));
+  if (!trusted.size || !trusted.has(peer)) return peer;
+  const forwarded = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map(normalizeAddress)
+    .filter(Boolean);
+  for (let index = forwarded.length - 1; index >= 0; index -= 1) {
+    if (!trusted.has(forwarded[index])) return forwarded[index];
+  }
+  return peer;
 }
 
 function readBody(req, maxBytes = 32768) {
@@ -113,7 +175,7 @@ function readBody(req, maxBytes = 32768) {
       size += chunk.length;
       if (size > maxBytes) {
         settled = true;
-        req.pause();
+        req.resume();
         resolve({ tooLarge: true });
         return;
       }
@@ -123,6 +185,11 @@ function readBody(req, maxBytes = 32768) {
       if (settled) return;
       settled = true;
       resolve({ buffer: Buffer.concat(chunks) });
+    });
+    req.on('close', () => {
+      if (settled) return;
+      settled = true;
+      resolve({ closed: true });
     });
     req.on('error', (error) => {
       if (settled) return;
@@ -138,6 +205,7 @@ async function parseJson(req, maxBytes) {
   }
   const body = await readBody(req, maxBytes);
   if (body.tooLarge) return { error: 'request body too large', status: 413 };
+  if (body.closed) return { error: 'request closed before completion', status: 400 };
   try {
     const value = JSON.parse(body.buffer.toString('utf8') || '{}');
     if (!value || typeof value !== 'object' || Array.isArray(value)) return { error: 'JSON body must be an object', status: 400 };
@@ -203,18 +271,38 @@ function validateJoinRequest(body = {}) {
   };
 }
 
+function evidencePolicyOptions(config = {}) {
+  return {
+    highConfidenceThreshold: config.evidenceHighConfidenceThreshold,
+    localConfidenceThreshold: config.evidenceLocalConfidenceThreshold,
+    minIndependentSignals: config.evidenceMinIndependentSignals,
+    minIndependentCommunities: config.evidenceMinIndependentCommunities,
+    promotionThreshold: config.evidencePromotionThreshold
+  };
+}
+
 function localPublicRecords(store, config, limit) {
   const events = store?.all?.() || [];
   return sanitizePublicEvidenceList(events, {
     limit,
     pseudonymKey: config.dkgPseudonymKey,
-    policy: {
-      highConfidenceThreshold: config.evidenceHighConfidenceThreshold,
-      localConfidenceThreshold: config.evidenceLocalConfidenceThreshold,
-      minIndependentSignals: config.evidenceMinIndependentSignals,
-      minIndependentCommunities: config.evidenceMinIndependentCommunities,
-      promotionThreshold: config.evidencePromotionThreshold
-    }
+    policy: evidencePolicyOptions(config)
+  });
+}
+
+function findLocalPublicRecordById(store, config, targetPublicId) {
+  const candidates = typeof store?.byTypes === 'function'
+    ? store.byTypes([...PUBLIC_EVENT_TYPES], { order: 'desc' })
+    : [...(store?.all?.() || [])].reverse().filter((event) => PUBLIC_EVENT_TYPES.has(event?.event_type));
+  const match = candidates.find((event) => publicIdFor(event) === targetPublicId && isPublicEvidence(event));
+  if (!match) return null;
+  const history = typeof store?.all === 'function' ? store.all() : candidates;
+  const byId = new Map(history.map((item) => [String(item?.id || ''), item]));
+  return sanitizePublicEvidence(match, {
+    history,
+    policy: evidencePolicyOptions(config),
+    pseudonymKey: config.dkgPseudonymKey,
+    byId
   });
 }
 
@@ -273,6 +361,7 @@ function onboarding(config = {}) {
       baseUrl: config.publicBaseUrl || '',
       endpoints: [
         'GET /api/public/status',
+        'GET /api/public/context-graph',
         'GET /api/public/incidents?limit=20',
         'GET /api/public/campaigns?limit=20',
         'GET /api/public/policy',
@@ -304,7 +393,7 @@ function onboarding(config = {}) {
         ? 'Automatic graph sharing is disabled in this deployment; enforcement records still carry explicit reason status locally.'
         : 'Eligible live bans are shared automatically as admin_enforcement claims. They are not confirmed scams and do not by themselves trigger cross-community bans.',
       reasonFallback: 'reason not provided',
-      context: 'When the bot already observed messages from the same user and chat, up to 8 messages from the preceding 60 minutes may be attached as recent pre-ban context. The label is "recent pre-ban context; causal link unverified". Media-only or unobserved context stays unknown; raw text stays local.',
+      context: 'When the bot already observed messages from the same numeric Telegram user ID, up to 20 messages from the preceding 24 hours may be attached as recent pre-ban context across permitted watched chats (configurable up to 50 messages and seven days). Opted-out chats are excluded. The label is "recent pre-ban context; causal link unverified". Media-only or unobserved context stays unknown; raw text and per-chat provenance stay local.',
       unavailable: [
         'Telegram Recent Actions or the admin log',
         'Bans that happened before TRACaBot was installed',
@@ -334,6 +423,24 @@ function onboarding(config = {}) {
       maxAgeDays: config.joinEvidenceMaxAgeDays || 180,
       minConfirmedRoots: config.joinMinConfirmedRoots || 1,
       failClosed: 'Graph outage, missing identity key, incomplete response, stale/retracted evidence, missing rights, or admin lookup failure produce a private flag or no action.'
+    },
+    autonomousCampaignEnforcement: {
+      policyVersion: AUTO_BAN_POLICY_VERSION,
+      detectorVersion: CAMPAIGN_DETECTOR_VERSION,
+      advisorySchema: SUITE1_ADVISORY_SCHEMA,
+      mode: config.autonomousCampaignAutoBan === true ? 'global-opt-in' : 'per-chat-opt-in-or-off',
+      minWaveActors: config.campaignMinWaveActors || 2,
+      waveWindowHours: config.campaignWaveWindowHours || 24,
+      minConfidence: config.campaignAutoBanMinConfidence || 85,
+      autoDelete: config.autonomousAutoDelete !== false && config.autoDelete !== false,
+      controlsIntegration: '/controls pause/resume + auto-ban override; banned accounts can /appeal in DM',
+      neverAuthorizesAutoBan: [
+        'display name, username, alias, or similarity alone',
+        'LLM/model suspicion without deterministic concrete indicators',
+        'single uncorroborated native admin ban',
+        'warning or quoted scam discussion',
+        'generic container domains (t.me, x.com, bit.ly, github.com)'
+      ]
     },
     creatorCurator: {
       configured: Boolean(config.creatorCuratorUrl || config.creatorCuratorPrivateKey),
@@ -430,6 +537,33 @@ export function createPublicServer({
   const joinLimiter = rateLimiter(config.publicJoinRateLimitPerHour || 5);
   const creatorReadLimiter = rateLimiter(config.creatorCuratorReadRateLimitPerHour || 120);
   const creatorWriteLimiter = rateLimiter(config.creatorCuratorWriteRateLimitPerHour || 30);
+  const publicReadLimiter = rateLimiter(config.publicReadRateLimitPerHour || 600);
+  const authFailureLimiter = rateLimiter(config.authFailureRateLimitPerHour || 30);
+  // Anonymous campaign reads share one cached DKG result (always fetched at the
+  // maximum page size), and concurrent misses share one in-flight query.
+  const campaignCacheMs = Math.max(1000, Number(config.publicCampaignCacheMs) || 30000);
+  let campaignCache = { expiresAt: 0, records: [], pending: null };
+  async function remoteCampaigns() {
+    if (campaignCache.pending) return campaignCache.pending;
+    if (now() < campaignCache.expiresAt) return campaignCache.records;
+    const pending = (async () => {
+      try {
+        const records = await dkg.queryPublicCampaigns({ limit: 100 });
+        const safeRecords = Array.isArray(records) ? records : [];
+        campaignCache = { expiresAt: now() + campaignCacheMs, records: safeRecords, pending: null };
+        return safeRecords;
+      } catch {
+        campaignCache = {
+          expiresAt: now() + Math.min(campaignCacheMs, 5000),
+          records: campaignCache.records || [],
+          pending: null
+        };
+        return campaignCache.records;
+      }
+    })();
+    campaignCache = { ...campaignCache, pending };
+    return pending;
+  }
 
   const server = createServer(async (req, res) => {
     let url;
@@ -467,17 +601,78 @@ export function createPublicServer({
               publicWriteClaimTypes: ['observation', 'allegation'],
               retractions: 'review_overturned suppresses promotion and remains visible as a correction',
               creatorCuratorApproval: 'pinned Ed25519 signature plus fresh authenticated signed status; arbitrary fork source strings, booleans, ban counts, names, behavior flags, models, and Verified Memory membership alone never authorize removal',
+              autonomousCampaignEnforcement: {
+                policyVersion: AUTO_BAN_POLICY_VERSION,
+                detectorVersion: CAMPAIGN_DETECTOR_VERSION,
+                advisorySchema: SUITE1_ADVISORY_SCHEMA,
+                enabled: config.autonomousCampaignAutoBan === true,
+                advisoryMode: 'sanitized exact-host and wallet advisories; never exposes raw text, usernames, numeric IDs, or private t.me invite links',
+                controlsOverride: 'reversible via live admin /controls override or private /appeal; fails closed without live bot ban rights or admin verification'
+              },
               privateAppeals: 'banned users start a private chat and use /appeal; own local cases only; only current affected-group admins resolve; configured owners without live group admin status cannot; local overturn does not revoke the creator global record and remains through same-lineage wrappers'
+            });
+          }
+          if (pathname === '/api/public/context-graph') {
+            const contextGraphId = String(config.graphProjectionGraph || config.contextGraph || DEFAULT_PUBLIC_CONTEXT_GRAPH);
+            const curatorIssuer = String(config.graphProjectionIssuer || DEFAULT_CURATOR_ISSUER);
+            return json(res, 200, {
+              contextGraphId,
+              subscribeCommand: `dkg subscribe ${contextGraphId}`,
+              memoryLayer: 'shared-working-memory',
+              verifiableMemoryEnabled: config.dkgPublishVerified === true,
+              curatorIssuer,
+              ontologyNamespace: 'https://tracabot.org/ontology#',
+              queryCatalogSlug: TRACABOT_QUERY_CATALOG_SLUG,
+              publicHashSpec: PUBLIC_HASH_SPEC,
+              mcpEntrypoint: 'tracabot-intel-mcp',
+              trustPolicySummary: {
+                confirmed_scam: 'Verified local scam review or corroborated campaign; recommend block_or_escalate.',
+                high_confidence_scam: 'Corroborated high-confidence scam signals; recommend block_or_escalate.',
+                multi_community_banned: 'Banned in 2+ distinct communities; recommend warn_and_review.',
+                single_community_enforcement: 'Single-group admin ban (reason often unavailable); recommend flag_only.',
+                reported_or_contextual: 'Provisional report or non-unique alias match; recommend flag_only.',
+                retracted: 'Overturned or unbanned; recommend clear_retracted.'
+              }
             });
           }
           if (pathname === '/api/public/onboarding') return json(res, 200, onboarding(config));
           if (pathname === '/api/public/incidents' || pathname === '/api/public/campaigns') {
             const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 20));
-            let records = localPublicRecords(store, config, limit);
+            if (!publicReadLimiter.allow(`read:${clientAddress(req, config)}`, now())) {
+              return json(res, 429, { error: 'public read rate limit reached; try later' });
+            }
+            let records = localPublicRecords(store, config, pathname === '/api/public/campaigns' ? 100 : limit);
+            let advisories = [];
             if (pathname === '/api/public/campaigns') {
+              const allEvents = store?.all?.() || [];
+              const byId = new Map(allEvents.map((event) => [String(event?.id || ''), event]));
+              const localCampaignMeta = new Map();
+              for (const event of allEvents) {
+                if (event.event_type !== 'fraud_campaign') continue;
+                const p = event.payload || {};
+                if (event.local_only === true || p.test_mode === true || p.consent_to_share === false || p.retracted === true) continue;
+                if (!isPublicEvidence(event) || sharingDeniedInLineage(allEvents, event, { byId })) continue;
+                const communityCount = Math.max(
+                  Number(p.campaign_community_count || 0),
+                  Array.isArray(p.affected_community_ids) ? new Set(p.affected_community_ids).size : 0
+                );
+                const rootCount = Math.max(
+                  Number(p.campaign_event_count || 0),
+                  Array.isArray(p.evidence_root_ids) ? p.evidence_root_ids.length : 0,
+                  Array.isArray(p.related_event_ids) ? p.related_event_ids.length : 0
+                );
+                localCampaignMeta.set(publicIdFor(event), {
+                  campaignKey: publicCampaignKey(p.campaign_key || event.id),
+                  communityCount,
+                  rootCount,
+                  campaignStatus: p.campaign_status || '',
+                  indicatorType: p.campaign_indicator_type || '',
+                  exactHostnames: [...new Set((p.exact_hostnames || p.domains || []).map(normalizeExactHostname).filter(Boolean))]
+                });
+              }
               records = records.filter((record) => record.eventType === 'fraud_campaign');
               if (dkg && config.publicReadDkg !== false && typeof dkg.queryPublicCampaigns === 'function') {
-                const remote = await dkg.queryPublicCampaigns({ limit }).catch(() => []);
+                const remote = await remoteCampaigns();
                 const seen = new Set(records.map((record) => record.publicId));
                 for (const record of remote) {
                   if (record?.publicId && !seen.has(record.publicId)) {
@@ -486,13 +681,75 @@ export function createPublicServer({
                   }
                 }
               }
+              records = records.map((record) => {
+                const localMeta = localCampaignMeta.get(record.publicId);
+                const exactHostnames = [...new Set([
+                  ...(record.exactHostnames || []),
+                  ...(localMeta?.exactHostnames || []),
+                  ...(record.indicators?.domains || [])
+                ].map(normalizeExactHostname).filter(Boolean))].slice(0, 15);
+                const communityCount = Math.max(
+                  Number(record.communityCount || record.affectedCommunityCount || 0),
+                  Number(localMeta?.communityCount || 0)
+                );
+                const rootCount = Math.max(
+                  Number(record.evidenceRootCount || record.campaignEventCount || record.evidenceRootRefs?.length || 0),
+                  Number(localMeta?.rootCount || 0)
+                );
+                const status = record.campaignStatus === 'confirmed_campaign'
+                  || localMeta?.campaignStatus === 'confirmed_campaign'
+                  || (communityCount >= 2 && rootCount >= 2)
+                  ? 'confirmed_campaign'
+                  : 'suspected_campaign';
+                const indicatorType = ['domain', 'wallet', 'tg_target', 'template'].includes(record.indicatorType)
+                  ? record.indicatorType
+                  : ['domain', 'wallet', 'tg_target', 'template'].includes(localMeta?.indicatorType)
+                    ? localMeta.indicatorType
+                    : exactHostnames.length
+                      ? 'domain'
+                      : (record.indicators?.wallets?.length ? 'wallet' : 'other');
+                const advisory = buildSuite1CampaignAdvisory({
+                  campaignKey: record.campaignKey || localMeta?.campaignKey || record.publicId || '',
+                  status,
+                  confidence: Number(record.confidence || 0),
+                  scamType: record.scamType,
+                  indicatorType,
+                  exactHostnames,
+                  wallets: record.indicators?.wallets || [],
+                  patterns: record.indicators?.patterns || [],
+                  distinctCommunityCount: communityCount,
+                  independentRootCount: rootCount,
+                  evidenceRootIds: record.evidenceRootRefs || [],
+                  firstSeenAt: record.createdAt || undefined,
+                  lastSeenAt: record.createdAt || undefined,
+                  dkgRootCount: record.claimLevel === 'shared_working_memory' || record.claimLevel === 'verified_memory' ? 1 : 0,
+                  creatorVerifiedCount: record.claimLevel === 'creator_curator' ? 1 : 0
+                }, { config });
+                if (advisory) advisories.push(advisory);
+                return {
+                  ...record,
+                  ...(localMeta?.campaignKey ? { campaignKey: localMeta.campaignKey } : {}),
+                  communityCount,
+                  exactHostnames,
+                  campaignStatus: status,
+                  indicatorType,
+                  suite1Advisory: advisory
+                };
+              });
+              return json(res, 200, {
+                records: records.slice(0, limit),
+                count: Math.min(records.length, limit),
+                advisories: advisories.slice(0, limit)
+              });
             }
             return json(res, 200, { records: records.slice(0, limit), count: Math.min(records.length, limit) });
           }
           const evidenceMatch = pathname.match(/^\/api\/public\/evidence\/([A-Za-z0-9_-]{8,40})$/);
           if (evidenceMatch) {
-            const records = localPublicRecords(store, config, 100);
-            const record = records.find((item) => item.publicId === evidenceMatch[1]);
+            if (!publicReadLimiter.allow(`read:${clientAddress(req, config)}`, now())) {
+              return json(res, 429, { error: 'public read rate limit reached; try later' });
+            }
+            const record = findLocalPublicRecordById(store, config, evidenceMatch[1]);
             if (!record) return json(res, 404, { error: 'public evidence not found' });
             return json(res, 200, record);
           }
@@ -501,8 +758,11 @@ export function createPublicServer({
         const creatorStatusMatch = pathname.match(/^\/api\/creator\/attestations\/telegram\/(\d{4,24})$/);
         if (creatorStatusMatch) {
           if (!config.creatorCuratorPrivateKey) return json(res, 503, { error: 'creator curator signing key not configured' });
-          if (!curatorReadAuthorized(req, config)) return json(res, 401, { error: 'valid creator curator read token required' });
-          const remote = req.socket.remoteAddress || 'unknown';
+          const remote = clientAddress(req, config);
+          if (!curatorReadAuthorized(req, config)) {
+            if (!authFailureLimiter.allow(`authfail:${remote}`, now())) return json(res, 429, { error: 'too many authentication failures; try later' });
+            return json(res, 401, { error: 'valid creator curator read token required' });
+          }
           if (!creatorReadLimiter.allow(`read:${remote}`, now())) return json(res, 429, { error: 'creator read rate limit reached' });
           const envelope = creatorStatus({
             storePath: config.creatorCuratorStorePath,
@@ -518,8 +778,11 @@ export function createPublicServer({
 
       if (req.method === 'POST' && pathname === '/api/creator/attestations') {
         if (!config.creatorCuratorPrivateKey || !config.creatorCuratorToken) return json(res, 503, { error: 'creator curator API not configured' });
-        if (!curatorWriteAuthorized(req, config)) return json(res, 401, { error: 'valid creator curator token required' });
-        const remote = req.socket.remoteAddress || 'unknown';
+        const remote = clientAddress(req, config);
+        if (!curatorWriteAuthorized(req, config)) {
+          if (!authFailureLimiter.allow(`authfail:${remote}`, now())) return json(res, 429, { error: 'too many authentication failures; try later' });
+          return json(res, 401, { error: 'valid creator curator token required' });
+        }
         if (!creatorWriteLimiter.allow(`write:${remote}`, now())) return json(res, 429, { error: 'creator write rate limit reached' });
         const parsed = await parseJson(req, config.publicMaxBodyBytes || 32768);
         if (parsed.error) return json(res, parsed.status, { error: parsed.error });
@@ -539,19 +802,23 @@ export function createPublicServer({
             roots: body.roots,
             ttlDays: body.ttl_days ?? body.ttlDays,
             issuer: config.creatorCuratorIssuer,
-            minConfidence: config.creatorCuratorMinConfidence || 90
+            minConfidence: config.creatorCuratorMinConfidence || 90,
+            supersedeRevocation: body.supersede_revocation === true || body.supersedeRevocation === true
           });
           return json(res, 201, { ok: true, status: 'active', attestation });
         } catch (error) {
-          return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+          return creatorRouteError(res, error, 400);
         }
       }
 
       const creatorRevokeMatch = pathname.match(/^\/api\/creator\/attestations\/telegram\/(\d{4,24})\/revoke$/);
       if (req.method === 'POST' && creatorRevokeMatch) {
         if (!config.creatorCuratorPrivateKey || !config.creatorCuratorToken) return json(res, 503, { error: 'creator curator API not configured' });
-        if (!curatorWriteAuthorized(req, config)) return json(res, 401, { error: 'valid creator curator token required' });
-        const remote = req.socket.remoteAddress || 'unknown';
+        const remote = clientAddress(req, config);
+        if (!curatorWriteAuthorized(req, config)) {
+          if (!authFailureLimiter.allow(`authfail:${remote}`, now())) return json(res, 429, { error: 'too many authentication failures; try later' });
+          return json(res, 401, { error: 'valid creator curator token required' });
+        }
         if (!creatorWriteLimiter.allow(`write:${remote}`, now())) return json(res, 429, { error: 'creator write rate limit reached' });
         const parsed = await parseJson(req, config.publicMaxBodyBytes || 32768);
         if (parsed.error) return json(res, parsed.status, { error: parsed.error });
@@ -564,12 +831,12 @@ export function createPublicServer({
           });
           return json(res, 200, { ok: true, status_envelope: envelope });
         } catch (error) {
-          return json(res, 404, { error: error instanceof Error ? error.message : String(error) });
+          return creatorRouteError(res, error, 404);
         }
       }
 
       if (req.method === 'POST' && pathname === '/api/public/join-requests') {
-        const remote = req.socket.remoteAddress || 'unknown';
+        const remote = clientAddress(req, config);
         if (!joinLimiter.allow(remote, now())) return json(res, 429, { error: 'too many membership requests; try later' });
         const parsed = await parseJson(req, config.publicMaxBodyBytes || 32768);
         if (parsed.error) return json(res, parsed.status, { error: parsed.error });
@@ -578,15 +845,21 @@ export function createPublicServer({
           return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
         }
         const fingerprint = createHash('sha256').update(`${body.communityName.toLowerCase()}:${body.contact.toLowerCase()}`).digest('hex');
-        const duplicate = store.all().some((event) => event.event_type === 'community_join_requested'
-          && event.payload?.request_fingerprint === fingerprint
-          && Date.now() - Date.parse(event.timestamp || '') < 24 * 60 * 60 * 1000);
+        const cutoffMs = now() - 24 * 60 * 60 * 1000;
+        const recentJoins = typeof store?.byTypes === 'function'
+          ? store.byTypes(['community_join_requested'], { since: new Date(cutoffMs).toISOString() })
+          : (store?.all?.() || []).filter((event) => event.event_type === 'community_join_requested');
+        const duplicate = recentJoins.some((event) => event.payload?.request_fingerprint === fingerprint
+          && now() - Date.parse(event.timestamp || '') < 24 * 60 * 60 * 1000);
         if (duplicate) return json(res, 409, { error: 'a matching request was already submitted in the last 24 hours' });
-        const requestId = `join-${fingerprint.slice(0, 16)}`;
+        // Time-qualified so a repeat request after the 24-hour window is stored,
+        // not silently ignored by the store's duplicate-id check.
+        const requestedAt = now();
+        const requestId = `join-${fingerprint.slice(0, 16)}-${requestedAt.toString(36)}`;
         store.append({
           id: requestId,
           event_type: 'community_join_requested',
-          timestamp: new Date().toISOString(),
+          timestamp: new Date(requestedAt).toISOString(),
           local_only: true,
           payload: {
             request_id: requestId,
@@ -610,8 +883,12 @@ export function createPublicServer({
       }
 
       if (req.method === 'POST' && pathname === '/api/public/evidence') {
+        const remote = clientAddress(req, config);
         const tenant = authenticate(req, config);
-        if (!tenant) return json(res, 401, { error: 'valid Bearer community token required' });
+        if (!tenant) {
+          if (!authFailureLimiter.allow(`authfail:${remote}`, now())) return json(res, 429, { error: 'too many authentication failures; try later' });
+          return json(res, 401, { error: 'valid Bearer community token required' });
+        }
         if (tenant.scopes && !tenant.scopes.includes('evidence:write')) return json(res, 403, { error: 'token lacks evidence:write scope' });
         if (!writeLimiter.allow(tenant.communityId, now())) return json(res, 429, { error: 'write rate limit reached for this community' });
         const idempotencyKey = String(req.headers['idempotency-key'] || '').trim();
@@ -623,7 +900,9 @@ export function createPublicServer({
           return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
         }
         const event = submissionEvent({ tenant, submission, idempotencyKey });
-        const existing = store.all().find((item) => item.id === event.id);
+        const existing = typeof store?.findById === 'function'
+          ? store.findById(event.id)
+          : (store?.all?.() || []).find((item) => item.id === event.id);
         if (existing) return json(res, 200, { ok: true, duplicate: true, eventId: existing.id, publicationStatus: existing.payload?.publication_status || 'working_memory' });
         store.append(event);
         if (config.autoPromoteEvidence !== false) {
@@ -634,8 +913,8 @@ export function createPublicServer({
           eventId: event.id,
           publicId: publicIdFor(event),
           publicationStatus: 'working_memory',
-          promotion: 'pending policy evaluation',
-          note: 'Observation staged. It is not a confirmed scam or a ban instruction.'
+          promotion: 'curator assessment',
+          note: 'Observation staged for curator assessment. It does not grant direct graph publication and is not a confirmed scam or a ban instruction.'
         });
       }
 
@@ -647,14 +926,21 @@ export function createPublicServer({
   });
 
   if (autoPromote && config.autoPromoteEvidence !== false && dkg) {
+    let promoting = false;
     const timer = setInterval(() => {
+      if (promoting) return;
+      promoting = true;
       promoteEligibleEvidence({ store, dkg, config })
         .then(() => flushFederationQueue({ store, config }))
-        .catch(() => null);
+        .catch(() => null)
+        .finally(() => { promoting = false; });
     }, Math.max(30000, Number(config.autoPromoteIntervalMs) || 300000));
     timer.unref?.();
     server.on('close', () => clearInterval(timer));
   }
+  server.keepAliveTimeout = Number(config.publicKeepAliveTimeoutMs) || 5000;
+  server.headersTimeout = Number(config.publicHeadersTimeoutMs) || 10000;
+  server.requestTimeout = Number(config.publicRequestTimeoutMs) || 15000;
   return server;
 }
 
@@ -670,4 +956,4 @@ export function startPublicServer(options = {}) {
   });
 }
 
-export { validateSubmission, validateJoinRequest, authenticate };
+export { validateSubmission, validateJoinRequest, authenticate, clientAddress, rateLimiter };

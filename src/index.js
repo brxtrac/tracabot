@@ -23,7 +23,11 @@ export async function main() {
   try {
     await bot.run({ signal: controller.signal });
   } finally {
+    await bot.shutdown?.();
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
+  }
+  if (bot.pendingRestart) {
+    process.exit(0);
   }
 }

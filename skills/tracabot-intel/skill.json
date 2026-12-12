@@ -1,0 +1,92 @@
+{
+  "name": "tracabot-intel",
+  "version": "1.0.0",
+  "description": "Read-only MCP tools and DKG Query Catalog guidance for querying TRACaBot's Telegram Scammer Context Graph (Shared Working Memory).",
+  "contextGraph": "0x6c6ad1453153ea0dc5e0c86524e1756aa279C1Ad/tracabot",
+  "entrypoint": "node ./bin/tracabot-intel-mcp.js",
+  "transport": "mcp-stdio",
+  "tools": [
+    {
+      "name": "tracabot_check_user",
+      "description": "Check scammer bans, pre-ban context, indicators, and retractions for a Telegram user ID or @username.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "telegram_user_id": { "type": "string" },
+          "username": { "type": "string" },
+          "aliases": { "type": "array", "items": { "type": "string" } },
+          "limit": { "type": "integer", "default": 50 }
+        }
+      }
+    },
+    {
+      "name": "tracabot_check_indicators",
+      "description": "Extract and query domains, wallets, and scam patterns from suspicious text or direct inputs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string" },
+          "domain": { "type": "string" },
+          "wallet": { "type": "string" },
+          "pattern": { "type": "string" },
+          "limit": { "type": "integer", "default": 50 }
+        }
+      }
+    },
+    {
+      "name": "tracabot_check_domain",
+      "description": "Look up a domain or URL across TRACaBot scammer bans and campaigns.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["domain"],
+        "properties": {
+          "domain": { "type": "string" },
+          "limit": { "type": "integer", "default": 50 }
+        }
+      }
+    },
+    {
+      "name": "tracabot_check_wallet",
+      "description": "Look up a crypto wallet address across TRACaBot scammer bans and campaigns.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["wallet"],
+        "properties": {
+          "wallet": { "type": "string" },
+          "limit": { "type": "integer", "default": 50 }
+        }
+      }
+    },
+    {
+      "name": "tracabot_recent_bans",
+      "description": "List recent non-test Telegram ban records and pre-ban context from the Context Graph.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "days": { "type": "integer", "default": 30 },
+          "limit": { "type": "integer", "default": 25 }
+        }
+      }
+    },
+    {
+      "name": "tracabot_active_campaigns",
+      "description": "List active coordinated Telegram phishing/scam campaigns.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer", "default": 20 }
+        }
+      }
+    },
+    {
+      "name": "tracabot_graph_stats",
+      "description": "Return live counts for events, bans, campaigns, communities, domains, and wallets.",
+      "inputSchema": { "type": "object", "properties": {} }
+    }
+  ],
+  "permissions": {
+    "network": ["local DKG node /api/query (read-only)"],
+    "filesystem": ["optional read of ~/.dkg/auth.token"],
+    "dkgWrites": "None. Strictly read-only intelligence consumer."
+  }
+}

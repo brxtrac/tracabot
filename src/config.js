@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { createPublicKey } from 'node:crypto';
+import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { homedir } from 'node:os';
+import { isIP } from 'node:net';
 import { resolve } from 'node:path';
+import { normalizeExactHostname } from './campaign-detector.js';
 import { validateServiceUrl } from './secure-transport.js';
 
 const CONTEXT_GRAPH_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?:\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63})?$/;
@@ -22,13 +24,13 @@ function readOptionalFile(path = '') {
   return readFileSync(resolved, 'utf8');
 }
 
-function assertEd25519KeyMaterial(value = '', label = 'creator curator key') {
+function assertEd25519KeyMaterial(value = '', label = 'creator curator key', { requirePrivate = false } = {}) {
   if (!value) return;
   let key;
   try {
-    key = createPublicKey(value);
+    key = requirePrivate ? createPrivateKey(value) : createPublicKey(value);
   } catch {
-    throw new Error(`${label} must be a valid PEM key`);
+    throw new Error(`${label} must be a valid${requirePrivate ? ' private' : ''} PEM key`);
   }
   if (key.asymmetricKeyType !== 'ed25519') {
     throw new Error(`${label} must be an Ed25519 key`);
@@ -37,11 +39,15 @@ function assertEd25519KeyMaterial(value = '', label = 'creator curator key') {
 
 function readLocalDkgToken() {
   const tokenPath = resolve(homedir(), '.dkg', 'auth.token');
-  if (!existsSync(tokenPath)) return '';
-  return readFileSync(tokenPath, 'utf8')
-    .split('\n')
-    .map((line) => line.trim())
-    .find((line) => line && !line.startsWith('#')) || '';
+  try {
+    if (!existsSync(tokenPath)) return '';
+    return readFileSync(tokenPath, 'utf8')
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line && !line.startsWith('#')) || '';
+  } catch {
+    return '';
+  }
 }
 
 function parseChallengeBank(value = '') {
@@ -102,6 +108,31 @@ function parseKnownCampaignPatterns(value = '') {
     .filter(Boolean);
 }
 
+function parseBannedWords(value = '') {
+  const raw = String(value || '').trim();
+  if (!raw) return [];
+  return [...new Set(
+    raw
+      .split(/[\n,|;，、]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+  )];
+}
+
+function parseSafeDomains(value = '') {
+  const items = String(value || '')
+    .split(/[\s,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const normalized = [];
+  for (const item of items) {
+    const host = normalizeExactHostname(item);
+    if (!host) throw new Error(`TRACABOT_CAMPAIGN_SAFE_DOMAINS contains invalid hostname: ${item}`);
+    normalized.push(host);
+  }
+  return [...new Set(normalized)].slice(0, 50);
+}
+
 function parseCommunityTokens(value = '') {
   const raw = String(value || '').trim();
   if (!raw) return [];
@@ -125,6 +156,17 @@ function parseCommunityTokens(value = '') {
   });
 }
 
+/** Splits a comma list into numeric Telegram user IDs and (rights-less) usernames. */
+export function splitTelegramIdentityList(raw = '') {
+  const ids = new Set();
+  const usernames = new Set();
+  for (const entry of String(raw || '').split(',').map((value) => value.trim()).filter(Boolean)) {
+    if (/^\d+$/.test(entry)) ids.add(entry);
+    else usernames.add(entry.replace(/^@/, '').toLowerCase());
+  }
+  return { ids, usernames };
+}
+
 export function loadConfig(env = process.env) {
   const contextGraph = env.TRACABOT_CONTEXT_GRAPH || 'tracabot';
   const warnThreshold = Number(env.TRACABOT_WARN_THRESHOLD || 60);
@@ -134,14 +176,13 @@ export function loadConfig(env = process.env) {
   const proactiveScanMinutes = Number(env.TRACABOT_PROACTIVE_SCAN_MINUTES || 30);
   const telegramTimeoutMs = Number(env.TRACABOT_TELEGRAM_TIMEOUT_MS || 30000);
   const dkgQueryTimeoutMs = Number(env.TRACABOT_DKG_QUERY_TIMEOUT_MS || 4000);
-  const adminIds = new Set((env.TRACABOT_ADMINS || '')
-    .split(',')
-    .map((id) => id.trim().replace(/^@/, '').toLowerCase())
-    .filter(Boolean));
-  const botOwnerIds = new Set((env.TRACABOT_BOT_OWNER_IDS || env.TRACABOT_BOT_OWNER_ID || '')
-    .split(',')
-    .map((id) => id.trim().replace(/^@/, '').toLowerCase())
-    .filter(Boolean));
+  // Authority is granted only to numeric Telegram user IDs: usernames can be
+  // released and re-registered by someone else. Username entries are kept only as
+  // protected names for admin-impersonation detection and grant no rights.
+  const admins = splitTelegramIdentityList(env.TRACABOT_ADMINS);
+  const owners = splitTelegramIdentityList(env.TRACABOT_BOT_OWNER_IDS || env.TRACABOT_BOT_OWNER_ID);
+  const adminIds = admins.ids;
+  const botOwnerIds = owners.ids;
   if (!Number.isFinite(actionThreshold) || actionThreshold < 50 || actionThreshold > 100) {
     throw new Error('TRACABOT_ACTION_THRESHOLD must be a number from 50 to 100');
   }
@@ -186,8 +227,34 @@ export function loadConfig(env = process.env) {
   const wmArtifactMinConfidence = Number(env.TRACABOT_WM_ARTIFACT_MIN_CONFIDENCE || 40);
   const wmArtifactMaxTextChars = Number(env.TRACABOT_WM_ARTIFACT_MAX_TEXT_CHARS || 700);
   const artifactOptOutChats = parseChatIdList(env.TRACABOT_ARTIFACT_OPT_OUT_CHATS || '', 'TRACABOT_ARTIFACT_OPT_OUT_CHATS');
-  const banContextMaxMessages = Number(env.TRACABOT_BAN_CONTEXT_MAX_MESSAGES || 8);
-  const banContextMaxAgeMinutes = Number(env.TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES || 60);
+  const shareConsentChats = parseChatIdList(env.TRACABOT_SHARE_CONSENT_CHATS || '', 'TRACABOT_SHARE_CONSENT_CHATS');
+  const hostedGroupAllowlist = parseChatIdList(env.TRACABOT_HOSTED_GROUP_ALLOWLIST || '', 'TRACABOT_HOSTED_GROUP_ALLOWLIST');
+  const graphProjection = parseBoolean(env.TRACABOT_GRAPH_PROJECTION, false);
+  const graphProjectionBatch = Number(env.TRACABOT_GRAPH_PROJECTION_BATCH || 5);
+  if (!Number.isFinite(graphProjectionBatch) || graphProjectionBatch < 1 || graphProjectionBatch > 20) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_BATCH must be a number from 1 to 20');
+  }
+  const graphProjectionGraph = String(env.TRACABOT_GRAPH_PROJECTION_GRAPH || '').trim();
+  if (graphProjectionGraph && !CONTEXT_GRAPH_RE.test(graphProjectionGraph)) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_GRAPH must be one or two slash-separated segments, each 1-64 characters using letters, numbers, underscores, or hyphens');
+  }
+  const graphProjectionIssuer = String(env.TRACABOT_GRAPH_PROJECTION_ISSUER || '').trim();
+  if (graphProjectionIssuer && !/^did:dkg:agent:0x[0-9a-fA-F]{40}$/.test(graphProjectionIssuer)) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_ISSUER must be a did:dkg:agent:0x... address');
+  }
+  const graphProjectionAuthToken = String(env.TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN || '').trim();
+  if (graphProjectionAuthToken && graphProjectionAuthToken.length < 16) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN must be at least 16 characters');
+  }
+  const nodeOperatorToken = String(env.DKG_AUTH_TOKEN || readLocalDkgToken() || '').trim();
+  if (graphProjectionAuthToken && nodeOperatorToken && graphProjectionAuthToken === nodeOperatorToken) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN must be an agent-scoped token, never the node-operator token');
+  }
+  if (graphProjection && (!graphProjectionGraph || !graphProjectionIssuer || !graphProjectionAuthToken)) {
+    throw new Error('TRACABOT_GRAPH_PROJECTION=true requires TRACABOT_GRAPH_PROJECTION_GRAPH, TRACABOT_GRAPH_PROJECTION_ISSUER and TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN');
+  }
+  const banContextMaxMessages = Number(env.TRACABOT_BAN_CONTEXT_MAX_MESSAGES || 20);
+  const banContextMaxAgeMinutes = Number(env.TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES || 1440);
   const banContextMaxTextChars = Number(env.TRACABOT_BAN_CONTEXT_MAX_TEXT_CHARS || 1000);
   const pendingReviewNotificationIntervalHours = Number(env.TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS || 12);
   const instanceId = String(env.TRACABOT_INSTANCE_ID || '').trim();
@@ -227,7 +294,7 @@ export function loadConfig(env = process.env) {
   const creatorCuratorPrivateKey = String(env.TRACABOT_CREATOR_CURATOR_PRIVATE_KEY || '').trim()
     || readOptionalFile(env.TRACABOT_CREATOR_CURATOR_PRIVATE_KEY_PATH);
   assertEd25519KeyMaterial(creatorCuratorPublicKey, 'TRACABOT_CREATOR_CURATOR_PUBLIC_KEY');
-  assertEd25519KeyMaterial(creatorCuratorPrivateKey, 'TRACABOT_CREATOR_CURATOR_PRIVATE_KEY');
+  assertEd25519KeyMaterial(creatorCuratorPrivateKey, 'TRACABOT_CREATOR_CURATOR_PRIVATE_KEY', { requirePrivate: true });
   const creatorCuratorToken = String(env.TRACABOT_CREATOR_CURATOR_TOKEN || '').trim();
   if (creatorCuratorToken && creatorCuratorToken.length < 16) {
     throw new Error('TRACABOT_CREATOR_CURATOR_TOKEN must be at least 16 characters when configured');
@@ -288,24 +355,56 @@ export function loadConfig(env = process.env) {
     throw new Error('TRACABOT_LLM_TIMEOUT_MS must be a number from 1000 to 120000');
   }
   const llmMaxTokens = Number(env.TRACABOT_LLM_MAX_TOKENS || 220);
-  if (!Number.isFinite(llmMaxTokens) || llmMaxTokens < 32 || llmMaxTokens > 2000) {
-    throw new Error('TRACABOT_LLM_MAX_TOKENS must be a number from 32 to 2000');
+  if (!Number.isFinite(llmMaxTokens) || llmMaxTokens < 32 || llmMaxTokens > 4096) {
+    throw new Error('TRACABOT_LLM_MAX_TOKENS must be a number from 32 to 4096');
+  }
+  const llmReasoningEffort = String(env.TRACABOT_LLM_REASONING_EFFORT || '').trim().toLowerCase();
+  if (llmReasoningEffort && !['low', 'medium', 'high'].includes(llmReasoningEffort)) {
+    throw new Error('TRACABOT_LLM_REASONING_EFFORT must be low, medium, or high');
+  }
+  const llmScamReasoning = parseBoolean(env.TRACABOT_LLM_SCAM_REASONING, false);
+  const llmScamReasoningMinConfidence = Number(env.TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE || 85);
+  if (!Number.isFinite(llmScamReasoningMinConfidence) || llmScamReasoningMinConfidence < 70 || llmScamReasoningMinConfidence > 100) {
+    throw new Error('TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE must be a number from 70 to 100');
+  }
+  const llmScamReasoningRateLimitPerMin = Number(env.TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN || 10);
+  if (!Number.isInteger(llmScamReasoningRateLimitPerMin) || llmScamReasoningRateLimitPerMin < 1 || llmScamReasoningRateLimitPerMin > 60) {
+    throw new Error('TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN must be an integer from 1 to 60');
   }
   const joinChallengeMode = /^(memory-card|qa|ual)$/i.test(env.TRACABOT_JOIN_CHALLENGE_MODE || '') ? env.TRACABOT_JOIN_CHALLENGE_MODE.toLowerCase() : 'memory-card';
   const joinChallengeQaBank = parseChallengeBank(env.TRACABOT_JOIN_CHALLENGE_QA_BANK || '');
   const dkgMode = env.TRACABOT_DKG_MODE || 'openclaw-adapter';
+  const dkgNodeUrl = env.DKG_NODE_URL || 'http://127.0.0.1:9200';
+  validateServiceUrl(dkgNodeUrl, 'DKG_NODE_URL', { allowPrivateHttp: true });
   const legacyStorePath = env.TRACABOT_LEGACY_STORE_PATH || env.TRACABOT_STORE_PATH || './data/tracabot-events.jsonl';
   const databasePath = env.TRACABOT_DB_PATH || legacyStorePath.replace(/\.jsonl$/i, '.sqlite');
   const dkgWrites = parseBoolean(env.TRACABOT_DKG_WRITES, true);
   const dkgPseudonymKey = String(env.TRACABOT_DKG_PSEUDONYM_KEY || '');
   // Clear, high-evidence known-campaign auto-ban (SangMata renames + prior ban roots).
-  // Independent of broad TRACABOT_AUTO_BAN so BC GAME-class waves can be removed without re-enabling all classifier bans.
+  // Independent of broad TRACABOT_AUTO_BAN so corroborated ban-history campaign waves can be removed without re-enabling all classifier bans.
   const knownCampaignAutoBan = parseBoolean(env.TRACABOT_KNOWN_CAMPAIGN_AUTO_BAN, true);
   const knownCampaignMinBanRoots = Number(env.TRACABOT_KNOWN_CAMPAIGN_MIN_BAN_ROOTS || 2);
   const knownCampaignPatterns = parseKnownCampaignPatterns(env.TRACABOT_KNOWN_CAMPAIGN_PATTERNS || '');
+  const bannedWords = parseBannedWords(env.TRACABOT_BANNED_WORDS || '');
   if (!Number.isFinite(knownCampaignMinBanRoots) || knownCampaignMinBanRoots < 1 || knownCampaignMinBanRoots > 20) {
     throw new Error('TRACABOT_KNOWN_CAMPAIGN_MIN_BAN_ROOTS must be a number from 1 to 20');
   }
+  const autonomousCampaignAutoBan = parseBoolean(env.TRACABOT_AUTONOMOUS_CAMPAIGN_AUTO_BAN, false);
+  const autonomousAutoBanChats = parseChatIdList(env.TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS || '', 'TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS');
+  const autonomousAutoDelete = parseBoolean(env.TRACABOT_AUTONOMOUS_AUTO_DELETE, true);
+  const campaignMinWaveActors = Number(env.TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS || 2);
+  if (!Number.isInteger(campaignMinWaveActors) || campaignMinWaveActors < 2 || campaignMinWaveActors > 10) {
+    throw new Error('TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS must be an integer from 2 to 10');
+  }
+  const campaignWaveWindowHours = Number(env.TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS || 24);
+  if (!Number.isFinite(campaignWaveWindowHours) || campaignWaveWindowHours < 1 || campaignWaveWindowHours > 168) {
+    throw new Error('TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS must be a number from 1 to 168');
+  }
+  const campaignAutoBanMinConfidence = Number(env.TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE || 85);
+  if (!Number.isFinite(campaignAutoBanMinConfidence) || campaignAutoBanMinConfidence < 70 || campaignAutoBanMinConfidence > 100) {
+    throw new Error('TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE must be a number from 70 to 100');
+  }
+  const campaignSafeDomains = parseSafeDomains(env.TRACABOT_CAMPAIGN_SAFE_DOMAINS || '');
   const communityTokens = parseCommunityTokens(env.TRACABOT_COMMUNITY_TOKENS || '');
   const evidenceHighConfidenceThreshold = Number(env.TRACABOT_EVIDENCE_HIGH_CONFIDENCE_THRESHOLD || 85);
   const evidenceLocalConfidenceThreshold = Number(env.TRACABOT_EVIDENCE_LOCAL_CONFIDENCE_THRESHOLD || 60);
@@ -316,6 +415,18 @@ export function loadConfig(env = process.env) {
   const publicPort = Number(env.TRACABOT_PUBLIC_PORT || 8787);
   const publicRateLimitPerHour = Number(env.TRACABOT_PUBLIC_RATE_LIMIT_PER_HOUR || 30);
   const publicJoinRateLimitPerHour = Number(env.TRACABOT_PUBLIC_JOIN_RATE_LIMIT_PER_HOUR || 5);
+  const publicReadRateLimitPerHour = Number(env.TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR || 600);
+  const publicCampaignCacheMs = Number(env.TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS || 30000);
+  if (!Number.isFinite(publicCampaignCacheMs) || publicCampaignCacheMs < 1000 || publicCampaignCacheMs > 600000) {
+    throw new Error('TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS must be a number from 1000 to 600000');
+  }
+  const publicTrustedProxies = String(env.TRACABOT_PUBLIC_TRUSTED_PROXIES || '')
+    .split(',')
+    .map((value) => value.trim().replace(/^\[|\]$/g, ''))
+    .filter(Boolean);
+  for (const proxy of publicTrustedProxies) {
+    if (!isIP(proxy)) throw new Error('TRACABOT_PUBLIC_TRUSTED_PROXIES must be a comma-separated list of exact IP addresses');
+  }
   for (const [name, value] of [
     ['TRACABOT_EVIDENCE_HIGH_CONFIDENCE_THRESHOLD', evidenceHighConfidenceThreshold],
     ['TRACABOT_EVIDENCE_LOCAL_CONFIDENCE_THRESHOLD', evidenceLocalConfidenceThreshold],
@@ -341,7 +452,8 @@ export function loadConfig(env = process.env) {
   }
   for (const [name, value] of [
     ['TRACABOT_PUBLIC_RATE_LIMIT_PER_HOUR', publicRateLimitPerHour],
-    ['TRACABOT_PUBLIC_JOIN_RATE_LIMIT_PER_HOUR', publicJoinRateLimitPerHour]
+    ['TRACABOT_PUBLIC_JOIN_RATE_LIMIT_PER_HOUR', publicJoinRateLimitPerHour],
+    ['TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR', publicReadRateLimitPerHour]
   ]) {
     if (!Number.isFinite(value) || value < 1 || value > 10000) throw new Error(`${name} must be a number from 1 to 10000`);
   }
@@ -393,11 +505,11 @@ export function loadConfig(env = process.env) {
   if (!Number.isFinite(wmArtifactMaxTextChars) || wmArtifactMaxTextChars < 160 || wmArtifactMaxTextChars > 2000) {
     throw new Error('TRACABOT_WM_ARTIFACT_MAX_TEXT_CHARS must be a number from 160 to 2000');
   }
-  if (!Number.isFinite(banContextMaxMessages) || banContextMaxMessages < 1 || banContextMaxMessages > 20) {
-    throw new Error('TRACABOT_BAN_CONTEXT_MAX_MESSAGES must be a number from 1 to 20');
+  if (!Number.isFinite(banContextMaxMessages) || banContextMaxMessages < 1 || banContextMaxMessages > 50) {
+    throw new Error('TRACABOT_BAN_CONTEXT_MAX_MESSAGES must be a number from 1 to 50');
   }
-  if (!Number.isFinite(banContextMaxAgeMinutes) || banContextMaxAgeMinutes < 5 || banContextMaxAgeMinutes > 1440) {
-    throw new Error('TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES must be a number from 5 to 1440');
+  if (!Number.isFinite(banContextMaxAgeMinutes) || banContextMaxAgeMinutes < 5 || banContextMaxAgeMinutes > 10080) {
+    throw new Error('TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES must be a number from 5 to 10080');
   }
   if (!Number.isFinite(banContextMaxTextChars) || banContextMaxTextChars < 160 || banContextMaxTextChars > 2000) {
     throw new Error('TRACABOT_BAN_CONTEXT_MAX_TEXT_CHARS must be a number from 160 to 2000');
@@ -405,15 +517,27 @@ export function loadConfig(env = process.env) {
   if (!Number.isFinite(pendingReviewNotificationIntervalHours) || pendingReviewNotificationIntervalHours < 1 || pendingReviewNotificationIntervalHours > 168) {
     throw new Error('TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS must be a number from 1 to 168');
   }
+  const llmBaseUrl = String(env.TRACABOT_LLM_BASE_URL || '').trim();
+  if (llmBaseUrl) validateServiceUrl(llmBaseUrl, 'TRACABOT_LLM_BASE_URL', { allowPrivateHttp: true });
+  const curatorModel = String(env.TRACABOT_CURATOR_MODEL || '9router/cx/gpt-6-sol').trim() || '9router/cx/gpt-6-sol';
+  const curatorModelVariant = String(env.TRACABOT_CURATOR_MODEL_VARIANT || 'medium').trim() || 'medium';
   return {
     telegramToken: env.TELEGRAM_BOT_TOKEN || '',
     botUsername: env.TRACABOT_BOT_USERNAME || '',
     adminIds,
+    adminUsernames: new Set([...admins.usernames, ...owners.usernames]),
     botOwnerIds,
     autoDelete: parseBoolean(env.TRACABOT_AUTO_DELETE, true),
     autoRestrict: parseBoolean(env.TRACABOT_AUTO_RESTRICT, false),
     autoBan: parseBoolean(env.TRACABOT_AUTO_BAN, false),
     knownCampaignAutoBan,
+    autonomousCampaignAutoBan,
+    autonomousAutoBanChats,
+    autonomousAutoDelete,
+    campaignMinWaveActors,
+    campaignWaveWindowHours,
+    campaignAutoBanMinConfidence,
+    campaignSafeDomains,
     // Deprecated compatibility flag. The legacy model-approved ban worker is
     // retired and never performs a sanction.
     highConfidenceAutoBan: parseBoolean(env.TRACABOT_HIGH_CONFIDENCE_AUTO_BAN, false),
@@ -435,13 +559,13 @@ export function loadConfig(env = process.env) {
     instanceId,
     policyId: env.TRACABOT_POLICY_ID || 'default',
     dkgMode,
-    dkgNodeUrl: env.DKG_NODE_URL || 'http://127.0.0.1:9200',
+    dkgNodeUrl,
     dkgAuthToken: env.DKG_AUTH_TOKEN || readLocalDkgToken(),
     dkgReads: parseBoolean(env.TRACABOT_DKG_READS, true),
     dkgWrites,
     dkgPublishVerified: parseBoolean(env.TRACABOT_DKG_PUBLISH_VERIFIED, false),
     dkgPseudonymKey,
-    openClawDkgAdapterPath: env.OPENCLAW_DKG_ADAPTER_PATH || '',
+    openClawDkgAdapterPath: env.TRACABOT_DKG_ADAPTER_PATH || env.OPENCLAW_DKG_ADAPTER_PATH || '',
     storePath: databasePath,
     databasePath,
     legacyStorePath,
@@ -450,11 +574,17 @@ export function loadConfig(env = process.env) {
     openClawWorkspace: env.OPENCLAW_WORKSPACE || resolve(homedir(), '.openclaw', 'workspace'),
     conversational: parseBoolean(env.TRACABOT_CONVERSATIONAL, true),
     llmProvider: env.TRACABOT_LLM_PROVIDER || 'auto',
-    llmBaseUrl: env.TRACABOT_LLM_BASE_URL || '',
-    llmApiKey: env.TRACABOT_LLM_API_KEY || '',
+    llmBaseUrl,
+    llmApiKey: String(env.TRACABOT_LLM_API_KEY || '').trim() || (['opencode-go', 'opencode'].includes(String(env.TRACABOT_LLM_PROVIDER || '').trim().toLowerCase()) ? (env.OPENCODE_GO_API_KEY || '') : ''),
     llmModel: env.TRACABOT_LLM_MODEL || '',
+    curatorModel,
+    curatorModelVariant,
     llmTimeoutMs,
     llmMaxTokens,
+    llmReasoningEffort,
+    llmScamReasoning,
+    llmScamReasoningMinConfidence,
+    llmScamReasoningRateLimitPerMin,
     openClawConfigPath: env.OPENCLAW_CONFIG_PATH || resolve(homedir(), '.openclaw', 'openclaw.json'),
     conversationMinConfidence,
     proactiveReplyThreshold,
@@ -515,10 +645,25 @@ export function loadConfig(env = process.env) {
     wmArtifactMinConfidence,
     wmArtifactMaxTextChars,
     artifactOptOutChats,
+    shareConsentChats,
+    hostedGroupAllowlist,
+    graphProjection,
+    graphProjectionBatch,
+    graphProjectionGraph,
+    graphProjectionIssuer,
+    graphProjectionAuthToken,
     pendingReviewNotifications: parseBoolean(env.TRACABOT_PENDING_REVIEW_NOTIFICATIONS, true),
     pendingReviewNotificationIntervalHours,
-    dailySafeTipIntervalHours: Number(env.TRACABOT_DAILY_SAFE_TIP_INTERVAL_HOURS ?? 0),
-    artefactReviewThreshold: Number(env.TRACABOT_ARTEFACT_REVIEW_THRESHOLD || 70),
+    dailySafeTipIntervalHours: (() => {
+      const value = Number(env.TRACABOT_DAILY_SAFE_TIP_INTERVAL_HOURS ?? 0);
+      if (!Number.isFinite(value) || value < 0) throw new Error('TRACABOT_DAILY_SAFE_TIP_INTERVAL_HOURS must be a non-negative number');
+      return value;
+    })(),
+    artefactReviewThreshold: (() => {
+      const value = Number(env.TRACABOT_ARTEFACT_REVIEW_THRESHOLD ?? 70);
+      if (!Number.isFinite(value) || value < 0 || value > 100) throw new Error('TRACABOT_ARTEFACT_REVIEW_THRESHOLD must be a number from 0 to 100');
+      return value;
+    })(),
     proactiveAlertCrossGroup: parseBoolean(env.TRACABOT_PROACTIVE_ALERT_CROSS_GROUP, true),
     skillAllowUnauthenticatedWrites: parseBoolean(env.TRACABOT_SKILL_ALLOW_UNAUTHENTICATED_WRITES, false),
     evidenceHighConfidenceThreshold,
@@ -534,8 +679,12 @@ export function loadConfig(env = process.env) {
     publicReadDkg: parseBoolean(env.TRACABOT_PUBLIC_READ_DKG, true),
     publicRateLimitPerHour,
     publicJoinRateLimitPerHour,
+    publicReadRateLimitPerHour,
+    publicCampaignCacheMs,
+    publicTrustedProxies,
     publicMaxBodyBytes,
-    communityTokens
+    communityTokens,
+    bannedWords
   };
 }
 

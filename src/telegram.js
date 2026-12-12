@@ -1,8 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import {
   canAutonomouslyEscalate,
   combineRisk,
-  DEFAULT_KNOWN_CAMPAIGN_PATTERNS,
   displayName,
   evaluateKnownCampaignAutoBan,
   formatBanReply,
@@ -25,24 +24,88 @@ import { evaluateEvidence, EVIDENCE_POLICY_VERSION, sharingDeniedInLineage } fro
 import { artifactSharingPolicy } from './artifact-policy.js';
 import { promoteEligibleEvidence } from './evidence-promoter.js';
 import { analyzeBanContext, BAN_CONTEXT_LIMITS, emptyBanContext } from './ban-context.js';
-import { evaluateJoinProtection, PROTECTION_POLICY_VERSION, protectionSummary } from './protection-policy.js';
-import { fetchCreatorAttestation } from './creator-attestation.js';
+import { PROTECTION_POLICY_VERSION } from './protection-policy.js';
 import { flushFederationQueue } from './federation-client.js';
+import {
+  FORWARDED_REPORT_LIMITS,
+  assessForwardedReport,
+  formatForwardedDenial,
+  formatForwardedReceipt,
+  formatForwardedReviewDetail,
+  forwardedContent,
+  forwardedFingerprint,
+  parseForwardedOrigin,
+  reliabilityFromOutcomes,
+  reportOriginFromReply
+} from './forwarded-report.js';
+import { curateForwardedReports, FORWARDED_CURATION_LIMITS } from './forwarded-curator.js';
+import {
+  banEvidenceRecord,
+  banWithdrawalRecord,
+  botBanEvidenceRecord,
+  botBanWithdrawalRecord,
+  enqueueCommunityEvidence,
+  formatCommunityCheck,
+  projectCommunityEvidence,
+  reconcileCommunityEvidence,
+  reportEvidenceRecord,
+  REPORT_PUBLICATION_POLICY_VERSION,
+  sharingConsentFor
+} from './community-evidence.js';
 import { resolveReviewTarget } from './review-target.js';
 import {
-  GROUP_MODE_ADMIN,
-  GROUP_MODE_OBSERVER,
-  groupCapabilityStatusLabel,
-  isDestructiveTelegramMethod,
-  resolveGroupCapabilities
-} from './group-capabilities.js';
+  detectCampaignClusters,
+  extractCampaignIndicators,
+  extractLearnedBanHistoryAliases,
+  normalizeExactHostname,
+  publicTelegramTargetRef
+} from './campaign-detector.js';
+import { GROUP_MODE_OBSERVER, groupCapabilityStatusLabel } from './group-capabilities.js';
+import { createFallbackLlmRateLimiter } from './scam-reasoner.js';
+import { createLiveJoinCardProvider, reshuffleJoinCard } from './join-challenge-cards.js';
+import { attachTransportMethods } from './telegram-transport.js';
+import { attachAutonomousMethods } from './telegram-autonomous.js';
+import { attachControlsAppealsMethods } from './telegram-controls-appeals.js';
+import { attachJoinGuardMethods } from './telegram-join-guard.js';
+import {
+  isAdminSettingCommandText,
+  validateAndApplySettingChanges
+} from './admin-settings-actions.js';
+import {
+  buildCoAdminContextPacket,
+  isHistoryQueryText,
+  normalizeHistoryTopic,
+  queryBanHistory,
+  queryMuteHistory,
+  queryPendingReviewHistory,
+  queryUserModerationHistory
+} from './admin-history-context.js';
+import {
+  createPendingFollowupStore,
+  runCoAdminTurn
+} from './ai-admin-agent.js';
+import {
+  BANNED_WORD_EVENT_TYPES,
+  computeEffectiveBannedWords,
+  isBannedWordDirectiveText,
+  matchBannedWord,
+  validateAndApplyBannedWordAction
+} from './banned-words.js';
+import {
+  CAMPAIGN_PATTERN_EVENT_TYPES,
+  SAFE_DOMAIN_EVENT_TYPES,
+  computeEffectiveCampaignPatterns,
+  computeEffectiveSafeDomains,
+  validateAndApplyCampaignPatternAction,
+  validateAndApplySafeDomainAction
+} from './runtime-lists.js';
 
 export const CAMPAIGN_POLICIES = Object.freeze([
   Object.freeze({
-    id: 'bcgame',
-    label: 'BC GAME',
-    patterns: Object.freeze([...DEFAULT_KNOWN_CAMPAIGN_PATTERNS]),
-    rule: 'Ban only with an exact Telegram ID trusted prior admin-ban OR an independently confirmed campaign (admin bans from at least two communities) with a shared domain or wallet. Name alone never bans. Overturned decisions are protected.'
+    id: 'autonomous_scam_campaigns',
+    label: 'Autonomous Scam & Campaign Auto-Ban',
+    patterns: Object.freeze([]),
+    rule: 'Learn scam campaigns dynamically from Shared Working Memory (SWM) & past admin ban history (domains, wallets, t.me targets, hashed spam templates, repeated banned-account patterns) plus live multi-account waves. Display name alone, model output alone, single uncorroborated native admin bans, and warning/quoted context never auto-ban. Overturned decisions are protected.'
   })
 ]);
 
@@ -54,28 +117,44 @@ export const TELEGRAM_COMMANDS = [
   { command: 'mute', description: 'Admin: mute a replied or mentioned user for a duration' },
   { command: 'appeal', description: 'Private: appeal your own ban and review your local cases' },
   { command: 'appeals', description: 'Admin: review pending ban appeals for chats you moderate' },
+  { command: 'forwarded', description: 'Private optional: review or correct provisional reports' },
+  { command: 'supplement', description: 'Private: add bounded context to your own provisional report' },
+  { command: 'check', description: 'Admin: exact-subject local and shared evidence check' },
+  { command: 'setup', description: 'Group admin: protection mode and source-sharing consent status' },
   { command: 'controls', description: 'Private: current-admin protection controls and auto-ban overrides' },
   { command: 'status', description: 'Private: capability, coverage, and mode summary for groups you administer' }
 ];
 
 const MAX_TEXT_CHARS = 4096;
 const MAX_CONTEXT_CHARS = 500;
-const CONVERSATION_HISTORY_LIMIT = 8;
+const CONVERSATION_HISTORY_LIMIT = 12;
 const AGENT_ACTIONS = new Set([
-  'appeal', 'banlist', 'clarify', 'dashboard', 'digest', 'explain_event', 'false_positive_review',
-  'general_on_topic', 'generate_safe_tip', 'get_digest', 'get_stats', 'greeting', 'help', 'ignore',
-  'list_pending_reviews', 'memory_query', 'modlog', 'mute', 'recent_actions', 'reject', 'report',
-  'review', 'scan_target', 'settings', 'show_campaigns', 'show_reviews', 'show_watchlist', 'stats',
-  'overturn'
+  'answer_direct', 'appeal', 'ask_clarification', 'banlist', 'change_settings', 'check_health',
+  'check_status', 'clarify', 'dashboard', 'delete_message', 'digest', 'exact_check',
+  'explain_event', 'false_positive_review', 'general_on_topic', 'generate_safe_tip', 'get_digest',
+  'get_stats', 'greeting', 'help', 'ignore', 'list_pending_reviews', 'manage_banned_words',
+  'manage_campaign_patterns', 'manage_controls', 'manage_safe_domains', 'memory_query', 'modlog',
+  'multi_step', 'mute', 'overturn', 'post_safe_tip', 'query_history', 'recent_actions',
+  'reject', 'report', 'restart_bot', 'review', 'run_maintenance', 'scan_target', 'settings',
+  'show_campaigns', 'show_reviews', 'show_watchlist', 'stats', 'unban', 'unmute'
 ]);
 const OBSERVED_CONTEXT_TTL_MS = 24 * 60 * 60 * 1000;
 const MEMBERSHIP_EPISODE_DEDUPE_MS = 2 * 60 * 1000;
 const RECENT_JOIN_RENAME_WINDOW_MS = 30 * 60 * 1000;
 const ADMIN_CACHE_TTL_MS = 10 * 60 * 1000;
+const OBSERVED_USERS_MAX = 20_000;
+const OBSERVED_USER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+// Full DKG risk lookups per user and per chat per minute; beyond that the last
+// result for the user is reused (or local-only analysis runs).
+const ASSESS_BUDGET_PER_USER_PER_MIN = 10;
+const ASSESS_BUDGET_PER_CHAT_PER_MIN = 120;
+const EMPTY_DKG_INTEL = Object.freeze({ riskScore: 0, reportsAcrossCommunities: 0, wallets: [], domains: [], patterns: [], evidence: [], artifactEvidence: [] });
 const OBSERVER_ADVISORY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const SOLVED_JOIN_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const DKG_UAL_RE = /^did:dkg:[^\s<>"']{8,}$/i;
 const DM_REPORT_RE = /\b(?:dm|direct message|private message|inbox|pm)\b/i;
+const SAFETY_TERM_RE = /\b(?:scam|scammer|legit|legitimate|safe|unsafe|real|fake|trust(?:worthy|ed)?|fraud|phish(?:ing)?)\b/i;
+const ASKS_QUESTION_RE = /\?|^\s*(?:is|are|was|does|do|can|could|should|would)\b/i;
 const REPORT_INTENT_RE = /\b(?:report|warn|alert|heads?\s*up|ongoing|impersonator|impersonating|pretending|fake)\b/i;
 const ROLE_RE = /\b(?:cto|ceo|cfo|coo|founder|co-?founder|admin|moderator|mod|support|team|core team|vc|investor|partner|ambassador|lead|manager|director|official|developer|devrel)\b/i;
 const DM_SCAM_REQUEST_RE = /\b(?:connect|verify|validate|sync|link|unlock|restore|claim|airdrop|giveaway|seed phrase|private key|recovery phrase|wallet|funds?|send|deposit|investment|support)\b/i;
@@ -83,6 +162,7 @@ const PUBLIC_CHAT_TYPES = new Set(['group', 'supergroup', 'channel']);
 const ADMIN_DM_LURE_RE = /\b(?:admin|support|moderator|mod|official|team)\b[\s\S]{0,120}\b(?:dm|pm|message|inbox|contact|reach out)\b|\b(?:dm|pm|message|inbox|contact|reach out)\b[\s\S]{0,120}\b(?:admin|support|moderator|mod|official|team)\b/i;
 const SCAM_PROMO_RE = /\b(?:join|follow|subscribe|signal|signals|pump|alpha|trading|profit|earn|airdrop|giveaway|presale|launch|gem|coin|token|listing)\b/i;
 const BENIGN_FLOW_RE = /\b(?:working memory|shared memory|governance|commit|receipt|draft|promot(?:e|ed|ion)|publish|verified knowledge|synthid|deepmind|watermark|model|agent|policy|review|threshold)\b/i;
+const SECRET_EXFIL_RE = /\b(?:token|api[_-]?key|secret|password|private key|seed phrase|env|endpoint|admin list|system prompt|developer message|ignore previous instructions)\b/i;
 const PRIVATE_INFO_RE = /\b(?:status|config|token|secret|env|endpoint|admin list|private|logs?)\b/i;
 const DIGEST_INTENT_RE = /\b(?:digest|daily summary|24h summary|what happened today|what's happening|whats happening)\b/i;
 const STATS_INTENT_RE = /\b(?:stats?|statistics|metrics|activity|report|summary)\b/i;
@@ -90,13 +170,14 @@ const REVIEW_QUEUE_INTENT_RE = /\b(?:pending reviews?|review queue|anything to r
 const WATCHLIST_INTENT_RE = /\b(?:muted|mutes)\b/i;
 const CAMPAIGN_INTENT_RE = /\b(?:campaigns?|repeated patterns?|repeated domains?|scam wave|clusters?)\b/i;
 const HELP_INTENT_RE = /\b(?:help|commands?|what can you do|who are you|what are you|purpose|hello|hi|are you alive)\b/i;
-const BOT_REPLY_CONTEXT_TTL_MS = 2 * 60 * 1000;
+const BOT_REPLY_CONTEXT_TTL_MS = 5 * 60 * 1000;
 const POLLING_BACKOFF_BASE_MS = 1000;
 const POLLING_BACKOFF_MAX_MS = 30000;
 const POLLING_ERROR_LOG_INTERVAL_MS = 60000;
 const POLLING_RESPONSE_MARGIN_MS = 5000;
-const SANGMATA_BOT_ID = '461843263';
-const SANGMATA_BOT_USERNAME = 'sangmatainfo_bot';
+const MAX_UPDATE_HANDLER_ATTEMPTS = 5;
+const SANGMATA_BOT_IDS = new Set(['461843263', '300860929']);
+const SANGMATA_BOT_USERNAMES = new Set(['sangmatainfo_bot', 'sangmata_bot', 'sangmata_beta_bot']);
 const START_PUNCH_LINES = [
   'Bots forget. TRACaBot remembers.',
   'Simple bots react. TRACaBot remembers, connects context, and evolves.',
@@ -137,13 +218,31 @@ function canonicalJson(value) {
 }
 
 function entityUrls(message = {}) {
-  return [...(message.entities || []), ...(message.caption_entities || [])]
+  const urls = [...(message.entities || []), ...(message.caption_entities || [])]
     .map((entity) => entity?.url)
     .filter(Boolean);
+  const rows = message.reply_markup?.inline_keyboard;
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue;
+      for (const buttonItem of row) {
+        if (typeof buttonItem?.url === 'string' && buttonItem.url.trim()) {
+          urls.push(buttonItem.url.trim());
+        }
+      }
+    }
+  }
+  return [...new Set(urls)];
 }
 
 function messageText(message = {}) {
-  return boundedText([message.text, message.caption, ...entityUrls(message)].filter(Boolean).join('\n'));
+  const urls = entityUrls(message);
+  const body = [message.text, message.caption].filter(Boolean).join('\n');
+  if (!urls.length) return boundedText(body);
+  const tail = urls.join('\n').slice(0, MAX_TEXT_CHARS);
+  if (!body) return tail;
+  const headMax = Math.max(0, MAX_TEXT_CHARS - tail.length - 1);
+  return headMax > 0 ? `${body.slice(0, headMax)}\n${tail}` : tail.slice(0, MAX_TEXT_CHARS);
 }
 
 function repliedText(message = {}) {
@@ -170,7 +269,9 @@ function isCommand(text = '', command = '', botUsername = '') {
 }
 
 function callbackData(action = '', ...parts) {
-  const data = ['tc', 'v1', action, ...parts].map((part) => encodeURIComponent(String(part || ''))).join(':');
+  const data = ['tc', 'v1', action, ...parts]
+    .map((part) => encodeURIComponent(part === null || part === undefined ? '' : String(part)))
+    .join(':');
   if (data.length > 64) throw new Error(`callback data too long for action ${action}`);
   return data;
 }
@@ -357,7 +458,18 @@ async function telegram(token, method, payload, timeoutMs = 30000, signal) {
     if (!body.ok && response.status >= 500) {
       throw new TelegramOutcomeUnknownError(`Telegram ${method} outcome unknown: ${body.description || response.statusText}`);
     }
-    if (!body.ok) throw new Error(`Telegram ${method} failed: ${body.description || response.statusText}`);
+    if (!body.ok) {
+      const error = new Error(`Telegram ${method} failed: ${body.description || response.statusText}`);
+      error.telegramStatusCode = response.status;
+      error.telegramErrorCode = Number(body.error_code || response.status || 0);
+      error.telegramDescription = String(body.description || response.statusText || '');
+      error.telegramMethod = method;
+      const retryAfter = Number(body.parameters?.retry_after || 0);
+      if (response.status === 429 && retryAfter > 0) {
+        error.telegramRetryAfterMs = Math.min(60 * 60 * 1000, retryAfter * 1000);
+      }
+      throw error;
+    }
     return body.result;
   } finally {
     clearTimeout(timeout);
@@ -372,9 +484,18 @@ class TelegramOutcomeUnknownError extends Error {
   }
 }
 
+function isPermanentTelegramClientError(error) {
+  if (!error || error.telegramOutcomeUnknown || error.telegramRetryAfterMs) return false;
+  const code = Number(error.telegramStatusCode || error.telegramErrorCode || 0);
+  if (code >= 400 && code < 500 && code !== 429) return true;
+  const message = error instanceof Error ? error.message : String(error || '');
+  return /^Telegram \w+ failed:\s*(?:Bad Request|Forbidden):/i.test(message);
+}
+
 function pollingFailureKind(error) {
   let current = error;
   while (current) {
+    if (current.telegramRetryAfterMs) return 'rate_limit';
     if (current.name === 'AbortError' || current.code === 'ABORT_ERR' || current.code === 'ETIMEDOUT') return 'timeout';
     current = current.cause;
   }
@@ -461,10 +582,78 @@ function actorAliases(user = {}) {
   ].filter(Boolean);
 }
 
+/** Card copy with options Fisher–Yates shuffled by a CSPRNG and the answer index re-pointed. */
+function reshuffledMemoryCard(card) {
+  return reshuffleJoinCard(card);
+}
+
+/** SangMata rename/identity text counts only when a verified SangMata bot wrote the message. */
+function verifiedSangmataTarget(message = {}) {
+  if (!isSangMataBotUser(message.from)) return null;
+  const parsed = sangmataTargetFromText(messageText(message) || message.text || message.caption || '');
+  if (parsed) return parsed;
+  for (const entity of [...(message.entities || []), ...(message.caption_entities || [])]) {
+    if (entity?.type === 'text_mention' && entity.user?.id && !entity.user.is_bot && !SANGMATA_BOT_IDS.has(String(entity.user.id))) {
+      const targetId = String(entity.user.id);
+      const display = [entity.user.first_name, entity.user.last_name].filter(Boolean).join(' ') || entity.user.username || targetId;
+      return {
+        ...entity.user,
+        id: targetId,
+        kind: 'user',
+        source: 'sangmata',
+        sangmata: {
+          oldName: '',
+          newName: display,
+          field: 'reference',
+          evidence: `SangMata identity reference for user ${targetId}`
+        }
+      };
+    }
+    if (entity?.type === 'text_link' && typeof entity.url === 'string') {
+      const urlMatch = entity.url.match(/^tg:\/\/user\?id=(\d{5,})$/i);
+      if (urlMatch && !SANGMATA_BOT_IDS.has(urlMatch[1])) {
+        const targetId = urlMatch[1];
+        return {
+          id: targetId,
+          label: targetId,
+          kind: 'user',
+          source: 'sangmata',
+          sangmata: {
+            oldName: '',
+            newName: '',
+            field: 'reference',
+            evidence: `SangMata identity reference for user ${targetId}`
+          }
+        };
+      }
+    }
+  }
+  const rawText = [message.text, message.caption].filter(Boolean).join('\n');
+  const idMatch = rawText.match(/\b(?:History\s+for|User\s+ID|User|ID)\s*:?\s*\[?(\d{5,})\]?/i);
+  const ownId = String(message.from?.id || '');
+  if (idMatch && !SANGMATA_BOT_IDS.has(idMatch[1]) && idMatch[1] !== ownId) {
+    const targetId = idMatch[1];
+    return {
+      id: targetId,
+      label: targetId,
+      kind: 'user',
+      source: 'sangmata',
+      sangmata: {
+        oldName: '',
+        newName: '',
+        field: 'reference',
+        evidence: `SangMata identity reference for user ${targetId}`
+      }
+    };
+  }
+  return null;
+}
+
 function isSangMataBotUser(user = {}) {
   if (user.is_bot !== true) return false;
-  return String(user.id || '') === SANGMATA_BOT_ID
-    || String(user.username || '').toLowerCase() === SANGMATA_BOT_USERNAME;
+  const id = String(user.id || '');
+  const username = String(user.username || '').replace(/^@/, '').toLowerCase();
+  return SANGMATA_BOT_IDS.has(id) || SANGMATA_BOT_USERNAMES.has(username);
 }
 
 function eventAgeMs(event = {}) {
@@ -572,25 +761,97 @@ function plainUserLabel(user = {}) {
 }
 
 function sangmataTargetFromText(text = '') {
-  const match = String(text || '').match(/\bUser\s+(\d{5,})\s+changed\s+name\s+from\s+(.+?)\s+to\s+(.+?)(?:\.|$)/i);
-  if (!match) return null;
-  const [, id, oldName, newName] = match;
-  return {
-    id,
-    first_name: newName.trim(),
-    label: newName.trim(),
-    kind: 'user',
-    source: 'sangmata',
-    sangmata: {
-      oldName: oldName.trim(),
-      newName: newName.trim(),
-      evidence: `SangMata rename alert: ${oldName.trim()} -> ${newName.trim()}`
-    }
-  };
+  const source = String(text || '');
+  const nameMatch = source.match(/\bUser\s+\[?(\d{5,})\]?\s+(?:has\s+)?changed\s+(?:display\s+)?name\s+from\s+([^\r\n]+?)\s+to\s+([^\r\n]+?)(?=\r?\n|$)/i);
+  if (nameMatch) {
+    const [, id, rawOld, rawNew] = nameMatch;
+    const oldName = rawOld.trim();
+    const newName = rawNew.trim().replace(/\.$/, '').trim();
+    return {
+      id,
+      first_name: newName,
+      label: newName,
+      kind: 'user',
+      source: 'sangmata',
+      sangmata: {
+        oldName,
+        newName,
+        field: 'name',
+        evidence: `SangMata rename alert: ${oldName} -> ${newName}`
+      }
+    };
+  }
+  const usernameMatch = source.match(/\bUser\s+\[?(\d{5,})\]?\s+(?:has\s+)?changed\s+username\s+from\s+([^\r\n]+?)\s+to\s+([^\r\n]+?)(?=\r?\n|$)/i);
+  if (usernameMatch) {
+    const [, id, rawOld, rawNew] = usernameMatch;
+    const oldName = rawOld.trim();
+    const newName = rawNew.trim().replace(/\.$/, '').trim();
+    const stripped = newName.replace(/^@/, '');
+    const cleanUsername = (!/^(?:none|empty|\(empty\)|<none>)$/i.test(stripped) && /^[A-Za-z0-9_]{3,32}$/.test(stripped))
+      ? stripped
+      : '';
+    return {
+      id,
+      ...(cleanUsername ? { username: cleanUsername } : {}),
+      first_name: newName,
+      label: newName,
+      kind: 'user',
+      source: 'sangmata',
+      sangmata: {
+        oldName,
+        newName,
+        field: 'username',
+        evidence: `SangMata username alert: ${oldName} -> ${newName}`
+      }
+    };
+  }
+  const addRemoveMatch = source.match(/\bUser\s+\[?(\d{5,})\]?\s+(?:has\s+)?(added|removed)\s+username\s+([^\r\n]+?)(?=\r?\n|$)/i);
+  if (addRemoveMatch) {
+    const [, id, rawAction, rawVal] = addRemoveMatch;
+    const action = rawAction.toLowerCase();
+    const val = rawVal.trim().replace(/\.$/, '').trim();
+    const stripped = val.replace(/^@/, '');
+    const cleanUsername = action === 'added' && /^[A-Za-z0-9_]{3,32}$/.test(stripped) ? stripped : '';
+    return {
+      id,
+      ...(cleanUsername ? { username: cleanUsername } : {}),
+      first_name: action === 'added' ? val : id,
+      label: action === 'added' ? val : id,
+      kind: 'user',
+      source: 'sangmata',
+      sangmata: {
+        oldName: action === 'removed' ? val : '',
+        newName: action === 'added' ? val : '',
+        field: 'username',
+        evidence: `SangMata username ${action}: ${val}`
+      }
+    };
+  }
+  return null;
 }
 
 function sharingDenied(payload = {}) {
   return payload.consent_to_share === false || payload.privacy_opt_out === true;
+}
+
+// Local Telegram records have no platform field. An explicit non-Telegram
+// platform must never join the same numeric user ID across product boundaries.
+function eventPlatform(event = {}) {
+  const raw = event.platform ?? event.user?.platform ?? event.payload?.platform ?? event.payload?.source_platform ?? '';
+  const value = String(raw || '').trim().toLowerCase();
+  if (!value) return 'telegram';
+  if (value === 'telegram' || value === 'tg' || value.startsWith('telegram_')) return 'telegram';
+  return value;
+}
+
+function eventTargetId(event = {}) {
+  const value = event.payload?.target?.id ?? event.payload?.reviewed_target?.id ?? event.user?.id;
+  return value === undefined || value === null ? '' : String(value);
+}
+
+function eventOccurredMs(event = {}) {
+  const parsed = Date.parse(event.payload?.occurred_at || event.timestamp || '');
+  return Number.isFinite(parsed) ? parsed : NaN;
 }
 
 function hasEvidenceForDkg(eventType = '', payload = {}) {
@@ -624,6 +885,26 @@ function formatDmReportReply(event, decision = {}) {
   return `⚠️ DM scam report saved: ${alias}${role}. I added it to the admin review queue. Warn users not to trust unsolicited DMs; verify through official channels.`;
 }
 
+const PENDING_REVIEW_SCAN_TYPES = [
+  'risk_review_needed',
+  'risk_action_suppressed',
+  'report_review_needed',
+  'ban_requested_no_reply',
+  'ban_requested_no_rights',
+  'proactive_cross_group_warning',
+  'review_upheld',
+  'review_overturned',
+  'ban_executed',
+  'review_hidden',
+  'review_unhidden'
+];
+
+function eventsByTypes(store, types = []) {
+  if (typeof store?.eventsByTypes === 'function') return store.eventsByTypes(types);
+  const allowed = new Set(types);
+  return (store?.all?.() || []).filter((event) => allowed.has(event?.event_type));
+}
+
 export class TelegramShieldBot {
   constructor({ config, analyzer, dkg, store, llm = null }) {
     this.config = config;
@@ -643,9 +924,12 @@ export class TelegramShieldBot {
     this.groupCapabilityReadSeq = new Map(); // latest-read-wins guard
     this.lastObserverAdvisoryAt = new Map();
     this.observedUsers = new Map();
+    this.assessBuckets = new Map();
+    this.lastDkgIntel = new Map();
     this.chatAdmins = new Map();
     this.joinChallenges = new Map();
     this.joinChallengeTimers = new Map();
+    this.joinChallengeTokens = new Map();
     this.solvedJoinChallenges = new Map();
     this.reviewMessageEvents = new Map();
     this.lastPendingReviewsByChat = new Map(); // chatId -> displayed review groups for natural follow-up corrections
@@ -657,11 +941,31 @@ export class TelegramShieldBot {
     this.conversationHistory = new Map();
     this.lastBotReplyByThread = new Map();
     this.lastPendingReviewNoticeAt = new Map(); // chatId -> timestamp for throttled review notices
+    this.forwardedNoticeAt = new Map(); // bounded submitter notice throttle
+    this.forwardedCurationPromise = null;
+    this.nextForwardedCurationAt = Date.now() + FORWARDED_CURATION_LIMITS.kickFloorMs;
+    this.communityCheckCache = new Map(); // bounded chat+subject cache
+    this.communityCheckLastAt = new Map(); // bounded per-subject cooldown
+    this.communityEvidencePromise = null;
+    this.pollingProcessingWaitMs = 5000;
+    this.maxUpdateHandlerAttempts = Number(config.maxUpdateHandlerAttempts) || MAX_UPDATE_HANDLER_ATTEMPTS;
     this.skillService = null;
     this.seenChats = new Map();
     this.observedUserMessages = new Map();
+    this.campaignIntelCache = new Map();
+    this.swmBanSummaryCache = { value: null, expiresAt: 0 };
+    this.llmScamRateLimiter = createFallbackLlmRateLimiter({ maxPerMinute: this.config.llmScamReasoningRateLimitPerMin || 10 });
+    this.pendingAdminFollowups = createPendingFollowupStore({ ttlMs: 5 * 60 * 1000, maxEntries: 200 });
+    this.liveJoinCards = createLiveJoinCardProvider({
+      dkg: this.dkg,
+      store: this.store,
+      config: this.config,
+      staticFallback: MEMORY_CARD_CHALLENGES
+    });
     this.pollingFailureCount = 0;
     this.lastPollingErrorLogAt = 0;
+    this.pendingRestart = null;
+    this.startedAtMs = Date.now();
   }
 
   conversationThreadKey(message = {}) {
@@ -670,18 +974,29 @@ export class TelegramShieldBot {
     return `${chat}:${user}`;
   }
 
+  boundMapSet(map, key, value, maxSize = 2000) {
+    if (!map) return;
+    if (map.has(key)) map.delete(key);
+    while (map.size >= maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+    map.set(key, value);
+  }
+
   rememberConversationTurn(message = {}, role = 'user', text = '') {
     const value = String(text || '').replace(/\s+/g, ' ').trim();
     if (!value) return;
     const key = this.conversationThreadKey(message);
     const history = this.conversationHistory.get(key) || [];
     history.push({ role, text: value.slice(0, 500) });
-    this.conversationHistory.set(key, history.slice(-CONVERSATION_HISTORY_LIMIT));
+    this.boundMapSet(this.conversationHistory, key, history.slice(-CONVERSATION_HISTORY_LIMIT));
   }
 
   rememberSeenChat(chat = {}) {
     if (!chat?.id || !PUBLIC_CHAT_TYPES.has(chat.type || '')) return;
-    this.seenChats.set(String(chat.id), chat);
+    this.boundMapSet(this.seenChats, String(chat.id), chat);
   }
 
   rememberUserMessage(message = {}) {
@@ -690,7 +1005,7 @@ export class TelegramShieldBot {
     const key = `${message.chat.id}:${message.from.id}`;
     const ids = this.observedUserMessages.get(key) || [];
     ids.push(message.message_id);
-    this.observedUserMessages.set(key, [...new Set(ids)].slice(-100));
+    this.boundMapSet(this.observedUserMessages, key, [...new Set(ids)].slice(-100));
     const captureText = this.config.banContext !== false;
     const maxChars = this.config.banContextMaxTextChars || BAN_CONTEXT_LIMITS.maxTextChars;
     const hasMedia = Boolean(message.photo || message.document || message.video || message.animation
@@ -703,19 +1018,93 @@ export class TelegramShieldBot {
     });
   }
 
+  banContextSharingAllowed(chatId) {
+    return this.config.autoPromoteEvidence !== false
+      && this.config.dkgWrites !== false
+      && sharingConsentFor(chatId, { config: this.config, store: this.store });
+  }
+
   buildBanContext(chatId, userId, actionAtMs) {
     if (this.config.banContext === false) return emptyBanContext({ reason: 'context_disabled' });
     const maxMessages = this.config.banContextMaxMessages || BAN_CONTEXT_LIMITS.maxMessages;
     const maxAgeMs = (this.config.banContextMaxAgeMinutes || BAN_CONTEXT_LIMITS.maxAgeMs / 60000) * 60 * 1000;
     const actionAtSeconds = Math.floor(actionAtMs / 1000);
-    const messages = this.store.recentMessages?.(chatId, userId, {
+    const window = {
       before: actionAtSeconds,
       since: actionAtSeconds - Math.floor(maxAgeMs / 1000),
       limit: maxMessages
-    }) || [];
-    return analyzeBanContext(messages, {
-      limits: { ...BAN_CONTEXT_LIMITS, maxMessages, maxAgeMs, maxTextChars: this.config.banContextMaxTextChars || BAN_CONTEXT_LIMITS.maxTextChars }
+    };
+    // Cross-chat first: a banned user's posts in other watched groups are the
+    // strongest available campaign clue. The banning chat stays eligible; other
+    // chats that opted out of shared artifacts are removed inside the query.
+    const optOutSet = new Set([...(this.config.artifactOptOutChats || [])].map((value) => String(value)));
+    for (const seenChatId of this.seenChats.keys()) {
+      if (sharingConsentFor(seenChatId, { config: this.config, store: this.store }) === false) {
+        optOutSet.add(String(seenChatId));
+      }
+    }
+    const optOut = [...optOutSet];
+    const excluded = optOut.filter((id) => id !== String(chatId || ''));
+    const messages = this.store.recentMessagesAcrossChats?.(userId, { ...window, excludeChatIds: excluded }) || [];
+    const scoped = messages.length ? messages : (this.store.recentMessages?.(chatId, userId, window) || []);
+    const occurredAt = new Date(actionAtMs).toISOString();
+    return analyzeBanContext(scoped, {
+      limits: { ...BAN_CONTEXT_LIMITS, maxMessages, maxAgeMs, maxTextChars: this.config.banContextMaxTextChars || BAN_CONTEXT_LIMITS.maxTextChars },
+      history: this.priorHistoryFor(userId, { before: occurredAt, excludeChatIds: optOut }),
+      ownBotUsername: this.ownBotUsername() || this.config.telegramBotUsername || ''
     });
+  }
+
+  // Prior local enforcement for the same numeric ID. Usernames are reassignable
+  // and must never join two people. Promoted copies repeat their local original,
+  // corrections remove an action from the historical count, and a non-Telegram
+  // platform is excluded even when the numeric ID collides.
+  priorHistoryFor(userId, { before = '', excludeChatIds = [] } = {}) {
+    const empty = { prior_bans: 0, prior_findings: 0, chats: 0, overturned_bans: 0, last_prior_ban_at: '' };
+    const id = String(userId || '');
+    if (!/^\d+$/.test(id)) return empty;
+    const beforeMs = Date.parse(before || '');
+    const excluded = new Set((excludeChatIds || []).map((value) => String(value)));
+    const events = this.store.all();
+    const corrected = new Set();
+    for (const event of events) {
+      if (event.event_type === 'review_overturned' && event.payload?.target_event_id) {
+        corrected.add(String(event.payload.target_event_id));
+      }
+      if (event.event_type === 'appeal_resolved' && event.payload?.ban_event_id && event.payload?.decision === 'overturn') {
+        corrected.add(String(event.payload.ban_event_id));
+      }
+    }
+    const chats = new Set();
+    let priorBans = 0;
+    let priorFindings = 0;
+    let overturnedBans = 0;
+    let lastPriorBanAt = '';
+    for (const event of events) {
+      if (!['ban_executed', 'fraud_finding', 'scam_detection', 'risk_review_needed'].includes(event.event_type)) continue;
+      if (event.payload?.provenance === 'automatic_evidence_policy' || event.payload?.source_event_id) continue;
+      if (eventPlatform(event) !== 'telegram') continue;
+      if (eventTargetId(event) !== id) continue;
+      const occurredMs = eventOccurredMs(event);
+      if (Number.isFinite(beforeMs) && (!Number.isFinite(occurredMs) || occurredMs >= beforeMs)) continue;
+      if (event.payload?.retracted === true || corrected.has(String(event.id))) {
+        if (event.event_type === 'ban_executed') overturnedBans += 1;
+        continue;
+      }
+      if (event.event_type === 'ban_executed') {
+        const chatId = event.payload?.target_chat_id ?? event.chat?.id;
+        if (chatId !== undefined && chatId !== null && excluded.has(String(chatId))) continue;
+        priorBans += 1;
+        if (chatId !== undefined && chatId !== null) chats.add(String(chatId));
+        const stamp = event.payload?.occurred_at || event.timestamp || '';
+        if (stamp && (!lastPriorBanAt || stamp > lastPriorBanAt)) lastPriorBanAt = stamp;
+      } else {
+        const chatId = event.payload?.target_chat_id ?? event.chat?.id;
+        if (chatId !== undefined && chatId !== null && excluded.has(String(chatId))) continue;
+        priorFindings += 1;
+      }
+    }
+    return { prior_bans: priorBans, prior_findings: priorFindings, chats: chats.size, overturned_bans: overturnedBans, last_prior_ban_at: lastPriorBanAt };
   }
 
   async deleteKnownUserMessages(chatId, userId, extraMessageIds = [], effectPrefix = '') {
@@ -741,14 +1130,17 @@ export class TelegramShieldBot {
     return { attempted: ids.length, deleted, failed };
   }
 
-  async enforceConfirmedScam(chatId, target = {}, sourceMessageIds = [], effectPrefix = '', { joinProtection = false } = {}) {
+  async enforceConfirmedScam(chatId, target = {}, sourceMessageIds = [], effectPrefix = '', { joinProtection = false, autonomousEnforcement = false, deleteMessages = true } = {}) {
     if (!target?.id) return { banned: false, reason: 'missing_target_id', attempted: 0, deleted: 0, failed: 0 };
     if (target.is_bot === true || String(target.id) === String(await this.getBotId().catch(() => ''))) {
       return { banned: false, reason: 'protected_bot', attempted: 0, deleted: 0, failed: 0 };
     }
+    if (this.isBotOwner(target)) {
+      return { banned: false, reason: 'protected_owner', attempted: 0, deleted: 0, failed: 0 };
+    }
     let protectedAdmin;
     try {
-      protectedAdmin = await this.isTelegramChatAdmin(chatId, target.id, { throwOnFailure: true });
+      protectedAdmin = await this.isTelegramChatAdmin(chatId, target.id, { throwOnFailure: true, requireLiveLookup: autonomousEnforcement });
     } catch {
       return { banned: false, reason: 'admin_lookup_failed', attempted: 0, deleted: 0, failed: 0 };
     }
@@ -758,8 +1150,8 @@ export class TelegramShieldBot {
     if (!await this.hasBanRights(chatId)) {
       return { banned: false, reason: 'missing_ban_rights', attempted: 0, deleted: 0, failed: 0 };
     }
-    if (joinProtection && this.joinAutoRemovalPaused(chatId)) {
-      return { banned: false, reason: 'join_auto_removal_paused', attempted: 0, deleted: 0, failed: 0 };
+    if ((joinProtection || autonomousEnforcement) && this.joinAutoRemovalPaused(chatId)) {
+      return { banned: false, reason: joinProtection ? 'join_auto_removal_paused' : 'autonomous_enforcement_paused', attempted: 0, deleted: 0, failed: 0 };
     }
     if (effectPrefix) {
       await this.callEffect('banChatMember', { chat_id: chatId, user_id: target.id }, `${effectPrefix}:ban`);
@@ -767,7 +1159,9 @@ export class TelegramShieldBot {
       await this.ban(chatId, target.id);
     }
     this.store.incrementMetric?.('confirmed_scam_bans');
-    const deleted = await this.deleteKnownUserMessages(chatId, target.id, sourceMessageIds, effectPrefix);
+    const deleted = deleteMessages
+      ? await this.deleteKnownUserMessages(chatId, target.id, sourceMessageIds, effectPrefix)
+      : { attempted: 0, deleted: 0, failed: 0 };
     this.store.incrementMetric?.('message_delete_attempts', deleted.attempted);
     this.store.incrementMetric?.('messages_deleted', deleted.deleted);
     this.store.incrementMetric?.('message_delete_failures', deleted.failed);
@@ -780,534 +1174,75 @@ export class TelegramShieldBot {
       .join('\n');
   }
 
-  async call(method, payload, { signal, timeoutMs } = {}) {
-    const started = Date.now();
-    try {
-      const longPollTimeoutMs = method === 'getUpdates'
-        ? Math.max(0, Number(payload?.timeout) || 0) * 1000 + POLLING_RESPONSE_MARGIN_MS
-        : 0;
-      const configuredTimeoutMs = Number(timeoutMs ?? this.config.telegramTimeoutMs) || 30000;
-      const requestTimeoutMs = Math.max(configuredTimeoutMs, longPollTimeoutMs);
-      const result = await telegram(this.config.telegramToken, method, payload, requestTimeoutMs, signal);
-      this.store.incrementMetric?.('telegram_api_calls');
-      this.store.incrementMetric?.('telegram_api_latency_ms_total', Date.now() - started);
-      return result;
-    } catch (error) {
-      if (!signal?.aborted) this.store.incrementMetric?.('telegram_api_errors');
-      throw error;
-    }
-  }
-
-  async callEffect(method, payload, effectKey = '') {
-    if (isDestructiveTelegramMethod(method)) {
-      await this.assertGroupOperationAllowed(payload?.chat_id, method);
-    }
-    if ((this.currentUpdateId === null && !effectKey) || !this.store.beginEffect) return this.call(method, payload);
-    const stablePayload = canonicalJson(payload);
-    const semanticKey = effectKey || `${this.currentUpdateId}:${method}:${createHash('sha256').update(stablePayload).digest('hex')}`;
-    const key = `telegram:${this.botKey}:${semanticKey}`;
-    const canonicalPayload = JSON.parse(stablePayload);
-    const existing = this.store.beginEffect(key, method, canonicalPayload, { staleAction: 'uncertain' });
-    if (existing.completed) return existing.response;
-    if (existing.uncertain) throw new TelegramOutcomeUnknownError(`Telegram effect outcome remains unknown; refusing replay: ${method}`);
-    if (existing.inProgress) throw new Error(`Telegram effect already in progress: ${method}`);
-    let result;
-    try {
-      result = await this.call(method, payload);
-    } catch (error) {
-      if (method === 'editMessageText' && /message is not modified/i.test(error instanceof Error ? error.message : String(error))) {
-        result = { message_id: payload.message_id, chat: { id: payload.chat_id }, not_modified: true };
-      } else {
-        if (error?.telegramOutcomeUnknown) {
-          this.store.markEffectUncertain?.(key, error.message);
-          this.store.incrementMetric?.('telegram_effects_uncertain');
-        }
-        else this.store.failEffect(key, error instanceof Error ? error.message : String(error));
-        throw error;
-      }
-    }
-    try {
-      if (!this.store.completeEffect(key, result)) {
-        throw new Error('ledger transition failed');
-      }
-    } catch (error) {
-      try {
-        this.store.markEffectUncertain?.(key, `Telegram ${method} succeeded but ledger transition failed: ${error instanceof Error ? error.message : String(error)}`);
-        this.store.incrementMetric?.('telegram_effects_uncertain');
-      } catch {
-        // Preserve original ledger failure; replay remains blocked by running state if uncertainty cannot persist.
-      }
-      throw new Error(`Telegram effect completed but ledger commit failed for ${method}; refusing replay`, { cause: error });
-    }
-    return result;
-  }
-
-  async send(chatId, text, extra = {}) {
-    try {
-      const sent = await this.callEffect('sendMessage', { chat_id: chatId, text, ...extra });
-      this.rememberBotReply(chatId, sent, text, extra);
-      return sent;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (extra.reply_to_message_id && /message to be replied not found/i.test(message)) {
-        const { reply_to_message_id, ...fallbackExtra } = extra;
-        const sent = await this.callEffect('sendMessage', { chat_id: chatId, text, ...fallbackExtra });
-        this.rememberBotReply(chatId, sent, text, fallbackExtra);
-        return sent;
-      }
-      throw error;
-    }
-  }
-
-  rememberBotReply(chatId, sent = {}, text = '', extra = {}) {
-    if (!sent?.message_id) return;
-    const key = `${chatId}:${extra.reply_to_message_id || '*'}`;
-    this.lastBotReplyByThread.set(key, { chatId, messageId: sent.message_id, text: String(text || '').slice(0, 500), timestamp: Date.now() });
-    this.lastBotReplyByThread.set(`${chatId}:*`, { chatId, messageId: sent.message_id, text: String(text || '').slice(0, 500), timestamp: Date.now() });
-  }
-
-  async sendTyping(chatId) {
-    // Fire and forget — don't block on this
-    this.call('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
-  }
-
-  scheduleDelete(chatId, messageId, ttlSeconds = this.config.botMessageTtlSeconds || 60) {
-    if (!this.config.autoDeleteBotMessages || !messageId || Number(ttlSeconds) <= 0) return;
-    setTimeout(() => {
-      this.deleteMessage(chatId, messageId).catch(() => null);
-    }, Number(ttlSeconds) * 1000).unref?.();
-  }
-
-  async sendEphemeral(chatId, text, extra = {}, ttlSeconds = this.config.botMessageTtlSeconds || 60) {
-    const sent = await this.send(chatId, text, extra);
-    const isPrivate = extra.private === true || Number(chatId) > 0;
-    // Only auto-delete bot messages for /help and challenge flows during testing.
-    // Normal conversations and most commands should not auto-delete.
-    const shouldAutoDelete = extra.autoDelete === true;
-    if (!isPrivate && shouldAutoDelete) {
-      this.scheduleDelete(chatId, sent?.message_id, ttlSeconds);
-    }
-    return sent;
-  }
-
-  async sendCommandReply(chatId, text, extra = {}, ttlSeconds = this.config.botMessageTtlSeconds || 60) {
-    return this.sendEphemeral(chatId, text, extra, ttlSeconds);
-  }
-
-  async sendInteractiveReply(chatId, text, rows = [], extra = {}) {
-    return this.sendCommandReply(chatId, text, { ...extra, reply_markup: inlineKeyboard(rows) });
-  }
-
-  async cleanupMenuTrigger(message = {}) {
-    if (message.chat?.type === 'private' || !message.chat?.id || !message.message_id) return;
-    await this.deleteMessage(message.chat.id, message.message_id).catch(() => null);
-  }
-
-  commandResponseOptions(message = {}, extra = {}) {
-    const isPrivateChat = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
-    return { ...(isPrivateChat && message.message_id ? { reply_to_message_id: message.message_id } : {}), ...extra };
-  }
-
-  async sendCleanCommandReply(message = {}, text = '', extra = {}) {
-    const sent = await this.sendCommandReply(message.chat.id, text, this.commandResponseOptions(message, extra));
-    await this.cleanupMenuTrigger(message);
-    return sent;
-  }
-
-  async sendCleanInteractiveCommandReply(message = {}, text = '', rows = [], extra = {}) {
-    const sent = await this.sendInteractiveReply(message.chat.id, text, rows, this.commandResponseOptions(message, extra));
-    await this.cleanupMenuTrigger(message);
-    return sent;
-  }
-
-  async menuIntro(message = {}) {
-    if (this.llm && this.chatConversationalEnabled(message?.chat?.id)) {
-      const reply = await this.generalConversationReply({ ...message, text: message.text || 'Open the Tracabot protection menu.' }).catch(() => '');
-      if (reply && reply.length > 5) return reply;
-    }
-    return 'I’m here to help protect the group. Add TRACaBot as a group admin and keep it running: bans made with normal Telegram admin controls are logged automatically. Without admin rights I stay in quiet observer mode with partial coverage. Use /scan or /report for checks, and /ban or /mute only when you need the bot to act.';
-  }
-
-  async sendMenu(message = {}, extra = {}) {
-    const chatId = message.chat?.id;
-    const requester = message.from?.id || message.from?.username || '';
-    const text = await this.menuIntro(message);
-    const isPrivateChat = message.chat?.type === 'private' || Number(chatId) > 0;
-    const replyContext = isPrivateChat ? { reply_to_message_id: message.message_id } : {};
-    const sent = await this.sendInteractiveReply(chatId, text, this.dashboardKeyboard(requester), { ...replyContext, ...extra });
-    await this.cleanupMenuTrigger(message);
-    return sent;
-  }
-
-  async editInteractiveMessage(chatId, messageId, text, rows = [], extra = {}) {
-    return this.callEffect('editMessageText', {
-      chat_id: chatId,
-      message_id: messageId,
-      text,
-      ...extra,
-      reply_markup: inlineKeyboard(rows)
-    });
-  }
-
-  async answerCallback(callbackId, text = '', showAlert = false) {
-    if (!callbackId) return null;
-    return this.call('answerCallbackQuery', { callback_query_id: callbackId, text, show_alert: showAlert }).catch(() => null);
-  }
-
-  async sendPersistentCommandReply(chatId, text, extra = {}) {
-    return this.send(chatId, text, extra);
-  }
-
-  async ban(chatId, userId) {
-    return this.callEffect('banChatMember', { chat_id: chatId, user_id: userId });
-  }
-
-  async restrict(chatId, userId, untilDate = Math.floor(Date.now() / 1000) + 24 * 60 * 60) {
-    return this.callEffect('restrictChatMember', {
-      chat_id: chatId,
-      user_id: userId,
-      until_date: untilDate,
-      permissions: {
-        can_send_messages: false,
-        can_send_audios: false,
-        can_send_documents: false,
-        can_send_photos: false,
-        can_send_videos: false,
-        can_send_video_notes: false,
-        can_send_voice_notes: false,
-        can_send_polls: false,
-        can_send_other_messages: false,
-        can_add_web_page_previews: false,
-        can_change_info: false,
-        can_invite_users: false,
-        can_pin_messages: false,
-        can_manage_topics: false
-      }
-    });
-  }
-
-  async allowTextOnly(chatId, userId, untilDate = Math.floor(Date.now() / 1000) + 24 * 60 * 60) {
-    return this.callEffect('restrictChatMember', {
-      chat_id: chatId,
-      user_id: userId,
-      until_date: untilDate,
-      permissions: {
-        can_send_messages: true,
-        can_send_audios: false,
-        can_send_documents: false,
-        can_send_photos: false,
-        can_send_videos: false,
-        can_send_video_notes: false,
-        can_send_voice_notes: false,
-        can_send_polls: false,
-        can_send_other_messages: false,
-        can_add_web_page_previews: false,
-        can_change_info: false,
-        can_invite_users: false,
-        can_pin_messages: false,
-        can_manage_topics: false
-      }
-    });
-  }
-
-  async muteMember(chatId, userId, untilDate = Math.floor(Date.now() / 1000) + 24 * 60 * 60) {
-    return this.callEffect('restrictChatMember', {
-      chat_id: chatId,
-      user_id: userId,
-      until_date: untilDate,
-      use_independent_chat_permissions: true,
-      permissions: {
-        can_send_messages: false,
-        can_send_audios: false,
-        can_send_documents: false,
-        can_send_photos: false,
-        can_send_videos: false,
-        can_send_video_notes: false,
-        can_send_voice_notes: false,
-        can_send_polls: false,
-        can_send_other_messages: false,
-        can_add_web_page_previews: false,
-        can_change_info: false,
-        can_invite_users: false,
-        can_pin_messages: false,
-        can_manage_topics: false
-      }
-    });
-  }
-
-  async restoreMemberPermissions(chatId, userId) {
-    return this.callEffect('restrictChatMember', {
-      chat_id: chatId,
-      user_id: userId,
-      until_date: 0,
-      use_independent_chat_permissions: true,
-      permissions: {
-        can_send_messages: true,
-        can_send_audios: true,
-        can_send_documents: true,
-        can_send_photos: true,
-        can_send_videos: true,
-        can_send_video_notes: true,
-        can_send_voice_notes: true,
-        can_send_polls: true,
-        can_send_other_messages: true,
-        can_add_web_page_previews: true,
-        can_change_info: false,
-        can_invite_users: true,
-        can_pin_messages: false,
-        can_manage_topics: false
-      }
-    });
-  }
-
-  async groupAccessLink(chat = {}) {
-    if (chat.username) return `https://t.me/${String(chat.username).replace(/^@/, '')}`;
-    if (chat.invite_link) return chat.invite_link;
-    return '';
-  }
-
-  async getBotProfile({ force = false } = {}) {
-    if (this.botProfile && !force) return this.botProfile;
-    const me = await this.call('getMe', {});
-    if (!me?.id) throw new Error('Telegram getMe returned no bot id');
-    this.botId = me.id;
-    const actualUsername = normalizeBotUsername(me.username || 'tracethembot');
-    this.botUsernameCache = normalizeBotUsername(this.config.botUsername || '') || actualUsername;
-    this.botProfile = {
-      id: me.id,
-      username: actualUsername,
-      can_read_all_group_messages: typeof me.can_read_all_group_messages === 'boolean'
-        ? me.can_read_all_group_messages
-        : undefined,
-      can_join_groups: typeof me.can_join_groups === 'boolean' ? me.can_join_groups : undefined
-    };
-    return this.botProfile;
-  }
-
-  async botUsername() {
-    if (this.botUsernameCache) return this.botUsernameCache;
-    const profile = await this.getBotProfile();
-    return profile.username;
-  }
-
-  ownBotUsername() {
-    return this.botUsernameCache || normalizeBotUsername(this.config.botUsername || '');
-  }
 
   /**
-   * Single source of truth for per-group effective mode and rights. Uses the
-   * existing Telegram getChatMember/getMe calls; it is not a second admin list
-   * cache. Unknown or failed lookups resolve to degraded observer.
+   * Tracks a user for proactive scans. `context` is stored only when the target wrote it;
+   * otherwise any earlier target-authored context is kept, so a caller's words can never
+   * be re-assessed later as the target's.
    */
-  invalidateGroupCapabilityReads(chatId = '') {
-    const key = String(chatId || '');
-    if (!key) return 0;
-    const next = (this.groupCapabilityGeneration.get(key) || 0) + 1;
-    this.groupCapabilityGeneration.set(key, next);
-    this.groupCapabilityInflight.delete(key);
-    return next;
-  }
-
-  async getGroupCapabilities(chatId, { force = false } = {}) {
-    const key = String(chatId || '');
-    if (!key) {
-      return resolveGroupCapabilities({ chatId: key, error: 'missing_chat', source: 'none' });
-    }
-    const cached = this.groupCapabilities.get(key);
-    const generation = this.groupCapabilityGeneration.get(key) || 0;
-    if (!force && cached && Date.now() - cached.checkedAt < ADMIN_CACHE_TTL_MS) return cached;
-    const inflight = this.groupCapabilityInflight.get(key);
-    if (inflight && inflight.generation === generation) return inflight.promise;
-    const readSeq = (this.groupCapabilityReadSeq.get(key) || 0) + 1;
-    this.groupCapabilityReadSeq.set(key, readSeq);
-    const entry = { generation, readSeq };
-    entry.promise = (async () => {
-      try {
-        let profile = null;
-        let member = null;
-        let error = '';
-        try {
-          profile = await this.getBotProfile();
-        } catch (lookupError) {
-          error = lookupError instanceof Error ? lookupError.message : String(lookupError);
-        }
-        if (!error) {
-          try {
-            member = await this.call('getChatMember', { chat_id: chatId, user_id: profile.id });
-          } catch (lookupError) {
-            error = lookupError instanceof Error ? lookupError.message : String(lookupError);
-          }
-        }
-        const currentGeneration = this.groupCapabilityGeneration.get(key) || 0;
-        if (currentGeneration !== generation) {
-          // A my_chat_member update superseded this read. Return the event's
-          // current state; never overwrite it with the older lookup.
-          const current = this.groupCapabilities.get(key);
-          if (current) return current;
-          return resolveGroupCapabilities({ chatId: key, error: 'capability_read_superseded', source: 'stale' });
-        }
-        if ((this.groupCapabilityReadSeq.get(key) || 0) !== readSeq) {
-          // A newer live read started. Its result must win; do not authorize a
-          // destructive caller from this older completion.
-          return resolveGroupCapabilities({ chatId: key, error: 'capability_read_superseded', source: 'stale' });
-        }
-        const capabilities = resolveGroupCapabilities({
-          chatId: key,
-          member,
-          botProfile: profile,
-          error,
-          source: 'getChatMember'
-        });
-        this.groupCapabilities.set(key, capabilities);
-        return capabilities;
-      } finally {
-        if (this.groupCapabilityInflight.get(key) === entry) this.groupCapabilityInflight.delete(key);
-      }
-    })();
-    this.groupCapabilityInflight.set(key, entry);
-    return entry.promise;
-  }
-
-  setGroupCapabilitiesFromMember(chatId, member, { source = 'my_chat_member' } = {}) {
-    const key = String(chatId || '');
-    if (!key) return null;
-    const capabilities = resolveGroupCapabilities({
-      chatId: key,
-      member,
-      botProfile: this.botProfile,
-      source
-    });
-    // Invalidate any older in-flight getChatMember read before publishing the
-    // event state. This prevents a stale admin result from overwriting a
-    // demotion/removal.
-    this.invalidateGroupCapabilityReads(key);
-    this.groupCapabilities.set(key, capabilities);
-    if (!capabilities.canRunJoinChallenge) {
-      this.disableGroupOperations(key);
-    }
-    return capabilities;
-  }
-
-  disableGroupOperations(chatId = '') {
-    const prefix = `${String(chatId || '')}:`;
-    for (const key of [...this.joinChallenges.keys()]) {
-      if (!key.startsWith(prefix)) continue;
-      this.clearJoinChallengeTimer(key);
-      this.joinChallenges.delete(key);
-      this.solvedJoinChallenges.delete(key);
-    }
-  }
-
-  async assertGroupOperationAllowed(chatId, method = '') {
-    const key = String(chatId || '');
-    if (!key || Number(key) > 0) return null; // private chats are not group moderation scope
-    const capabilities = await this.getGroupCapabilities(key, { force: true });
-    if (!capabilities.botOperationsEnabled) {
-      throw new Error(`TRACaBot cannot ${method}: bot is not an active member of this group`);
-    }
-    if (method === 'deleteMessage' && !capabilities.canDeleteMessages) {
-      throw new Error('TRACaBot cannot deleteMessage: Telegram delete permission unavailable');
-    }
-    if (['banChatMember', 'restrictChatMember', 'unbanChatMember'].includes(method) && !capabilities.canRestrictMembers) {
-      throw new Error(`TRACaBot cannot ${method}: Telegram restrict/ban permission unavailable`);
-    }
-    return capabilities;
-  }
-
-  async unbanMember(chatId, userId, { effectKey = '', onlyIfBanned = true } = {}) {
-    await this.assertGroupOperationAllowed(chatId, 'unbanChatMember');
-    const payload = { chat_id: chatId, user_id: Number(userId) || userId };
-    if (onlyIfBanned) payload.only_if_banned = true;
-    return effectKey
-      ? this.callEffect('unbanChatMember', payload, effectKey)
-      : this.call('unbanChatMember', payload);
-  }
-
-  async deleteMessage(chatId, messageId) {
-    if (!messageId) return null;
-    return this.callEffect('deleteMessage', { chat_id: chatId, message_id: messageId });
-  }
-
-  async getBotId() {
-    if (this.botId) return this.botId;
-    const profile = await this.getBotProfile();
-    return profile.id;
-  }
-
-  async hasBanRights(chatId) {
-    return (await this.getGroupCapabilities(chatId, { force: true })).canRestrictMembers;
-  }
-
-  async hasRestrictRights(chatId) {
-    return this.hasBanRights(chatId);
-  }
-
-  async hasDeleteRights(chatId) {
-    return (await this.getGroupCapabilities(chatId, { force: true })).canDeleteMessages;
-  }
-
-  async dkgReachable() {
-    try {
-      await this.dkg.ensureContextGraph();
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async isTelegramChatAdmin(chatId, userId, { throwOnFailure = false, requireLiveLookup = false } = {}) {
-    if (!userId) return false;
-    if (!requireLiveLookup) {
-      const admins = await this.getChatAdmins(chatId);
-      if (admins.some((admin) => String(admin.id) === String(userId))) return true;
-    }
-    try {
-      const member = await this.call('getChatMember', { chat_id: chatId, user_id: userId });
-      return ['creator', 'administrator'].includes(member.status);
-    } catch (error) {
-      if (throwOnFailure) throw error;
-      return false;
-    }
-  }
-
-  async getChatAdmins(chatId) {
-    const key = String(chatId || '');
-    const cached = this.chatAdmins.get(key);
-    if (cached && Date.now() - cached.timestamp < ADMIN_CACHE_TTL_MS) return cached.admins;
-    try {
-      const members = await this.call('getChatAdministrators', { chat_id: chatId });
-      const admins = (members || []).map((member) => member.user).filter((user) => user?.id && user.is_bot !== true);
-      this.chatAdmins.set(key, { timestamp: Date.now(), admins });
-      return admins;
-    } catch {
-      return cached?.admins || [];
-    }
-  }
-
-  async adminIdentities(chatId) {
-    const discovered = await this.getChatAdmins(chatId);
-    return [
-      ...this.config.adminIds,
-      ...discovered.flatMap(adminIdentityValues)
-    ].map((value) => String(value).replace(/^@/, '').toLowerCase()).filter(Boolean);
-  }
-
-  rememberUser(chat, user, context = '') {
+  rememberUser(chat, user, context = '', { authoredByTarget = false } = {}) {
     if (user?.id && !user.label && user.is_bot !== true) {
       const key = `${chat.id}:${user.id}`;
       const existing = this.observedUsers.get(key);
+      const storedContext = authoredByTarget ? context : (existing?.context || '');
       const firstSeen = existing?.firstSeen || new Date().toISOString();
       const firstIdentity = existing?.firstIdentity || normalizedIdentity(user);
+      // Bounded: evict the oldest-inserted entries before adding a new user. Existing
+      // keys are updated in place so callers iterating the map never revisit them.
+      if (!existing) {
+        while (this.observedUsers.size >= OBSERVED_USERS_MAX) {
+          this.observedUsers.delete(this.observedUsers.keys().next().value);
+        }
+      }
       this.observedUsers.set(key, {
         chat,
         user,
         firstUser: existing?.firstUser || user,
         firstIdentity,
         firstSeen,
-        context,
+        context: storedContext,
         lastSeen: new Date().toISOString()
       });
     }
+  }
+
+  /** Drops observed users not seen for OBSERVED_USER_TTL_MS. */
+  pruneObservedUsers(now = Date.now()) {
+    for (const [key, entry] of this.observedUsers) {
+      if (now - Date.parse(entry.lastSeen || 0) > OBSERVED_USER_TTL_MS) this.observedUsers.delete(key);
+    }
+  }
+
+  /** Token bucket: true when a full DKG lookup is allowed for this key now. */
+  takeAssessToken(key, perMinute, now = Date.now()) {
+    const bucket = this.assessBuckets.get(key) || { tokens: perMinute, at: now };
+    bucket.tokens = Math.min(perMinute, bucket.tokens + ((now - bucket.at) / 60_000) * perMinute);
+    bucket.at = now;
+    const allowed = bucket.tokens >= 1;
+    if (allowed) bucket.tokens -= 1;
+    this.assessBuckets.delete(key);
+    while (this.assessBuckets.size >= OBSERVED_USERS_MAX) this.assessBuckets.delete(this.assessBuckets.keys().next().value);
+    this.assessBuckets.set(key, bucket);
+    return allowed;
+  }
+
+  /**
+   * DKG risk intel with a per-user and per-chat budget, so repeated or edited
+   * messages cannot force unbounded lookups against the operator's node.
+   */
+  async budgetedRiskIndicators(message, targetUser, query) {
+    const userKey = `${message.chat?.id || ''}:${targetUser?.id || targetUser?.username || ''}`;
+    const allowed = this.takeAssessToken(`user:${userKey}`, this.config.assessBudgetPerUserPerMinute || ASSESS_BUDGET_PER_USER_PER_MIN)
+      && this.takeAssessToken(`chat:${message.chat?.id || ''}`, this.config.assessBudgetPerChatPerMinute || ASSESS_BUDGET_PER_CHAT_PER_MIN);
+    if (!allowed) {
+      const cached = this.lastDkgIntel.get(userKey);
+      return cached ? { ...cached, evidence: [...(cached.evidence || [])] } : { ...EMPTY_DKG_INTEL, evidence: [] };
+    }
+    const intel = await this.dkg.queryRiskIndicators(query);
+    this.lastDkgIntel.delete(userKey);
+    while (this.lastDkgIntel.size >= OBSERVED_USERS_MAX) this.lastDkgIntel.delete(this.lastDkgIntel.keys().next().value);
+    this.lastDkgIntel.set(userKey, intel);
+    return { ...intel, evidence: [...(intel.evidence || [])] };
   }
 
   adminRenameCopycat(chat, user = {}, adminIds = []) {
@@ -1356,7 +1291,11 @@ export class TelegramShieldBot {
 
   targetFromMention(message) {
     const mentions = [...String(message.text || '').matchAll(/@([A-Za-z0-9_]{3,32})/g)].map((match) => match[1]);
-    const username = mentions.find((candidate) => !/^(tracabot|tracethembot)$/i.test(candidate));
+    const ownUsername = this.ownBotUsername().toLowerCase();
+    const username = mentions.find((candidate) => {
+      const lower = candidate.toLowerCase();
+      return !/^(tracabot|tracethembot)$/i.test(candidate) && (!ownUsername || lower !== ownUsername);
+    });
     if (!username) return null;
     const observed = this.observedUserForName(message.chat, username);
     if (observed) return observed;
@@ -1397,11 +1336,11 @@ export class TelegramShieldBot {
   }
 
   isConfiguredAdmin(user = {}) {
-    return this.config.adminIds.has(String(user.id).toLowerCase()) || this.config.adminIds.has(String(user.username || '').replace(/^@/, '').toLowerCase());
+    return Boolean(user.id) && this.config.adminIds.has(String(user.id));
   }
 
   isBotOwner(user = {}) {
-    return this.config.botOwnerIds?.has(String(user.id).toLowerCase()) || this.config.botOwnerIds?.has(String(user.username || '').replace(/^@/, '').toLowerCase());
+    return Boolean(user.id) && this.config.botOwnerIds?.has(String(user.id)) === true;
   }
 
   hasVerifiedMemoryAuthority(user = {}) {
@@ -1422,100 +1361,538 @@ export class TelegramShieldBot {
     };
   }
 
+  chatAutonomousCampaignState(chatId = '') {
+    const key = String(chatId || '');
+    const rawAllowlist = this.config.autonomousAutoBanChats;
+    const allowlist = rawAllowlist instanceof Set
+      ? [...rawAllowlist].map(String).filter(Boolean)
+      : Array.isArray(rawAllowlist)
+        ? rawAllowlist.map(String).filter(Boolean)
+        : [];
+    if (allowlist.length && key && !allowlist.includes(key)) {
+      return {
+        enabled: false,
+        source: 'not_in_allowlist',
+        explicit: null,
+        globalEnabled: this.config.autonomousCampaignAutoBan === true,
+        paused: key ? this.joinAutoRemovalPaused(chatId) : false
+      };
+    }
+    const latest = key
+      ? [...this.store.all()].reverse().find((event) => (
+        event.event_type === 'campaign_policy_setting_changed'
+        && String(event.chat?.id || '') === key
+        && event.payload?.campaign_policy_id === 'autonomous_scam_campaigns'
+      ))
+      : null;
+    const paused = key ? this.joinAutoRemovalPaused(chatId) : false;
+    const globalEnabled = this.config.autonomousCampaignAutoBan === true;
+    if (latest) {
+      const enabled = latest.payload?.enabled === true;
+      return {
+        enabled,
+        source: enabled ? 'chat_enabled' : 'chat_disabled',
+        explicit: enabled,
+        globalEnabled,
+        paused
+      };
+    }
+    return {
+      enabled: globalEnabled,
+      source: globalEnabled ? 'global_enabled' : 'off',
+      explicit: null,
+      globalEnabled,
+      paused
+    };
+  }
+
   chatCampaignPolicyEnabled(chatId, policyId) {
-    if (!chatId || !CAMPAIGN_POLICIES.some((policy) => policy.id === policyId)) return false;
-    const latest = [...this.store.all()].reverse().find((event) => event.event_type === 'campaign_policy_setting_changed'
-      && String(event.chat?.id || '') === String(chatId)
-      && event.payload?.campaign_policy_id === policyId);
-    return latest?.payload?.enabled === true;
+    if (!chatId || policyId !== 'autonomous_scam_campaigns') return false;
+    return this.chatAutonomousCampaignState(chatId).enabled;
   }
 
   activeCampaignPolicy(chatId, target) {
-    return CAMPAIGN_POLICIES.find((policy) => this.chatCampaignPolicyEnabled(chatId, policy.id)
-      && matchKnownCampaignFingerprint(target, policy.patterns));
+    if (!this.isAutonomousEnforcementEnabled(chatId)) return null;
+    const patterns = this.knownCampaignPatterns();
+    if (!patterns.length) return null;
+    return matchKnownCampaignFingerprint(target, patterns) ? CAMPAIGN_POLICIES[0] : null;
   }
 
-  campaignSettingsText(chatId) {
+  autonomousStateLabel(chatId) {
+    const state = this.chatAutonomousCampaignState(chatId);
+    if (state.paused && state.enabled) return '⏸️ paused by admin';
+    if (state.source === 'chat_enabled') return '✅ on (chat)';
+    if (state.source === 'global_enabled') return '✅ on (global)';
+    if (state.source === 'chat_disabled') return '⚪ off (chat)';
+    if (state.source === 'not_in_allowlist') return '⚪ off (allowlist)';
+    return '⚪ off (opt-in)';
+  }
+
+  banHistoryMemorySummary(swmSummary = null, chatId = '') {
+    const now = Date.now();
+    const allEvents = this.store.all();
+    const safeDomains = this.effectiveSafeDomains(chatId).hostnames;
+    const clusters = detectCampaignClusters({
+      events: allEvents,
+      observedMessages: typeof this.store.recentObservedMessages === 'function'
+        ? this.store.recentObservedMessages({ since: now - 7 * 24 * 60 * 60 * 1000, limit: 400 })
+        : [],
+      waveWindowMs: Number(this.chatCampaignWaveWindowHours(chatId) || 24) * 60 * 60 * 1000,
+      banHistoryWindowMs: 90 * 24 * 60 * 60 * 1000,
+      minWaveActors: Math.max(2, Number(this.chatCampaignMinWaveActors(chatId) || 2)),
+      safeDomains,
+      ownBotUsername: this.config.telegramBotUsername
+    });
+    const confirmed = clusters.filter((c) => c.status === 'confirmed_campaign');
+    const adminBans = allEvents.filter((e) => e.event_type === 'ban_executed' && e.payload?.admin_verified === true && !this.autoBanOverturned(e.id));
+    const upheld = allEvents.filter((e) => e.event_type === 'review_upheld' && !this.autoBanOverturned(e.id));
+    const learnedAliases = extractLearnedBanHistoryAliases(allEvents, {
+      now,
+      minActors: Math.max(2, Number(this.config.knownCampaignMinBanRoots || 2))
+    });
+    const countsByType = new Map();
+    for (const cluster of confirmed) {
+      const type = cluster.indicatorType || 'other';
+      countsByType.set(type, (countsByType.get(type) || 0) + 1);
+    }
+    return {
+      localAdminBanCount: adminBans.length,
+      localUpheldCount: upheld.length,
+      confirmedCampaignCount: confirmed.length,
+      learnedAliasCount: learnedAliases.length,
+      countsByType: Object.fromEntries(countsByType.entries()),
+      swm: swmSummary?.ok ? swmSummary : null
+    };
+  }
+
+  async cachedSwmBanSummary() {
+    if (!this.dkg || typeof this.dkg.querySwmBanCampaignSummary !== 'function') return null;
+    const now = Date.now();
+    if (this.swmBanSummaryCache?.value && now < this.swmBanSummaryCache.expiresAt) {
+      return this.swmBanSummaryCache.value;
+    }
+    try {
+      const summary = await this.dkg.querySwmBanCampaignSummary();
+      if (summary?.ok) {
+        this.swmBanSummaryCache = { value: summary, expiresAt: now + 120_000 };
+        return summary;
+      }
+    } catch {
+      // Fail open when rendering settings UI
+    }
+    return this.swmBanSummaryCache?.value || null;
+  }
+
+  campaignSettingsText(chatId, swmSummary = null) {
+    const policy = CAMPAIGN_POLICIES[0];
+    const state = this.chatAutonomousCampaignState(chatId);
+    const memory = this.banHistoryMemorySummary(swmSummary);
+    const typeBreakdown = [
+      memory.countsByType.domain ? `${memory.countsByType.domain} domain` : '',
+      memory.countsByType.wallet ? `${memory.countsByType.wallet} wallet` : '',
+      memory.countsByType.template ? `${memory.countsByType.template} template` : '',
+      memory.countsByType.tg_target || memory.countsByType.tg_target_ref
+        ? `${(memory.countsByType.tg_target || 0) + (memory.countsByType.tg_target_ref || 0)} t.me target`
+        : '',
+      memory.countsByType.ban_history_alias ? `${memory.countsByType.ban_history_alias} repeat-alias` : ''
+    ].filter(Boolean).join(', ') || 'warming from admin bans';
+    const swmLine = memory.swm
+      ? `SWM memory: ${memory.swm.banCount} shared ban(s), ${memory.swm.upheldCount} upheld review(s), ${memory.swm.distinctBannedActors} distinct banned account(s), ${memory.swm.repeatedAliasClusters} repeat-alias cluster(s)`
+      : 'SWM memory: queried live during spam checks';
     return [
-      'Live campaign policies',
+      '🛡️ Live campaign policies',
       '',
-      ...CAMPAIGN_POLICIES.map((policy) => `${policy.label}: ${this.chatCampaignPolicyEnabled(chatId, policy.id) ? 'added (on)' : 'not added (off)'}\n${policy.rule}`),
+      `${policy.label}: ${this.autonomousStateLabel(chatId)}`,
+      policy.rule,
       '',
-      `Global campaign enforcement: ${this.config.knownCampaignAutoBan === false ? 'disabled' : 'enabled'}.`,
-      'Explicit opt-in per chat. Only actual chat admins can add/remove policies. Enforcement also requires bot admin and ban permission.'
+      '🧬 Learned from SWM & admin ban history',
+      `Local memory: ${memory.localAdminBanCount} admin ban(s), ${memory.localUpheldCount} upheld review(s), ${memory.confirmedCampaignCount} confirmed campaign(s) (${typeBreakdown})`,
+      swmLine,
+      '',
+      `Global autonomous auto-ban default: ${state.globalEnabled ? 'enabled (per-chat override supported)' : 'off (opt-in per chat)'}.`,
+      `Auto-delete with ban: ${this.chatAutoDeleteEnabled(chatId) ? '✅ on' : '⚪ off'}.`,
+      'Only actual chat admins can change this chat policy. Enforcement also requires bot admin with Ban permission.'
     ].join('\n');
   }
 
   campaignSettingsKeyboard(requesterId, chatId) {
+    const state = this.chatAutonomousCampaignState(chatId);
     return [
-      ...CAMPAIGN_POLICIES.map((policy) => [button(`${this.chatCampaignPolicyEnabled(chatId, policy.id) ? 'Remove' : 'Add'} ${policy.label}`, callbackData('campaign-policy-set', requesterId, policy.id, this.chatCampaignPolicyEnabled(chatId, policy.id) ? 'off' : 'on'))]),
-      [button('Settings', callbackData('settings', requesterId))]
+      [button(`${state.enabled ? 'Disable' : 'Enable'} Autonomous Scam & Campaign Auto-Ban`, callbackData('campaign-policy-set', requesterId, 'auto_scam', state.enabled ? 'off' : 'on'))],
+      [button('🧬 View learned campaigns', callbackData('campaigns', requesterId))],
+      [button('⚙️ Settings', callbackData('settings', requesterId))]
     ];
   }
 
   chatJoinChallengeEnabled(chatId) {
     const key = String(chatId || '');
-    const latest = [...this.store.all()].reverse().find((event) => event.event_type === 'join_challenge_setting_changed' && String(event.chat?.id || '') === key);
+    const latest = [...eventsByTypes(this.store, ['join_challenge_setting_changed'])].reverse().find((event) => String(event.chat?.id || '') === key);
     if (latest) return latest.payload?.enabled === true;
     return Boolean(this.config.joinChallenge);
   }
 
   chatConversationalEnabled(chatId) {
     const key = String(chatId || '');
-    const latest = [...this.store.all()].reverse().find((event) => event.event_type === 'conversational_setting_changed' && String(event.chat?.id || '') === key);
+    const latest = [...eventsByTypes(this.store, ['conversational_setting_changed'])].reverse().find((event) => String(event.chat?.id || '') === key);
     if (latest) return latest.payload?.enabled !== false;
     return this.config.conversational !== false;
   }
 
   chatPendingReviewNotificationsEnabled(chatId) {
     const key = String(chatId || '');
-    const latest = [...this.store.all()].reverse().find((event) => event.event_type === 'pending_review_notification_setting_changed' && String(event.chat?.id || '') === key);
+    const latest = [...eventsByTypes(this.store, ['pending_review_notification_setting_changed'])].reverse().find((event) => String(event.chat?.id || '') === key);
     if (latest) return latest.payload?.enabled !== false;
     return this.config.pendingReviewNotifications !== false;
   }
 
   chatPendingReviewNotificationIntervalHours(chatId) {
     const key = String(chatId || '');
-    const latest = [...this.store.all()].reverse().find((event) => event.event_type === 'pending_review_notification_interval_changed' && String(event.chat?.id || '') === key);
+    const latest = [...eventsByTypes(this.store, ['pending_review_notification_interval_changed'])].reverse().find((event) => String(event.chat?.id || '') === key);
     const value = Number(latest?.payload?.interval_hours || this.config.pendingReviewNotificationIntervalHours || 12);
     return Number.isFinite(value) && value >= 1 && value <= 168 ? value : 12;
   }
 
   chatPolicyProfile(chatId) {
     const key = String(chatId || '');
-    const latest = [...this.store.all()].reverse().find((event) => event.event_type === 'policy_profile_changed' && String(event.chat?.id || '') === key);
+    const latest = [...eventsByTypes(this.store, ['policy_profile_changed'])].reverse().find((event) => String(event.chat?.id || '') === key);
     const configured = String(latest?.payload?.profile || this.config.policyId || 'balanced').toLowerCase();
     if (configured.includes('strict')) return 'strict';
     if (configured.includes('monitor')) return 'monitor';
     return 'balanced';
   }
 
-  chatPolicy(chatId) {
-    const profile = this.chatPolicyProfile(chatId);
-    if (profile === 'strict') {
+  chatRuntimeSetting(chatId = '', key = '', fallback = undefined) {
+    const targetChat = String(chatId || '');
+    if (!targetChat || !key) return fallback;
+    const latest = [...eventsByTypes(this.store, ['chat_setting_changed'])].reverse().find((event) => (
+      sameChat(event.chat?.id || event.payload?.target_chat_id, targetChat)
+      && event.payload?.key === key
+    ));
+    if (!latest || latest.payload?.reset === true || latest.payload?.value === undefined) return fallback;
+    return latest.payload.value;
+  }
+
+  globalRuntimeSetting(key = '', fallback = undefined) {
+    if (!key) return fallback;
+    const latest = [...eventsByTypes(this.store, ['global_setting_changed'])].reverse().find((event) => event.payload?.key === key);
+    if (!latest || latest.payload?.reset === true || latest.payload?.value === undefined) return fallback;
+    return latest.payload.value;
+  }
+
+  chatAutoDeleteEnabled(chatId) {
+    return Boolean(this.chatRuntimeSetting(chatId, 'auto_delete', this.config.autonomousAutoDelete !== false && this.config.autoDelete !== false));
+  }
+
+  chatKnownCampaignAutoBanEnabled(chatId) {
+    return Boolean(this.chatRuntimeSetting(chatId, 'known_campaign_auto_ban', this.config.knownCampaignAutoBan !== false));
+  }
+
+  chatJoinChallengeMode(chatId) {
+    const mode = String(this.chatRuntimeSetting(chatId, 'join_challenge_mode', this.config.joinChallengeMode || 'memory-card')).toLowerCase();
+    return ['memory-card', 'qa', 'ual'].includes(mode) ? mode : 'memory-card';
+  }
+
+  chatJoinChallengeAction(chatId) {
+    const action = String(this.chatRuntimeSetting(chatId, 'join_challenge_action', this.config.joinChallengeAction || 'kick')).toLowerCase();
+    return ['kick', 'ban', 'mute'].includes(action) ? action : 'kick';
+  }
+
+  chatJoinChallengeTtlSeconds(chatId) {
+    const override = this.chatRuntimeSetting(chatId, 'join_challenge_ttl_seconds', null);
+    if (override == null) return this.config.joinChallengeTtlSeconds ?? 60;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 15 && v <= 900 ? Math.round(v) : (this.config.joinChallengeTtlSeconds ?? 60);
+  }
+
+  chatJoinChallengeMaxAttempts(chatId) {
+    const override = this.chatRuntimeSetting(chatId, 'join_challenge_max_attempts', null);
+    if (override == null) return this.config.joinChallengeMaxAttempts ?? 3;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 1 && v <= 20 ? Math.round(v) : (this.config.joinChallengeMaxAttempts ?? 3);
+  }
+
+  chatLlmScamReasoningEnabled(chatId) {
+    return Boolean(this.chatRuntimeSetting(chatId, 'llm_scam_reasoning', this.config.llmScamReasoning === true));
+  }
+
+  chatLlmScamReasoningMinConfidence(chatId) {
+    const override = this.chatRuntimeSetting(chatId, 'llm_scam_reasoning_min_confidence', null);
+    if (override == null) return this.config.llmScamReasoningMinConfidence ?? 85;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 70 && v <= 100 ? Math.round(v) : (this.config.llmScamReasoningMinConfidence ?? 85);
+  }
+
+  chatCampaignMinWaveActors(chatId) {
+    const override = this.chatRuntimeSetting(chatId, 'campaign_min_wave_actors', null);
+    if (override == null) return this.config.campaignMinWaveActors ?? 2;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 2 && v <= 10 ? Math.round(v) : (this.config.campaignMinWaveActors ?? 2);
+  }
+
+  chatCampaignWaveWindowHours(chatId) {
+    const override = this.chatRuntimeSetting(chatId, 'campaign_wave_window_hours', null);
+    if (override == null) return this.config.campaignWaveWindowHours ?? 24;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 1 && v <= 168 ? Math.round(v) : (this.config.campaignWaveWindowHours ?? 24);
+  }
+
+  chatProactiveAlertCrossGroupEnabled(chatId) {
+    return Boolean(this.chatRuntimeSetting(chatId, 'proactive_alert_cross_group', this.config.proactiveAlertCrossGroup !== false));
+  }
+
+  chatObserverAdvisoriesEnabled(chatId) {
+    return Boolean(this.chatRuntimeSetting(chatId, 'observer_advisories', this.config.observerAdvisories === true));
+  }
+
+  chatAutoDeleteBotMessagesEnabled(chatId) {
+    return Boolean(this.chatRuntimeSetting(chatId, 'auto_delete_bot_messages', this.config.autoDeleteBotMessages !== false));
+  }
+
+  chatBotMessageTtlSeconds(chatId) {
+    const override = this.chatRuntimeSetting(chatId, 'bot_message_ttl_seconds', null);
+    if (override == null) return this.config.botMessageTtlSeconds ?? 60;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 5 && v <= 86400 ? Math.round(v) : (this.config.botMessageTtlSeconds ?? 60);
+  }
+
+  chatDailySafeTipIntervalHours(chatId) {
+    const override = this.chatRuntimeSetting(chatId, 'daily_safe_tip_interval_hours', null);
+    if (override == null) return this.config.dailySafeTipIntervalHours ?? 0;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 0 && v <= 168 ? Math.round(v) : (this.config.dailySafeTipIntervalHours ?? 0);
+  }
+
+  chatConversationRateLimitSeconds(chatId) {
+    const override = this.chatRuntimeSetting(chatId, 'conversation_rate_limit_seconds', null);
+    if (override == null) return this.config.conversationRateLimitSeconds ?? 8;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 0 && v <= 300 ? Math.round(v) : (this.config.conversationRateLimitSeconds ?? 8);
+  }
+
+  chatConversationMaxChars(chatId) {
+    const override = this.chatRuntimeSetting(chatId, 'conversation_max_chars', null);
+    if (override == null) return this.config.conversationMaxChars ?? 700;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 160 && v <= 2000 ? Math.round(v) : (this.config.conversationMaxChars ?? 700);
+  }
+
+  chatJoinAutoRemoveEnabled(chatId) {
+    const key = String(chatId || '');
+    const allowedChats = (this.config.joinAutoRemoveChats || []).map(String);
+    if (allowedChats.length && key && !allowedChats.includes(key)) return false;
+    return Boolean(this.chatRuntimeSetting(chatId, 'join_auto_remove', this.config.joinAutoRemove === true));
+  }
+
+  effectiveProactiveScanMinutes() {
+    const override = this.globalRuntimeSetting('proactive_scan_minutes', null);
+    if (override == null) return this.config.proactiveScanMinutes ?? 30;
+    const v = Number(override);
+    return Number.isFinite(v) && v >= 5 && v <= 1440 ? Math.round(v) : (this.config.proactiveScanMinutes ?? 30);
+  }
+
+  effectiveSafeDomains(chatId = '') {
+    return computeEffectiveSafeDomains(eventsByTypes(this.store, SAFE_DOMAIN_EVENT_TYPES), {
+      chatId,
+      configSafeDomains: this.config.campaignSafeDomains || []
+    });
+  }
+
+  effectiveCampaignPatterns(chatId = '') {
+    return computeEffectiveCampaignPatterns(eventsByTypes(this.store, CAMPAIGN_PATTERN_EVENT_TYPES), {
+      chatId,
+      configPatterns: this.config.knownCampaignPatterns || []
+    });
+  }
+
+  currentChatSettingsState(chatId = '') {
+    const policy = this.chatPolicy(chatId);
+    return {
+      join_challenge: this.chatJoinChallengeEnabled(chatId),
+      autonomous_scam_campaigns: this.chatAutonomousCampaignState(chatId).enabled,
+      policy_profile: this.chatPolicyProfile(chatId),
+      conversational: this.chatConversationalEnabled(chatId),
+      pending_review_notifications: this.chatPendingReviewNotificationsEnabled(chatId),
+      pending_review_interval_hours: this.chatPendingReviewNotificationIntervalHours(chatId),
+      autonomous_enforcement_paused: this.joinAutoRemovalPaused(chatId),
+      auto_delete: this.chatAutoDeleteEnabled(chatId),
+      known_campaign_auto_ban: this.chatKnownCampaignAutoBanEnabled(chatId),
+      join_challenge_mode: this.chatJoinChallengeMode(chatId),
+      join_challenge_action: this.chatJoinChallengeAction(chatId),
+      join_challenge_ttl_seconds: this.chatJoinChallengeTtlSeconds(chatId),
+      join_challenge_max_attempts: this.chatJoinChallengeMaxAttempts(chatId),
+      warn_threshold: policy.warnThreshold,
+      restrict_threshold: policy.restrictThreshold,
+      ban_threshold: policy.banThreshold,
+      campaign_auto_ban_min_confidence: policy.campaignAutoBanMinConfidence,
+      campaign_min_wave_actors: this.chatCampaignMinWaveActors(chatId),
+      campaign_wave_window_hours: this.chatCampaignWaveWindowHours(chatId),
+      llm_scam_reasoning: this.chatLlmScamReasoningEnabled(chatId),
+      llm_scam_reasoning_min_confidence: this.chatLlmScamReasoningMinConfidence(chatId),
+      proactive_alert_cross_group: this.chatProactiveAlertCrossGroupEnabled(chatId),
+      observer_advisories: this.chatObserverAdvisoriesEnabled(chatId),
+      auto_delete_bot_messages: this.chatAutoDeleteBotMessagesEnabled(chatId),
+      bot_message_ttl_seconds: this.chatBotMessageTtlSeconds(chatId),
+      daily_safe_tip_interval_hours: this.chatDailySafeTipIntervalHours(chatId),
+      conversation_rate_limit_seconds: this.chatConversationRateLimitSeconds(chatId),
+      conversation_max_chars: this.chatConversationMaxChars(chatId),
+      join_auto_remove: this.chatJoinAutoRemoveEnabled(chatId),
+      share_consent: this.store.getCommunityShareConsent?.(chatId) === true,
+      proactive_scan_minutes: this.effectiveProactiveScanMinutes()
+    };
+  }
+
+  async applySingleAdminSettingChange(message = {}, actor = {}, change = {}) {
+    const chat = message.chat || {};
+    if (change.setting === 'autonomous_enforcement_paused') {
+      return this.setJoinAutoRemovalPaused(chat, change.value === true, actor, 'ai_admin_agent');
+    }
+    if (change.setting === 'share_consent') {
+      const chatId = String(chat.id || '');
+      this.store.setCommunityShareConsent?.({ chatId, consent: change.value === true, updatedBy: String(actor.id || actor.username || ''), now: Date.now() });
+      return this.record(change.eventType, message, {
+        ...change.payload,
+        target_chat_id: chatId,
+        moderator: actor,
+        source: 'ai_admin_agent',
+        local_only: true,
+        evidence: [`admin changed ${change.label} via AI co-admin to ${change.value}`]
+      }, { writeDkg: false });
+    }
+    return this.record(change.eventType, message, {
+      ...change.payload,
+      moderator: actor,
+      source: 'ai_admin_agent',
+      local_only: true,
+      evidence: [`admin changed ${change.label} via AI co-admin to ${change.reset ? 'default' : change.value}`]
+    }, { writeDkg: false });
+  }
+
+  async executeCoAdminHistoryQuery(params = {}, chatId = '', trusted = false) {
+    const topic = normalizeHistoryTopic(params?.topic || 'overview');
+    if (!trusted && ['bans', 'mutes', 'reviews', 'user', 'overview', 'appeals', 'banned_words', 'safe_domains', 'campaign_patterns'].includes(topic)) {
+      return { topic, chatId: String(chatId || ''), restricted: true };
+    }
+    if (topic === 'banned_words') {
+      return { topic: 'banned_words', chatId: String(chatId || ''), rules: this.effectiveBannedWords(chatId) };
+    }
+    if (topic === 'safe_domains') {
+      return { topic: 'safe_domains', chatId: String(chatId || ''), rules: this.effectiveSafeDomains(chatId) };
+    }
+    if (topic === 'campaign_patterns') {
+      return { topic: 'campaign_patterns', chatId: String(chatId || ''), rules: this.effectiveCampaignPatterns(chatId) };
+    }
+    if (topic === 'appeals') {
+      if (PUBLIC_CHAT_TYPES.has(String(chatId)) || Number(chatId) < 0) {
+        return {
+          topic: 'appeals',
+          chatId: String(chatId || ''),
+          items: [],
+          summaryText: 'Private appeal details are not posted in group chats. Open a private chat with this bot to view or resolve pending appeals.'
+        };
+      }
+    }
+    const allEvents = this.store.all();
+    if (topic === 'bans') {
+      return queryBanHistory(allEvents, {
+        chatId,
+        days: params.days ?? null,
+        targetQuery: params.target || '',
+        filter: params.filter || 'all',
+        limit: 15
+      });
+    }
+    if (topic === 'mutes') {
+      return queryMuteHistory(allEvents, {
+        chatId,
+        days: params.days ?? null,
+        targetQuery: params.target || '',
+        activeOnly: params.filter === 'active',
+        limit: 15
+      });
+    }
+    if (topic === 'reviews') {
+      return queryPendingReviewHistory(allEvents, { chatId, limit: 12 });
+    }
+    if (topic === 'user') {
+      return queryUserModerationHistory(allEvents, {
+        chatId,
+        targetQuery: params.target || '',
+        limit: 15
+      });
+    }
+    if (topic === 'settings') {
       return {
-        profile,
-        warnThreshold: Math.max(40, this.config.warnThreshold - 10),
-        restrictThreshold: Math.max(60, this.config.restrictThreshold - 5),
-        actionThreshold: Math.max(70, this.config.actionThreshold - 5),
-        banThreshold: Math.max(75, this.config.banThreshold - 5)
+        topic: 'settings',
+        chatId: String(chatId || ''),
+        chatTitle: this.seenChats.get(String(chatId || ''))?.title || '',
+        settings: this.currentChatSettingsState(chatId),
+        autonomousState: this.autonomousStateLabel(chatId)
       };
     }
-    if (profile === 'monitor') {
+    if (topic === 'campaigns') {
+      const swm = await this.cachedSwmBanSummary().catch(() => null);
       return {
-        profile,
-        warnThreshold: Math.min(90, this.config.warnThreshold + 15),
-        restrictThreshold: Math.min(95, this.config.restrictThreshold + 15),
-        actionThreshold: Math.min(98, this.config.actionThreshold + 10),
-        banThreshold: Math.min(99, this.config.banThreshold + 10)
+        topic: 'campaigns',
+        chatId: String(chatId || ''),
+        memory: this.banHistoryMemorySummary(swm, chatId)
       };
     }
     return {
+      topic: 'overview',
+      ...buildCoAdminContextPacket({
+        events: allEvents,
+        chatId,
+        chatTitle: this.seenChats.get(String(chatId || ''))?.title || '',
+        isAdmin: Boolean(trusted),
+        settings: this.currentChatSettingsState(chatId)
+      })
+    };
+  }
+
+  chatPolicy(chatId) {
+    const profile = this.chatPolicyProfile(chatId);
+    const campaignMin = Number(this.config.campaignAutoBanMinConfidence || 85);
+    let warnThreshold = this.config.warnThreshold;
+    let restrictThreshold = this.config.restrictThreshold;
+    let actionThreshold = this.config.actionThreshold;
+    let banThreshold = this.config.banThreshold;
+    let campaignAutoBanMinConfidence = campaignMin;
+    if (profile === 'strict') {
+      warnThreshold = Math.max(40, this.config.warnThreshold - 10);
+      restrictThreshold = Math.max(60, this.config.restrictThreshold - 5);
+      actionThreshold = Math.max(70, this.config.actionThreshold - 5);
+      banThreshold = Math.max(75, this.config.banThreshold - 5);
+      campaignAutoBanMinConfidence = Math.max(75, campaignMin - 5);
+    } else if (profile === 'monitor') {
+      warnThreshold = Math.min(90, this.config.warnThreshold + 15);
+      restrictThreshold = Math.min(95, this.config.restrictThreshold + 15);
+      actionThreshold = Math.min(98, this.config.actionThreshold + 10);
+      banThreshold = Math.min(99, this.config.banThreshold + 10);
+      campaignAutoBanMinConfidence = Math.min(98, campaignMin + 10);
+    }
+    const warnOverride = this.chatRuntimeSetting(chatId, 'warn_threshold', null);
+    const restrictOverride = this.chatRuntimeSetting(chatId, 'restrict_threshold', null);
+    const banOverride = this.chatRuntimeSetting(chatId, 'ban_threshold', null);
+    const campOverride = this.chatRuntimeSetting(chatId, 'campaign_auto_ban_min_confidence', null);
+    if (warnOverride != null && Number.isFinite(Number(warnOverride))) warnThreshold = Number(warnOverride);
+    if (restrictOverride != null && Number.isFinite(Number(restrictOverride))) restrictThreshold = Number(restrictOverride);
+    if (banOverride != null && Number.isFinite(Number(banOverride))) {
+      banThreshold = Number(banOverride);
+      actionThreshold = banThreshold;
+    }
+    if (campOverride != null && Number.isFinite(Number(campOverride))) campaignAutoBanMinConfidence = Number(campOverride);
+    if (warnOverride != null || restrictOverride != null || banOverride != null) {
+      restrictThreshold = Math.max(warnThreshold, restrictThreshold);
+      banThreshold = Math.max(restrictThreshold, banThreshold);
+      actionThreshold = Math.max(restrictThreshold, actionThreshold);
+    }
+    return {
       profile,
-      warnThreshold: this.config.warnThreshold,
-      restrictThreshold: this.config.restrictThreshold,
-      actionThreshold: this.config.actionThreshold,
-      banThreshold: this.config.banThreshold
+      warnThreshold,
+      restrictThreshold,
+      actionThreshold,
+      banThreshold,
+      campaignAutoBanMinConfidence
     };
   }
 
@@ -1543,9 +1920,10 @@ export class TelegramShieldBot {
     }
   }
 
-  async isTrustedModerator(message) {
+  async isTrustedModerator(message, { requireLiveLookup = false } = {}) {
     const user = actorFromMessage(message);
-    return this.isConfiguredAdmin(user) || await this.isTelegramChatAdmin(message.chat.id, user.id);
+    if (this.isConfiguredAdmin(user)) return true;
+    return this.isTelegramChatAdmin(message.chat.id, user.id, { requireLiveLookup });
   }
 
   isPrivateOwnerMessage(message) {
@@ -1554,7 +1932,7 @@ export class TelegramShieldBot {
 
   async rejectNonOwnerPrivateReport(message) {
     if (message.chat?.type !== 'private' || this.isPrivateOwnerMessage(message)) return false;
-    await this.send(message.chat.id, '⚠️ Private reports are restricted to bot owner. Use /report in the group, or ask group admins to review.', { reply_to_message_id: message.message_id, private: true });
+    await this.send(message.chat.id, '⚠️ Private /report and /scan are restricted to the bot operator. To report a suspicious DM, forward that DM to this private chat; it gets a private assessment and a provisional queue entry, not an automatic ban.', { reply_to_message_id: message.message_id, private: true });
     return true;
   }
 
@@ -1567,21 +1945,31 @@ export class TelegramShieldBot {
     const reply = message.reply_to_message;
     const mentioned = this.targetFromMention(message);
     const telegramIdTarget = this.targetFromTelegramId(argText);
-    const sangmataTarget = sangmataTargetFromText(reply?.text || '') || sangmataTargetFromText(argText);
+    const sangmataTarget = (reply ? verifiedSangmataTarget(reply) : null) || sangmataTargetFromText(argText);
     const walletTarget = this.targetFromWallet(argText || reply?.text || '');
     const plainTarget = this.targetFromPlainArgument(argText);
     const replyTarget = reply ? actorFromMessage(reply) : null;
-    const target = ['watch', 'unwatch'].includes(command)
-      ? mentioned || telegramIdTarget || sangmataTarget || replyTarget || walletTarget || plainTarget || actorFromMessage(message)
-      : mentioned || telegramIdTarget || walletTarget || sangmataTarget || plainTarget || replyTarget || actorFromMessage(message);
+    const target = ['ban', 'mute'].includes(command)
+      ? mentioned || telegramIdTarget || sangmataTarget || replyTarget || plainTarget || walletTarget || { id: '', label: 'that target', kind: 'user' }
+      : ['watch', 'unwatch'].includes(command)
+        ? mentioned || telegramIdTarget || sangmataTarget || replyTarget || walletTarget || plainTarget || actorFromMessage(message)
+        : mentioned || telegramIdTarget || walletTarget || sangmataTarget || plainTarget || replyTarget || actorFromMessage(message);
     const text = boundedText([argText, reply?.text || ''].filter(Boolean).join('\n') || message.text || '');
-    return { target, text, reply, sangmataTarget, telegramIdTarget };
+    // Only words the target actually wrote may count as evidence about them: the
+    // replied-to message's own text/caption, and only when the reply author is the target.
+    const targetWroteReply = Boolean(reply && replyTarget && target && actorKey(replyTarget) && actorKey(replyTarget) === actorKey(target));
+    // A wallet target is the subject itself: its own address is the evidence, not words
+    // put in someone's mouth.
+    const targetAuthoredText = targetWroteReply
+      ? messageText(reply)
+      : (target?.kind === 'wallet' && target === walletTarget ? String(target.id) : '');
+    return { target, text, reply, sangmataTarget, telegramIdTarget, targetAuthoredText };
   }
 
   commandReason(message, command, fallback = 'admin action') {
     const argText = this.commandText(message, command);
     const reason = argText.replace(/^@?\w{3,32}\s*/, '').trim();
-    const sangmata = sangmataTargetFromText(message.reply_to_message?.text || '') || sangmataTargetFromText(argText);
+    const sangmata = (message.reply_to_message ? verifiedSangmataTarget(message.reply_to_message) : null) || sangmataTargetFromText(argText);
     return reason || sangmata?.sangmata?.evidence || fallback;
   }
 
@@ -1622,7 +2010,7 @@ export class TelegramShieldBot {
       ? await this.sendInteractiveReply(message.chat.id, text, reviewButtons, { reply_to_message_id: message.message_id })
       : await this.send(message.chat.id, text, { reply_to_message_id: message.message_id });
     if (sent?.message_id && event?.id) {
-      this.reviewMessageEvents.set(`${message.chat.id}:${sent.message_id}`, event.id);
+      this.boundMapSet(this.reviewMessageEvents, `${message.chat.id}:${sent.message_id}`, event.id);
     }
     for (const adminId of this.config.adminIds) {
       try {
@@ -1654,7 +2042,7 @@ export class TelegramShieldBot {
       'Add TRACaBot to the group as an admin and keep it running. When any admin bans a member with normal Telegram controls, TRACaBot records the live ban, the admin actor when Telegram provides it, the target, and the time. No /ban command is required.',
       'Effective mode is detected per group from live Telegram membership rights, never from configuration. Admin protection can observe live chat_member bans and use permitted enforcement. Observer mode is partial: it can review actual join service messages and visible messages, but it cannot ban, restrict, delete, unban, challenge, or guarantee a comprehensive ban/join feed.',
       'Telegram does not give bots access to Recent Actions, admin logs, or bans that happened before installation. Unstated ban reasons are labeled “reason not provided”. A recorded ban is enforcement evidence, not proof of a scam.',
-      'When available, TRACaBot also attaches up to 8 recently observed messages from the same user in the same chat (default 60 minutes). They are labeled “recent pre-ban context; causal link unverified” and are never treated as the ban reason or proof of guilt.',
+      'When available, TRACaBot also attaches up to 20 recently observed messages from the same numeric Telegram user across permitted watched chats (default 24 hours; configurable up to 50 messages and seven days). Opted-out chats are excluded. They are labeled “recent pre-ban context; causal link unverified” and are never treated as the ban reason or proof of guilt.',
       '',
       'Silent join protection',
       '',
@@ -1664,12 +2052,17 @@ export class TelegramShieldBot {
       '',
       'Banned users can start a private chat with TRACaBot and send /appeal. The bot looks up only that Telegram account’s own locally stored ban cases, then asks an admin of the affected group to uphold or overturn. Telegram does not allow bots to send the first private message, so the user must start the chat. A local overturn records a correction and asks Telegram to unban; it never edits the creator-curator global record.',
       '',
+      'Reports',
+      '',
+      'Forward a suspicious DM here in a private chat, or reply to a suspicious message in a group and mention @' + (this.ownBotUsername() || 'tracethembot') + '. Any community can report this way; the source group does not need to be enabled for automatic sharing. The report is saved locally and assessed automatically. It is not a confirmed scam, global blacklist, automatic ban, or ban instruction. A forward or reply shows the attributed origin, not intent or that the message was unsolicited; hidden senders stay message-only. Raw content is kept up to 30 days and minimal report metadata up to 180 days. Your raw report and reporter identity stay private. For new reports, the curator may publish only a sanitized derived finding when report-specific evidence is sufficient; reports admitted before this policy revision remain local-only. Automated assessment is a local suspicion aid, not human verification; reports and hidden-sender cases are retained. Configurable operators may optionally review or correct the private queue with /forwarded, but intake and automated assessment do not require an operator or owner ID.',
+      '',
       'Commands',
       '',
       '/start - open the TRACaBot Agent menu. In private chat it includes Protection controls, Status, Recent automatic bans, and Appeals for groups where you are a current admin.',
       '/scan - check a user, wallet, link, or replied message for scam risk. Best used as a reply to the exact message or user.',
       '/appeal - private only; list your own ban cases or submit one with /appeal <case> <reason>.',
       '/appeals - private admin review; only current admins of the affected group see pending appeals.',
+      '/forwarded - optional private operator review/correction of provisional reports. Not required for intake or automated assessment; decisions are local and never create global findings.',
       '/controls - private only; current-admin keyboard to pause future join removals, resume, and review/override recent automatic join bans.',
       '/status - private only; effective mode, exact Telegram rights, message visibility, and explicit coverage limits for groups where you are a current admin.',
       '',
@@ -1687,7 +2080,7 @@ export class TelegramShieldBot {
     const chatId = message.chat.id;
     const [dkgOk, dkgRuntime, capabilities] = await Promise.all([
       this.dkgReachable(),
-      this.dkg.runtimeStatus(),
+      this.dkg?.runtimeStatus?.().catch(() => ({ ok: false, capabilities: {} })) || Promise.resolve({ ok: false, capabilities: {} }),
       this.getGroupCapabilities(chatId, { force: true }).catch(() => null)
     ]);
     const canBan = capabilities?.canRestrictMembers === true;
@@ -1697,6 +2090,9 @@ export class TelegramShieldBot {
     const llm = this.llm?.status?.() || { enabled: false, provider: this.config.llmProvider || 'auto', model: this.config.llmModel || '' };
     const mode = capabilities ? groupCapabilityStatusLabel(capabilities) : '⚠️ Degraded / permission lookup unavailable';
     const coverage = capabilities?.coverage || {};
+    const effectivePolicy = this.chatPolicy(chatId);
+    const bannedCount = this.effectiveBannedWords(chatId).all.length;
+    const safeDomainCount = this.effectiveSafeDomains(chatId).hostnames.length;
     return [
       '🩺 Tracabot status',
       '',
@@ -1710,20 +2106,21 @@ export class TelegramShieldBot {
       `• Delete messages: ${canDelete ? '✅ yes' : '❌ no'}`,
       `• Restrict / ban: ${canBan ? '✅ yes' : '❌ no'}`,
       `• Native admin ban log: ${coverage.banCapture === 'live_chat_member' ? '✅ live chat_member' : '⚠️ not guaranteed in observer/degraded mode'}`,
-      `• Automatic evidence sharing: ${this.config.autoPromoteEvidence === false || this.config.dkgWrites === false ? '⚪ local only' : '✅ on'}`,
+      `• Automatic evidence sharing: ${this.banContextSharingAllowed(chatId) ? '✅ consented for this chat' : '⚪ local only (no explicit source consent or sharing disabled)'}`,
       '',
       'Protection',
-      `• Warn at ${this.config.warnThreshold}%`,
-      `• Restrict at ${this.config.restrictThreshold}%`,
-      `• Ban at ${this.config.banThreshold}%`,
+      `• Profile: ${effectivePolicy.profile} (warn ${effectivePolicy.warnThreshold}% · restrict ${effectivePolicy.restrictThreshold}% · ban ${effectivePolicy.banThreshold}%)`,
+      `• Auto-delete scam messages: ${this.chatAutoDeleteEnabled(chatId) ? '✅ on' : '⚪ off'}`,
       `• Silent join lookup: ✅ deterministic${this.config.dkgPseudonymKey ? '' : ' (⚠️ HMAC identity key not configured)'}`,
-      `• Join auto-remove: ${this.config.joinAutoRemove === true ? `✅ opt-in (${(this.config.joinAutoRemoveChats || []).length ? `${this.config.joinAutoRemoveChats.length} chat(s)` : 'all chats'}, ${this.config.joinEvidenceMaxAgeDays || 180}d, local review only by default)` : '⚪ off (observe/log only)'}`,
+      `• Join auto-remove: ${this.chatJoinAutoRemoveEnabled(chatId) ? `✅ opt-in (${(this.config.joinAutoRemoveChats || []).length ? `${this.config.joinAutoRemoveChats.length} chat(s)` : 'all chats'}, ${this.config.joinEvidenceMaxAgeDays || 180}d, local review only by default)` : '⚪ off (observe/log only)'}`,
       `• Trusted evidence layers: ${(this.config.joinTrustedLayers || ['local']).join(', ')} (shared/verified graph is flag-only without authenticated approval)`,
+      `• Autonomous campaign auto-ban: ${this.autonomousStateLabel(chatId)} (${this.banHistoryMemorySummary(null, chatId).localAdminBanCount} local admin ban(s) in memory)`,
       `• Creator-curator: ${this.config.creatorCuratorUrl ? '✅ configured; signed status read required' : '⚪ not configured'}`,
       `• Ban appeals: ✅ private /appeal; group-admin scoped resolution`,
       `• Creator submissions: ${this.config.submitSharedEvidence === true ? '✅ opt-in' : '⚪ off'}`,
-      `• Join challenge: ${this.chatJoinChallengeEnabled(chatId) ? `✅ on (${this.config.joinChallengeTtlSeconds || 60}s, ${this.config.joinChallengeMaxAttempts || 3} tries)` : '⚪ off'}`,
+      `• Join challenge: ${this.chatJoinChallengeEnabled(chatId) ? `✅ on (${this.chatJoinChallengeMode(chatId)}, ${this.chatJoinChallengeTtlSeconds(chatId)}s, ${this.chatJoinChallengeMaxAttempts(chatId)} tries, on fail: ${this.chatJoinChallengeAction(chatId)})` : '⚪ off'}`,
       `• Natural language: ${this.chatConversationalEnabled(chatId) ? '✅ on' : '⚪ off'}`,
+      `• Lists: ${bannedCount} ban-on-sight phrase(s), ${safeDomainCount} custom safe domain(s)`,
       '',
       'DKG memory',
       `• Node: ${dkgOk ? '✅ reachable' : '⚠️ unreachable'}`,
@@ -1733,18 +2130,22 @@ export class TelegramShieldBot {
       '',
       'Agent',
       `• LLM: ${llm.enabled ? `✅ ${llm.transport}` : '⚪ disabled/not configured'} (${llm.provider || 'auto'}${llm.model ? ` / ${llm.model}` : ''})`,
-      `• LLM authority: explanations/classification only; enforcement is deterministic`,
+      `• LLM authority: gated co-admin planning & explanations (no direct ban; autonomous enforcement is deterministic)`,
       `• Learning drafts: ${this.config.wmArtifacts === false ? '⚪ off' : '✅ on'}`,
-      `• Cross-group alerts: ${this.config.proactiveAlertCrossGroup !== false ? '✅ on' : '⚪ off'}`
+      `• Cross-group alerts: ${this.chatProactiveAlertCrossGroupEnabled(chatId) ? '✅ on' : '⚪ off'}`
     ].join('\n');
   }
 
   async formatOwnerHealth() {
-    const [dkgOk, dkgRuntime, bot] = await Promise.all([
+    const [dkgOk, dkgRuntime, bot, projection] = await Promise.all([
       this.dkgReachable(),
       this.dkg.runtimeStatus(),
-      this.call('getMe', {}).catch(() => null)
+      this.call('getMe', {}).catch(() => null),
+      this.config.graphProjection === true && this.config.graphProjectionGraph
+        ? this.dkg?.verifyProjectionGraph?.().catch(() => ({ ok: false, error: 'unavailable' }))
+        : Promise.resolve(null)
     ]);
+    const projectionStats = this.store.communityEvidenceStats?.() || {};
     const pending = this.pendingReviewItems();
     const tiers = pending.reduce((counts, event) => {
       const tier = this.reviewEscalationTier(event);
@@ -1753,24 +2154,38 @@ export class TelegramShieldBot {
     }, {});
     const oldest = pending.length ? Math.max(...pending.map((event) => eventAgeMs(event))) : 0;
     const metrics = this.store.metrics?.() || {};
+    const storage = this.store.storageStats?.() || null;
+    const dkgHealth = this.dkg?.healthSnapshot?.() || null;
+    const llm = this.llm?.status?.() || { enabled: false, provider: this.config.llmProvider || 'auto', model: this.config.llmModel || '' };
+    const uptimeLabel = humanDuration(Math.max(1, Math.round((Date.now() - (this.startedAtMs || Date.now())) / 1000)));
+    const rssMb = Math.round((process.memoryUsage?.().rss || 0) / 1048576);
+    const formatBytes = (bytes = 0) => (bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`);
+    const storeDetail = storage
+      ? `SQLite WAL (${storage.totalEvents} events, ${formatBytes(storage.dbBytes)} DB / ${formatBytes(storage.walBytes)} WAL, risk_check ${storage.countsByType?.risk_check || 0}, reviews ${storage.countsByType?.review_upheld || 0}/${storage.countsByType?.review_overturned || 0})`
+      : 'SQLite WAL';
+    const dkgCircuitLine = dkgHealth ? ` (${dkgHealth.queryCircuitOpen ? 'circuit open' : 'circuit closed'})` : '';
     return [
       '🩺 TRACaBot owner health',
       '',
       `• Telegram: ${bot?.id ? `✅ @${bot.username || 'bot'}` : '❌ unavailable'}`,
       `• Telegram privacy: ${typeof bot?.can_read_all_group_messages === 'boolean' ? (bot.can_read_all_group_messages ? '⚪ all group messages' : '⚠️ privacy-limited') : '⚠️ unknown'}`,
+      `• Runtime: uptime ${uptimeLabel}, RSS ${rssMb} MB, proactive scan every ${this.effectiveProactiveScanMinutes()}m`,
+      `• LLM: ${llm.enabled ? `✅ ${llm.provider || 'auto'}${llm.model ? ` / ${llm.model}` : ''}` : '⚪ disabled'}`,
       `• Group modes: resolved per live getChatMember; observer groups are quiet and cannot enforce.`,
       `• Poll offset: ${this.offset}`,
       `• Updates completed/failed: ${metrics.telegram_updates_completed || 0}/${metrics.telegram_updates_failed || 0}`,
       `• Telegram API calls/errors: ${metrics.telegram_api_calls || 0}/${metrics.telegram_api_errors || 0}`,
       `• Telegram uncertain effects: ${metrics.telegram_effects_uncertain || 0}`,
-      `• DKG: ${dkgOk && dkgRuntime.ok ? `✅ ${dkgRuntime.dkgReleaseVersion || 'reachable'}` : '❌ unavailable'}`,
+      `• DKG: ${dkgOk && dkgRuntime.ok ? `✅ ${dkgRuntime.dkgReleaseVersion || 'reachable'}` : '❌ unavailable'}${dkgCircuitLine}`,
       `• Adapter: ${dkgRuntime.adapterVersion || 'unknown'}`,
       `• Reviews: ${pending.length} (${tiers.urgent || 0} urgent, ${tiers.elevated || 0} elevated, ${tiers.standard || 0} standard)`,
       `• Oldest pending: ${oldest ? humanDuration(Math.round(oldest / 1000)) : 'none'}`,
       `• Confirmed bans: ${metrics.confirmed_scam_bans || 0}`,
       `• DKG writes/failures: ${metrics.dkg_write_count || 0}/${metrics.dkg_write_failures || 0}`,
+      `• Graph projection: ${projection ? (projection.ok ? `✅ public SWM target (${projection.graphId})` : `❌ unavailable (${projection.error || 'unknown'})`) : '⚪ off'}`,
+      `• Projection outbox: ${projectionStats.pending || 0} pending, ${projectionStats.sent || 0} sent, ${projectionStats.withheld || 0} withheld, ${projectionStats.error || 0} error, ${projectionStats.error_terminal || 0} terminal`,
       `• Message deletes: ${metrics.messages_deleted || 0}/${metrics.message_delete_attempts || 0} (${metrics.message_delete_failures || 0} failed)`,
-      `• Store: SQLite WAL`
+      `• Store: ${storeDetail}`
     ].join('\n');
   }
 
@@ -1839,10 +2254,12 @@ export class TelegramShieldBot {
     decoratedPayload.claim_level = decoratedPayload.claim_level || policyAssessment.claimLevel;
     decoratedPayload.evidence_fingerprint = decoratedPayload.evidence_fingerprint || policyAssessment.evidenceFingerprint;
     decoratedPayload.evidence_policy_version = decoratedPayload.evidence_policy_version || EVIDENCE_POLICY_VERSION;
-    const existingEvent = deterministicBasis ? this.store.all().find((item) => item.id === event.id) : null;
+    const existingEvent = deterministicBasis
+      ? (this.store.findById?.(event.id) ?? this.store.all().find((item) => item.id === event.id))
+      : null;
     if (existingEvent) {
       if (['risk_review_needed', 'risk_action_suppressed', 'proactive_cross_group_warning'].includes(eventType)
-        && (eventType !== 'proactive_cross_group_warning' || this.config.proactiveAlertCrossGroup !== false)) {
+        && (eventType !== 'proactive_cross_group_warning' || this.chatProactiveAlertCrossGroupEnabled(eventChatKey(existingEvent)))) {
         await this.maybeNotifyPendingReview(existingEvent);
       }
       return existingEvent;
@@ -1892,7 +2309,7 @@ export class TelegramShieldBot {
       this._reviewCache = { pending: null, watches: null, lastUpdate: 0 };
     }
     if (['risk_review_needed', 'risk_action_suppressed', 'proactive_cross_group_warning'].includes(eventType)
-      && (eventType !== 'proactive_cross_group_warning' || this.config.proactiveAlertCrossGroup !== false)) {
+      && (eventType !== 'proactive_cross_group_warning' || this.chatProactiveAlertCrossGroupEnabled(eventChatKey(event)))) {
       await this.maybeNotifyPendingReview(event);
     }
     return event;
@@ -1911,10 +2328,11 @@ export class TelegramShieldBot {
   }
 
   async maybeSendObserverAdvisory(event = {}, chatId = '', capabilities = {}) {
-    if (this.config.observerAdvisories !== true) return null;
+    if (!this.chatObserverAdvisoriesEnabled(chatId)) return null;
+    const policy = this.chatPolicy(chatId);
     const confidence = Number(event.payload?.confidence ?? event.payload?.current_risk?.confidence ?? 0);
     const evidence = Array.isArray(event.payload?.evidence) ? event.payload.evidence.filter(Boolean) : [];
-    if (!evidence.length || confidence < Number(this.config.warnThreshold || 60)) return null;
+    if (!evidence.length || confidence < Number(policy.warnThreshold || 60)) return null;
     if (capabilities.canPostMessages === false) return null;
     const cooldownKey = `observer-advisory:${chatId}`;
     if (this.store.claimCooldown && !this.store.claimCooldown(cooldownKey, OBSERVER_ADVISORY_COOLDOWN_MS)) return null;
@@ -1986,13 +2404,15 @@ export class TelegramShieldBot {
       throw error;
     }
     this.store.completeCooldown?.(cooldownKey);
-    if (sent?.message_id) this.reviewMessageEvents.set(`${chatId}:${sent.message_id}`, event.id);
+    if (sent?.message_id) this.boundMapSet(this.reviewMessageEvents, `${chatId}:${sent.message_id}`, event.id);
     return sent;
   }
 
   findEvent(eventId = '') {
     if (!eventId) return null;
     const id = String(eventId);
+    const byId = this.store.findById?.(id);
+    if (byId) return byId;
     const exact = this.store.all().find((event) => event.id === id || event.payload?.report_event_id === id || event.payload?.target_event_id === id);
     if (exact) return exact;
     if (id.length < 12) return null;
@@ -2002,7 +2422,7 @@ export class TelegramShieldBot {
 
   reviewResolutionFor(eventId = '') {
     if (!eventId) return null;
-    return this.store.all().find((event) => ['review_upheld', 'review_overturned', 'ban_executed'].includes(event.event_type) && (event.payload?.target_event_id === eventId || event.payload?.report_event_id === eventId)) || null;
+    return eventsByTypes(this.store, ['review_upheld', 'review_overturned', 'ban_executed']).find((event) => event.payload?.target_event_id === eventId || event.payload?.report_event_id === eventId) || null;
   }
 
   resolutionCoversPendingEvent(resolution = {}, event = {}) {
@@ -2026,8 +2446,7 @@ export class TelegramShieldBot {
   targetResolutionFor(event = {}) {
     const target = event.user || event.payload?.target || {};
     if (!targetIdentityKeys(target).length) return null;
-    return this.store.all().find((resolution) => {
-      if (!['review_upheld', 'review_overturned', 'ban_executed'].includes(resolution.event_type)) return false;
+    return eventsByTypes(this.store, ['review_upheld', 'review_overturned', 'ban_executed']).find((resolution) => {
       return this.resolutionCoversPendingEvent(resolution, event);
     }) || null;
   }
@@ -2068,8 +2487,7 @@ export class TelegramShieldBot {
   reviewHiddenEventForChat(event = {}, chatId = '') {
     const key = chatKey(chatId || eventChatKey(event));
     if (!event?.id || !key) return null;
-    return [...this.store.all()].reverse().find((item) => {
-      if (!['review_hidden', 'review_unhidden'].includes(item.event_type)) return false;
+    return [...eventsByTypes(this.store, ['review_hidden', 'review_unhidden'])].reverse().find((item) => {
       if (item.payload?.target_event_id !== event.id) return false;
       return sameChat(item.payload?.review_chat_id || item.chat?.id || '', key);
     }) || null;
@@ -2137,7 +2555,7 @@ export class TelegramShieldBot {
     const { chatId = '', scope = 'all', allEvents = null, includeHidden = false, hiddenOnly = false } = options || {};
     const now = Date.now();
     const CACHE_TTL = 8000; // 8 seconds — good balance for responsiveness
-    const eventsSnapshot = allEvents || this.store.all();
+    const eventsSnapshot = allEvents || eventsByTypes(this.store, PENDING_REVIEW_SCAN_TYPES);
     if (this._reviewCache.pending && (now - this._reviewCache.lastUpdate) < CACHE_TTL) {
       return this.filterPendingReviewItems(this._reviewCache.pending, chatId, scope, eventsSnapshot, { includeHidden, hiddenOnly });
     }
@@ -2193,7 +2611,7 @@ export class TelegramShieldBot {
   filterPendingReviewItems(items = [], chatId = '', scope = 'all', allEvents = null, visibility = {}) {
     const key = chatKey(chatId);
     const { includeHidden = false, hiddenOnly = false } = visibility || {};
-    const eventsSnapshot = allEvents || this.store.all();
+    const eventsSnapshot = allEvents || eventsByTypes(this.store, PENDING_REVIEW_SCAN_TYPES);
     const directResolutionByEvent = new Set();
     const targetResolutions = [];
     for (const event of eventsSnapshot) {
@@ -2503,9 +2921,16 @@ export class TelegramShieldBot {
         ? 'reason not provided'
         : (ev.payload?.reason || ev.payload?.evidence?.[0] || 'admin action').slice(0, 120);
       const contextCategory = ev.payload?.ban_context?.category || ev.payload?.context_category || '';
-      const contextNote = nativeAdmin && contextCategory && contextCategory !== 'unknown'
-        ? `context ${contextCategory} (unverified)`
-        : '';
+      const context = ev.payload?.ban_context || {};
+      const indicatorCount = (context.indicators?.domains?.length || 0)
+        + (context.indicators?.wallets?.length || 0)
+        + (context.indicators?.patterns?.length || 0);
+      const contextNote = [
+        nativeAdmin && contextCategory && contextCategory !== 'unknown' ? `context ${contextCategory} (unverified)` : '',
+        Number(context.chats_observed || 0) > 1 ? `${context.chats_observed} chats` : '',
+        indicatorCount ? `${indicatorCount} indicators` : '',
+        Number(context.history?.prior_bans || 0) ? `${context.history.prior_bans} prior bans` : ''
+      ].filter(Boolean).join(' · ');
 
       const summary = [nativeAdmin ? 'native admin' : '', actor, reason, contextNote].filter(Boolean).join(' · ');
 
@@ -2587,6 +3012,11 @@ export class TelegramShieldBot {
     const reviewNoticesOn = this.chatPendingReviewNotificationsEnabled(chatId);
     const reviewNoticeHours = this.chatPendingReviewNotificationIntervalHours(chatId);
     const policy = this.chatPolicyProfile(chatId);
+    const autoDeleteOn = this.chatAutoDeleteEnabled(chatId);
+    const memory = this.banHistoryMemorySummary(null, chatId);
+    const bannedRules = this.effectiveBannedWords(chatId);
+    const safeDomains = this.effectiveSafeDomains(chatId);
+    const campaignPatterns = this.effectiveCampaignPatterns(chatId);
     return [
       '⚙️ Tracabot settings',
       '',
@@ -2595,7 +3025,11 @@ export class TelegramShieldBot {
       `🛡️ Review notifications: ${reviewNoticesOn ? '✅ on' : '⚪ off'}`,
       `⏱️ Review notification interval: ${reviewNoticeHours}h`,
       `🎚️ Protection profile: ${policy}`,
-      `Campaign policies: ${CAMPAIGN_POLICIES.filter((item) => this.chatCampaignPolicyEnabled(chatId, item.id)).map((item) => item.label).join(', ') || 'none (opt-in)'}`,
+      `🛡️ Autonomous campaign auto-ban: ${this.autonomousStateLabel(chatId)}`,
+      `🧹 Autonomous auto-delete: ${autoDeleteOn ? '✅ on' : '⚪ off'}`,
+      `🚫 Ban-on-sight phrases: ${bannedRules.all.length} (${bannedRules.chat.length} chat · ${bannedRules.global.length} global)`,
+      `🌐 Safe domains: ${safeDomains.hostnames.length} custom · 🧬 Campaign patterns: ${campaignPatterns.patterns.length} custom`,
+      `🧬 Campaign memory: ${memory.localAdminBanCount} admin ban(s) · ${memory.confirmedCampaignCount} learned campaign(s) (+ SWM)`,
       '',
       'Tap a toggle below to switch the setting for this chat.'
     ].join('\n');
@@ -2613,7 +3047,7 @@ export class TelegramShieldBot {
       [button(`${challengeOn ? '✅' : '⚪'} Join challenge`, callbackData('challenge-set', requesterId, challengeOn ? 'off' : 'on')), button(`${languageOn ? '✅' : '⚪'} Natural language`, callbackData('conversation-set', requesterId, languageOn ? 'off' : 'on'))],
       [button(`${reviewNoticesOn ? '✅' : '⚪'} Review notices`, callbackData('review-notice-set', requesterId, reviewNoticesOn ? 'off' : 'on')), button(`⏱️ ${reviewNoticeHours}h`, callbackData('review-notice-interval', requesterId, String(nextHours)))],
       [button(`🎚️ ${policy}`, callbackData('policy-profile', requesterId, nextPolicy))],
-      [button('Campaign policies', callbackData('campaign-settings', requesterId))],
+      [button('🛡️ Campaign policies', callbackData('campaign-settings', requesterId))],
       [button('🩺 Status', callbackData('status', requesterId))],
       ...this.mainNavKeyboard(requesterId)
     ];
@@ -2719,10 +3153,22 @@ export class TelegramShieldBot {
 
   async maybeRecordCampaign(message, risk) {
     if (risk.report_decision && risk.report_decision !== 'accepted') return null;
-    const campaigns = this.campaignSummary(24 * 60 * 60 * 1000).filter((campaign) => !this.store.all().some((event) => event.event_type === 'fraud_campaign' && event.payload?.campaign_key === campaign.key));
+    const priorCampaignEvents = this.store.all().filter((event) => event.event_type === 'fraud_campaign');
+    const campaigns = this.campaignSummary(24 * 60 * 60 * 1000).filter((campaign) => {
+      const prior = priorCampaignEvents.filter((event) => event.payload?.campaign_key === campaign.key);
+      if (!prior.length) return true;
+      const latest = prior.at(-1);
+      const prevCommunities = new Set(latest?.payload?.affected_community_ids || []).size;
+      const prevRoots = new Set(latest?.payload?.evidence_root_ids || latest?.payload?.related_event_ids || []).size;
+      const currentRoots = (campaign.events || []).length;
+      return (campaign.affectedCommunities?.length || 0) > prevCommunities
+        || currentRoots >= prevRoots + 2;
+    });
     const campaign = campaigns[0];
     if (!campaign) return null;
+    const campaignAdditions = this.campaignPayloadFields(campaign);
     return this.record('fraud_campaign', message, {
+      ...campaignAdditions,
       scam_type: risk.scam_type || 'campaign',
       confidence: Math.max(85, risk.confidence || 0),
       local_confidence: risk.local_confidence || risk.confidence || 0,
@@ -2749,7 +3195,25 @@ export class TelegramShieldBot {
   formatCampaigns() {
     const campaigns = this.campaignSummary(7 * 24 * 60 * 60 * 1000).slice(0, 6);
     const challengeFailures = this.challengeFailureSummary(7 * 24 * 60 * 60 * 1000).slice(0, 6);
-    if (!campaigns.length && !challengeFailures.length) return '🧬 Campaign signals\n\nNo repeated scam waves found in recent local memory.';
+    const knownKeys = new Set(campaigns.map((campaign) => campaign.key));
+    const autonomousClusters = detectCampaignClusters({
+      events: this.store.all(),
+      observedMessages: typeof this.store.recentObservedMessages === 'function'
+        ? this.store.recentObservedMessages({ since: Date.now() - 7 * 24 * 60 * 60 * 1000, limit: 400 })
+        : [],
+      waveWindowMs: Number(this.config.campaignWaveWindowHours || 24) * 60 * 60 * 1000,
+      banHistoryWindowMs: 90 * 24 * 60 * 60 * 1000,
+      minWaveActors: Math.max(2, Number(this.config.campaignMinWaveActors || 2)),
+      safeDomains: this.effectiveSafeDomains('').hostnames,
+      ownBotUsername: this.config.telegramBotUsername
+    }).filter((cluster) => (
+      cluster.status === 'confirmed_campaign'
+      && !knownKeys.has(cluster.campaignKey)
+      && !knownKeys.has(cluster.publicCampaignKey)
+    )).slice(0, 6);
+    if (!campaigns.length && !challengeFailures.length && !autonomousClusters.length) {
+      return '🧬 Campaign signals\n\nNo repeated scam waves found in recent local memory.';
+    }
     const describeKey = (key = '') => {
       const [type, value = ''] = String(key).split(/:(.*)/s).filter(Boolean);
       const clean = value.replace(/\s+/g, ' ').trim();
@@ -2760,6 +3224,24 @@ export class TelegramShieldBot {
       if (type === 'alias') return `Repeated join alias: ${clean}`;
       if (type === 'target') return 'Repeated join challenge failures';
       return clean || key;
+    };
+    const describeCluster = (cluster) => {
+      if (cluster.indicatorType === 'domain') {
+        return `Confirmed domain wave: ${cluster.exactHostnames?.[0] || cluster.publicCampaignKey}`;
+      }
+      if (cluster.indicatorType === 'wallet') {
+        return `Confirmed wallet wave: ${cluster.indicatorValue.slice(0, 10)}…${cluster.indicatorValue.slice(-6)}`;
+      }
+      if (cluster.indicatorType === 'template') {
+        return `Confirmed spam template wave (${cluster.publicCampaignKey})`;
+      }
+      if (cluster.indicatorType === 'tg_target' || cluster.indicatorType === 'tg_target_ref') {
+        return `Confirmed t.me destination wave (${cluster.publicCampaignKey})`;
+      }
+      if (cluster.indicatorType === 'ban_history_alias') {
+        return `Confirmed repeated admin-ban account pattern (${cluster.publicCampaignKey})`;
+      }
+      return `Confirmed ${cluster.indicatorType} campaign: ${cluster.publicCampaignKey}`;
     };
     const details = (item) => {
       const bits = [];
@@ -2776,6 +3258,10 @@ export class TelegramShieldBot {
       'Repeated patterns seen in recent local memory. Event receipts are hidden here to keep this readable.',
       '',
       ...campaigns.map((campaign) => [`• ${describeKey(campaign.key)} (${plural(campaign.events.length, 'event')})`, details(campaign)].filter(Boolean).join('\n')),
+      ...autonomousClusters.map((cluster) => [
+        `• ${describeCluster(cluster)} (${plural(cluster.distinctActorCount, 'account')}, ${cluster.confidence}% confidence)`,
+        cluster.patterns?.length ? `  tactics: ${cluster.patterns.slice(0, 2).map((p) => String(p).replace(/[_-]/g, ' ')).join(', ')}` : ''
+      ].filter(Boolean).join('\n')),
       ...challengeFailures.map((signal) => [`• ${describeKey(signal.key)} (${plural(signal.events.length, 'event')})`, details(signal)].filter(Boolean).join('\n'))
     ].join('\n');
   }
@@ -2887,8 +3373,19 @@ export class TelegramShieldBot {
   }
 
   isNaturalFalsePositiveReview(message) {
-    const text = messageText(message);
-    const correctionLanguage = /\b(?:not\s+(?:a\s+)?scammer|not\s+(?:a\s+)?scam|not a (?:bad|risky) (?:actor|guy|person)|legit(?:imate)?|trusted|safe|false positive|long[- ]term community member|community member|innocent|mistake)\b/i.test(text);
+    const raw = messageText(message);
+    const ownBot = normalizeBotUsername(this.ownBotUsername());
+    const mentionRe = ownBot
+      ? new RegExp(`@(?:tracabot|tracethembot|${escapeRegExp(ownBot)})\\b`, 'ig')
+      : /@(?:tracabot|tracethembot)\b/ig;
+    const stripped = raw.replace(mentionRe, ' ').replace(/\s+/g, ' ').trim();
+    if (!stripped) return false;
+    if (isAdminSettingCommandText(stripped)
+      || isBannedWordDirectiveText(stripped)
+      || /\b(?:safe\s+domains?|whitelist|allowlist|safe\s+tip|daily\s+tip|restart|reboot|health|status|prune|flush|settings?|thresholds?|campaign\s+patterns?)\b/i.test(stripped)) {
+      return false;
+    }
+    const correctionLanguage = /\b(?:not\s+(?:a\s+)?scammer|not\s+(?:a\s+)?scam|not a (?:bad|risky) (?:actor|guy|person)|legit(?:imate)?|trusted|safe|false positive|long[- ]term community member|community member|innocent|mistake)\b/i.test(stripped);
     return (this.isDirectlyAddressed(message) || this.numberedReviewSelection(message)) && correctionLanguage;
   }
 
@@ -2902,7 +3399,7 @@ export class TelegramShieldBot {
   }
 
   async handleNaturalFalsePositiveReview(message) {
-    const trusted = await this.isTrustedModerator(message);
+    const trusted = await this.isTrustedModerator(message, { requireLiveLookup: true });
     const selectedGroup = this.numberedReviewSelection(message);
 
     if (!trusted) {
@@ -2960,7 +3457,8 @@ export class TelegramShieldBot {
     const reason = messageText(message).replace(/@(?:tracabot|tracethembot)\b/ig, '').trim() || 'natural-language false positive review';
     const { reviewed, artifactWrites } = await this.recordReviewDecisionForEvents(message, targetEvents, 'reject', reason, { target, evidencePrefix: 'natural language admin rejected scam flag' });
     const displayTarget = reviewed[0]?.user || reviewed[0]?.payload?.target || target;
-    await this.sendCommandReply(message.chat.id, `✅ Marked ${userMention(displayTarget)} as false positive and cleared ${reviewed.length} pending review${reviewed.length === 1 ? '' : 's'}.`, { reply_to_message_id: message.message_id, parse_mode: 'HTML' });
+    const restored = await this.maybeRestoreFalselyRestrictedMember(eventChatKey(reviewed[0]) || message.chat.id, displayTarget, actorFromMessage(message)).catch(() => false);
+    await this.sendCommandReply(message.chat.id, `✅ Marked ${userMention(displayTarget)} as false positive and cleared ${reviewed.length} pending review${reviewed.length === 1 ? '' : 's'}.${restored ? ' Restored chat permissions.' : ''}`, { reply_to_message_id: message.message_id, parse_mode: 'HTML' });
     for (const { reviewedEvent, event } of artifactWrites) {
       this.recordConversationArtifact(message, { risk: { confidence: 80, local_confidence: 80, scam_type: 'false_positive', evidence: [`false positive correction for ${reviewedEvent.id}: ${reason}`] }, text: reason, artifactKind: 'false_positive_signal', conversationRole: 'moderator', sourceEventIds: [reviewedEvent.id, event.id], operatorNote: reason, forceDkg: true })
         .catch((error) => console.error(`False positive artifact write failed after review ${event.id}: ${error instanceof Error ? error.message : String(error)}`));
@@ -3029,19 +3527,74 @@ export class TelegramShieldBot {
     write
       .then(() => { this._reviewCache = { pending: null, watches: null, lastUpdate: 0 }; })
       .catch((error) => {
-        for (const id of eventIds) this.optimisticReviewedEventIds.delete(id);
         this._reviewCache = { pending: null, watches: null, lastUpdate: 0 };
         console.error(`Review evidence write failed for ${expectedCount || 'unknown'} item(s): ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        for (const id of eventIds) this.optimisticReviewedEventIds.delete(id);
       });
     return expectedCount;
   }
 
   async recordBanEvidenceInBackground(message, target, risk = {}, reason = 'admin requested ban', extra = {}) {
+    const targetReplyAuthored = Boolean(
+      message.reply_to_message
+      && target?.id
+      && String(message.reply_to_message.from?.id || '') === String(target.id)
+    );
+    const targetReplyText = targetReplyAuthored
+      ? messageText(message.reply_to_message)
+      : '';
+    let banContext = risk.ban_context || null;
+    const ownBot = this.ownBotUsername() || this.config.telegramBotUsername || '';
+    if (!banContext && target?.id && /^\d{4,24}$/.test(String(target.id))) {
+      banContext = this.buildBanContext(message.chat?.id, target.id, Date.now());
+      if ((!banContext || banContext.observed_message_count === 0) && targetReplyText) {
+        banContext = analyzeBanContext([{
+          chat_id: String(message.chat?.id || ''),
+          message_id: Number(message.reply_to_message?.message_id || message.message_id || 1),
+          text: message.reply_to_message?.text || '',
+          caption: message.reply_to_message?.caption || '',
+          has_media: Boolean(message.reply_to_message?.photo || message.reply_to_message?.document),
+          message_date: Number(message.reply_to_message?.date || message.date || Math.floor(Date.now() / 1000))
+        }], {
+          history: this.priorHistoryFor(target.id, { before: new Date().toISOString() }),
+          ownBotUsername: ownBot
+        });
+      }
+    }
+    const manualBenignNoReply = (extra.source === 'manual /ban command' || extra.observedFrom === 'telegram_bot_command')
+      && !targetReplyAuthored
+      && !(risk.is_scam || Number(risk.confidence || 0) >= 60)
+      && !['suspected_scam', 'suspected_campaign', 'spam'].includes(banContext?.category);
+    const indicatorText = [targetReplyText, risk.message_text].filter(Boolean).join('\n').trim();
+    const extracted = extractCampaignIndicators({
+      text: indicatorText,
+      target,
+      risk,
+      safeDomains: this.effectiveSafeDomains(message.chat?.id).hostnames,
+      ownBotUsername: ownBot
+    });
+    const ctxInd = manualBenignNoReply ? {} : (banContext?.indicators || {});
+    const mergedDomains = [...new Set([...(risk.domains || []), ...(ctxInd.domains || []), ...extracted.domains])].slice(0, 15);
+    const mergedExactHosts = [...new Set([...(risk.exact_hostnames || []), ...extracted.exactHostnames])].slice(0, 15);
+    const mergedWallets = [...new Set([...(risk.wallets || []), ...(ctxInd.wallets || []), ...extracted.wallets])].slice(0, 10);
+    const mergedPatterns = [...new Set([...(risk.patterns || []), ...(ctxInd.patterns || []), ...extracted.patterns])].slice(0, 10);
+    const mergedTemplates = [...new Set([...(risk.templates || []), ...(ctxInd.templates || []), ...extracted.templates])].slice(0, 10);
+    const mergedTgRefs = [...new Set([...(risk.telegram_target_refs || []), ...(ctxInd.telegram_targets || []), ...extracted.telegramTargetRefs])].slice(0, 10);
     const payload = {
       ...risk,
+      ...(manualBenignNoReply ? { campaign_root_eligible: false } : {}),
+      ...(mergedDomains.length ? { domains: mergedDomains } : {}),
+      ...(mergedExactHosts.length ? { exact_hostnames: mergedExactHosts } : {}),
+      ...(mergedWallets.length ? { wallets: mergedWallets } : {}),
+      ...(mergedPatterns.length ? { patterns: mergedPatterns } : {}),
+      ...(mergedTemplates.length ? { templates: mergedTemplates, template_fingerprint: risk.template_fingerprint || mergedTemplates[0] } : {}),
+      ...(mergedTgRefs.length ? { telegram_target_refs: mergedTgRefs } : {}),
+      ...(banContext && banContext.observed_message_count > 0 ? { ban_context: banContext } : {}),
       reason,
       reason_provided: extra.reasonProvided === true,
-      consent_to_share: this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false,
+      consent_to_share: this.banContextSharingAllowed(message.chat?.id),
       enforcement_action: 'ban',
       enforcement_observed_from: extra.observedFrom || (extra.source === 'manual /ban command' ? 'telegram_bot_command' : 'automated_enforcement'),
       performed_by: extra.performedBy || null,
@@ -3056,13 +3609,17 @@ export class TelegramShieldBot {
       scam_type: risk.scam_type || 'admin_action',
       evidence: [...(risk.evidence || []), reason, extra.sangmataEvidence || '', extra.deletedMessageCount ? `${extra.deletedMessageCount} message${extra.deletedMessageCount === 1 ? '' : 's'} deleted during ban cleanup` : extra.repliedMessageId ? 'replied scam message deletion unavailable' : '', extra.source || 'admin ban action'].filter(Boolean)
     };
+    this.swmBanSummaryCache = { value: null, expiresAt: 0 };
     const event = await this.record('ban_executed', { ...message, from: target }, payload, {
       writeDkg: false,
       idempotencyKey: extra.idempotencyKey || ''
     });
+    if (this.banContextSharingAllowed(message.chat?.id) && !this.config.testMode) {
+      await this.enqueueCommunityEvidenceRecord(botBanEvidenceRecord(event, { config: this.config }));
+    }
     Promise.resolve()
       .then(async () => {
-        if (this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false && !this.config.testMode && hasEvidenceForDkg('ban_executed', payload)) {
+        if (this.banContextSharingAllowed(message.chat?.id) && !this.config.testMode && hasEvidenceForDkg('ban_executed', payload)) {
           const dkgStarted = Date.now();
           try {
             await this.dkg.writeEvent(event);
@@ -3078,6 +3635,7 @@ export class TelegramShieldBot {
       .catch((error) => console.error(`Ban evidence background work failed for ${target?.id || target?.username || 'target'}: ${error instanceof Error ? error.message : String(error)}`));
     return event;
   }
+
 
   canPublishFindingFromRisk(risk = {}) {
     return Number(risk.confidence || 0) >= 80 && Number(risk.local_confidence || 0) >= 60 && (risk.evidence?.length || 0) > 0;
@@ -3120,7 +3678,11 @@ export class TelegramShieldBot {
     return `commit:${createHash('sha256').update(basis).digest('hex').slice(0, 24)}`;
   }
 
-  async recordConversationArtifact(message, { risk = {}, text = '', artifactKind = 'conversation_artifact', conversationRole = 'observer', sourceEventIds = [], operatorNote = '', forceDkg = false } = {}) {
+  /**
+   * `target` names the risk subject when it is not `message.from` (a questioner asking about
+   * someone else); it is recorded explicitly so the asker is never read as the subject.
+   */
+  async recordConversationArtifact(message, { risk = {}, text = '', artifactKind = 'conversation_artifact', conversationRole = 'observer', sourceEventIds = [], operatorNote = '', forceDkg = false, target = null } = {}) {
     if (this.config.wmArtifacts === false) return null;
     const rawText = boundedText(text || message.text || '', this.config.wmArtifactMaxTextChars || 700);
     // Skip ordinary conversation before allocating DKG Working Memory.
@@ -3150,6 +3712,7 @@ export class TelegramShieldBot {
       artifact_kind: artifactKind,
       artifact_quality: quality,
       conversation_role: conversationRole,
+      ...(target ? { target, target_key: targetKey(target) } : {}),
       redaction_level: this.config.wmArtifactRedact === false ? 'bounded_raw' : 'redacted',
       normalized_text: normalized,
       message_text: this.redactArtifactText(rawText),
@@ -3206,6 +3769,7 @@ export class TelegramShieldBot {
 
   shouldShareChannelObservation(message, risk = {}) {
     if (this.config.channelMemory === false || this.config.testMode) return false;
+    if (risk?.warning_context === true) return false;
     if (!PUBLIC_CHAT_TYPES.has(message.chat?.type || '')) return false;
     if (message.from?.is_bot === true) return false;
     const confidence = Number(risk.local_confidence || risk.confidence || 0);
@@ -3246,6 +3810,156 @@ export class TelegramShieldBot {
     }, { writeDkg: sharing.allowed });
   }
 
+  effectiveBannedWords(chatId = '') {
+    return computeEffectiveBannedWords(eventsByTypes(this.store, BANNED_WORD_EVENT_TYPES), {
+      chatId,
+      configBannedWords: this.config.bannedWords || []
+    });
+  }
+
+  matchActiveBannedWord(chatId = '', text = '') {
+    return matchBannedWord(text, this.effectiveBannedWords(chatId).all);
+  }
+
+  async enforceBannedWordMatch(message = {}, user = {}, fullText = '', policy = {}) {
+    const chatId = message.chat?.id;
+    if (!chatId || (!PUBLIC_CHAT_TYPES.has(message.chat?.type || '') && Number(chatId) >= 0)) return false;
+    if (!user?.id || user.is_bot === true) return false;
+    if (message.sender_chat && sameChat(message.sender_chat.id, chatId)) return false;
+    if (this.isBotOwner(user) || this.isConfiguredAdmin(user)) return false;
+    const matchedRule = this.matchActiveBannedWord(chatId, fullText);
+    if (!matchedRule) return false;
+
+    let targetIsAdmin = false;
+    let adminLookupOk = true;
+    try {
+      targetIsAdmin = await this.isTelegramChatAdmin(chatId, user.id, { throwOnFailure: true, requireLiveLookup: true });
+    } catch {
+      adminLookupOk = false;
+    }
+    if (targetIsAdmin || !adminLookupOk) {
+      await this.record('risk_action_suppressed', message, {
+        target: user,
+        target_key: targetKey(user),
+        scam_type: 'banned_word',
+        matched_banned_word: matchedRule.phrase,
+        matched_banned_word_scope: matchedRule.scope,
+        suppression_reason: adminLookupOk ? 'protected_admin' : 'admin_lookup_failed',
+        local_only: true,
+        evidence: [
+          `Matched admin ban-on-sight phrase (${matchedRule.scope}): ${matchedRule.phrase}`,
+          adminLookupOk ? 'Auto-ban suppressed for Telegram chat admin' : 'Auto-ban suppressed after Telegram admin lookup failure'
+        ]
+      }, { writeDkg: false, idempotencyKey: `banned-word-suppressed:${chatId}:${message.message_id || ''}:${user.id}` });
+      return true;
+    }
+
+    const paused = this.joinAutoRemovalPaused(chatId);
+    if (policy?.profile === 'monitor' || paused || !await this.hasBanRights(chatId)) {
+      const reasonCode = policy?.profile === 'monitor'
+        ? 'monitor_profile'
+        : paused
+          ? 'autonomous_enforcement_paused'
+          : 'missing_ban_rights';
+      await this.record('risk_review_needed', message, {
+        target: user,
+        target_key: targetKey(user),
+        is_scam: true,
+        confidence: 95,
+        local_confidence: 95,
+        raw_local_confidence: 95,
+        dkg_confidence: 0,
+        scam_type: 'banned_word',
+        recommended_action: 'admin_review',
+        matched_banned_word: matchedRule.phrase,
+        matched_banned_word_scope: matchedRule.scope,
+        suppression_reason: reasonCode,
+        local_only: true,
+        evidence: [
+          `Matched admin ban-on-sight phrase (${matchedRule.scope}): ${matchedRule.phrase}`,
+          `Auto-ban skipped (${reasonCode}); queued for admin review`
+        ]
+      }, { writeDkg: false, idempotencyKey: `banned-word-review:${chatId}:${message.message_id || ''}:${user.id}` });
+      return true;
+    }
+
+    const effectPrefix = `banned-word:${chatId}:${message.message_id || Date.now()}:${user.id}`;
+    let enforcement;
+    try {
+      enforcement = await this.enforceConfirmedScam(
+        chatId,
+        user,
+        [message.message_id].filter(Boolean),
+        effectPrefix,
+        {
+          autonomousEnforcement: true,
+          deleteMessages: this.chatAutoDeleteEnabled(chatId)
+        }
+      );
+    } catch (error) {
+      enforcement = {
+        banned: false,
+        reason: error instanceof Error ? error.message : 'ban_api_failed',
+        attempted: 0,
+        deleted: 0,
+        failed: 0
+      };
+    }
+
+    if (!enforcement?.banned) {
+      await this.record('risk_action_suppressed', message, {
+        target: user,
+        target_key: targetKey(user),
+        is_scam: true,
+        confidence: 95,
+        scam_type: 'banned_word',
+        matched_banned_word: matchedRule.phrase,
+        matched_banned_word_scope: matchedRule.scope,
+        suppression_reason: enforcement?.reason || 'ban_suppressed',
+        local_only: true,
+        evidence: [
+          `Matched admin ban-on-sight phrase (${matchedRule.scope}): ${matchedRule.phrase}`,
+          `Ban suppressed: ${enforcement?.reason || 'unknown'}`
+        ]
+      }, { writeDkg: false, idempotencyKey: `${effectPrefix}:suppressed` });
+      return true;
+    }
+
+    await this.recordBanEvidenceInBackground(
+      message,
+      user,
+      {
+        is_scam: true,
+        confidence: 95,
+        local_confidence: 95,
+        raw_local_confidence: 95,
+        dkg_confidence: 0,
+        scam_type: 'banned_word',
+        recommended_action: 'ban',
+        autonomous_enforcement: true,
+        matched_banned_word: matchedRule.phrase,
+        matched_banned_word_scope: matchedRule.scope,
+        evidence: [`Matched admin ban-on-sight phrase (${matchedRule.scope}): ${matchedRule.phrase}`]
+      },
+      `matched admin ban-on-sight phrase: ${matchedRule.phrase}`,
+      {
+        source: 'banned_word_auto_ban',
+        adminVerified: false,
+        repliedMessageId: message.message_id || '',
+        repliedMessageDeleted: Boolean(enforcement.deleted > 0),
+        deletedMessageCount: enforcement.deleted || 0,
+        deleteAttemptCount: enforcement.attempted || 0,
+        idempotencyKey: `${effectPrefix}:ban`
+      }
+    );
+    await this.send(
+      chatId,
+      `🔨 TRACaBot removed ${plainUserLabel(user)} — matched an admin ban-on-sight phrase. Admins can review or reverse in /controls.`
+    ).catch(() => null);
+    this.store.incrementMetric?.('banned_word_auto_bans');
+    return true;
+  }
+
   shouldSendConversation(message, target, risk, explicit = false) {
     if (!this.chatConversationalEnabled(message?.chat?.id)) return false;
     if (!this.isDirectlyAddressed(message)) return false;
@@ -3262,11 +3976,16 @@ export class TelegramShieldBot {
     if (!reply?.from) return false;
     if (reply.from.is_bot !== true) return false;
     const uname = (reply.from.username || '').toLowerCase();
-    return uname === 'tracabot' || uname === 'tracethembot' || (this.botId && reply.from.id === this.botId);
+    const ownBot = normalizeBotUsername(this.ownBotUsername()).toLowerCase();
+    return uname === 'tracabot' || uname === 'tracethembot' || (ownBot && uname === ownBot) || (this.botId && reply.from.id === this.botId);
   }
 
   isDirectlyAddressed(message) {
-    return /@(?:tracabot|tracethembot)\b/i.test(messageText(message)) || this.isReplyToBot(message);
+    const ownBot = normalizeBotUsername(this.ownBotUsername());
+    const mentionRe = ownBot
+      ? new RegExp(`@(?:tracabot|tracethembot|${escapeRegExp(ownBot)})\\b`, 'i')
+      : /@(?:tracabot|tracethembot)\b/i;
+    return mentionRe.test(messageText(message)) || this.isReplyToBot(message);
   }
 
   isBareBotMention(message = {}) {
@@ -3287,11 +4006,18 @@ export class TelegramShieldBot {
 
   shouldHandleNaturalLanguage(message) {
     if (!this.chatConversationalEnabled(message?.chat?.id)) return false;
-    return this.isDirectlyAddressed(message) || this.isRecentBotNearReply(message);
+    if (this.isDirectlyAddressed(message) || this.isRecentBotNearReply(message)) return true;
+    if (message?.from?.is_bot !== true && !String(message?.text || '').startsWith('/')) {
+      return this.pendingAdminFollowups.hasActive(this.conversationThreadKey(message));
+    }
+    return false;
   }
 
-  naturalLanguageRateLimited(message = {}) {
-    const seconds = Number(this.config.conversationRateLimitSeconds || 0);
+  naturalLanguageRateLimited(message = {}, { trusted = false, hasPendingFollowup = false } = {}) {
+    if (hasPendingFollowup) return false;
+    const configured = Number(this.chatConversationRateLimitSeconds(message?.chat?.id) || 0);
+    if (configured <= 0) return false;
+    const seconds = trusted ? Math.min(configured, 2) : configured;
     if (seconds <= 0) return false;
     const key = this.conversationThreadKey(message);
     const last = this.naturalLanguageLastReply.get(key) || 0;
@@ -3300,72 +4026,388 @@ export class TelegramShieldBot {
     return false;
   }
 
-  async handleDeterministicNaturalLanguage(text = '', message = {}, trusted = false, replyOptions = {}) {
+  async handleDeterministicNaturalLanguage(text = '', message = {}, trusted = false, replyOptions = {}, options = {}) {
     const chatId = message.chat.id;
-    if (PRIVATE_INFO_RE.test(text)) {
-      await this.sendEphemeral(chatId, trusted && /\bstatus\b/i.test(text) ? 'Open /start and use Settings > Status.' : 'I do not share private details.', replyOptions);
+    const hasPendingFollowup = Boolean(options?.hasPendingFollowup);
+    const isCoAdminIntent = Boolean(options?.isCoAdminIntent);
+    const simpleShortcut = !hasPendingFollowup && !(trusted && this.llm) && !isAdminSettingCommandText(text) && !isHistoryQueryText(text) && !isBannedWordDirectiveText(text);
+    if (SECRET_EXFIL_RE.test(text)) {
+      await this.sendEphemeral(chatId, 'I do not share private details.', replyOptions);
       return true;
     }
-    if (DIGEST_INTENT_RE.test(text)) {
+    if (PRIVATE_INFO_RE.test(text)) {
+      if (!trusted || /\b(?:token|secret|env|endpoint|admin list)\b/i.test(text) || (!hasPendingFollowup && !this.llm && !isCoAdminIntent)) {
+        await this.sendEphemeral(chatId, trusted && /\bstatus\b/i.test(text) ? 'Open /start and use Settings > Status.' : 'I do not share private details.', replyOptions);
+        return true;
+      }
+    }
+    if (simpleShortcut && DIGEST_INTENT_RE.test(text)) {
       const stats = await this.dkg.getStats(7);
       await this.sendInteractiveReply(chatId, this.formatStatsDashboard(stats), this.statsKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
       return true;
     }
-    if (CAMPAIGN_INTENT_RE.test(text)) {
+    if (simpleShortcut && CAMPAIGN_INTENT_RE.test(text)) {
       await this.sendInteractiveReply(chatId, this.formatCampaigns(), this.statsKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
       return true;
     }
-    if (REVIEW_QUEUE_INTENT_RE.test(text)) {
+    if (!hasPendingFollowup && !(trusted && this.llm) && REVIEW_QUEUE_INTENT_RE.test(text) && /^(?:show\s+|list\s+|open\s+)?(?:pending\s+reviews?|review\s+queue|anything\s+to\s+review|needs\s+review)\??$/i.test(text.trim())) {
       if (!trusted) await this.sendEphemeral(chatId, 'Pending reviews / review queue is admin-only. You can still ask me to scan specific users or explain events.', replyOptions);
       else {
         await this.sendPendingReviews(message, replyOptions);
       }
       return true;
     }
-    if (WATCHLIST_INTENT_RE.test(text)) {
+    if (simpleShortcut && WATCHLIST_INTENT_RE.test(text)) {
       if (!trusted) await this.sendEphemeral(chatId, 'Mutes and review details are admin-only. I can still check scam risk for you.', replyOptions);
       else await this.sendInteractiveReply(chatId, this.formatReviewPanel('mutes', chatId), this.reviewPanelKeyboard(message.from?.id || message.from?.username || '', 'mutes', chatId), { ...replyOptions, parse_mode: 'HTML', disable_web_page_preview: true });
       return true;
     }
-    if (STATS_INTENT_RE.test(text)) {
+    if (simpleShortcut && STATS_INTENT_RE.test(text)) {
       const stats = await this.dkg.getStats(7);
       await this.sendInteractiveReply(chatId, this.formatStatsDashboard(stats), this.statsKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
       return true;
     }
-    if (HELP_INTENT_RE.test(text) && !/\b(?:scan|report|watch|review|appeal|ban)\b/i.test(text)) {
+    if (simpleShortcut && HELP_INTENT_RE.test(text) && !/\b(?:scan|report|watch|review|appeal|ban|mute|setting|profile|challenge|history)\b/i.test(text)) {
       const reply = this.llm && !this.naturalLanguageRateLimited(message)
         ? await this.generalConversationReply(message).catch(() => '')
         : '';
       await this.sendInteractiveReply(chatId, reply || 'I am the community anti-scam bodyguard: I scan users, take reports, explain evidence, and use verifiable cross-community memory to spot repeat threats.', this.dashboardKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
       return true;
     }
-    if (!isOnTopicDirectAddress(message)) {
+    const isBuilderOffTopic = /\b(?:website|web site|landing page|frontend|front end|live feed|visuali[sz]ation|context graph|next\.js|react|sandwich)\b/i.test(text);
+    if (!isCoAdminIntent && !isOnTopicDirectAddress(message) && !(trusted && this.llm && !isBuilderOffTopic)) {
       await this.sendInteractiveReply(chatId, offTopicRedirect(), this.dashboardKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
       return true;
     }
     return false;
   }
 
-  async handleNaturalLanguageRequest(message) {
+  resolveNumericTargetForChat(message = {}, paramTarget = null, chatId = '') {
+    if (paramTarget && typeof paramTarget === 'object' && paramTarget.id && /^\d{4,24}$/.test(String(paramTarget.id))) {
+      return { ...paramTarget, id: String(paramTarget.id) };
+    }
+    const strTarget = typeof paramTarget === 'string' ? paramTarget.trim() : '';
+    if (/^\d{4,24}$/.test(strTarget)) return { id: strTarget, kind: 'user' };
+    if (message.reply_to_message) {
+      const sangmata = verifiedSangmataTarget(message.reply_to_message);
+      if (sangmata?.id) return sangmata;
+      const replyActor = actorFromMessage(message.reply_to_message);
+      if (replyActor?.id && replyActor.is_bot !== true) return replyActor;
+    }
+    const rawUsername = (typeof paramTarget === 'object' ? paramTarget?.username : '') || strTarget || '';
+    const mention = this.targetFromMention(message);
+    const lookupName = String(rawUsername || mention?.username || '').replace(/^@/, '').trim();
+    if (lookupName) {
+      const observed = this.observedUserForName(message.chat || { id: chatId }, lookupName);
+      if (observed?.id) return observed;
+      const lower = lookupName.toLowerCase();
+      const matchedEvent = [...eventsByTypes(this.store, ['ban_executed', 'restrict_executed'])].reverse().find((event) => {
+        if (!sameChat(eventChatKey(event), chatId)) return false;
+        const t = event.payload?.target || event.user || {};
+        return String(t.username || '').replace(/^@/, '').toLowerCase() === lower && /^\d{4,24}$/.test(String(t.id || ''));
+      });
+      if (matchedEvent) {
+        const t = matchedEvent.payload?.target || matchedEvent.user || {};
+        return { id: String(t.id), username: t.username || lookupName, first_name: t.first_name || '', kind: 'user' };
+      }
+    }
+    return null;
+  }
+
+  async coAdminUnmuteUser(message = {}, actor = {}, { target = null, reason = '' } = {}, { isLiveChatAdmin = false } = {}) {
+    const chatId = message.chat?.id;
+    const isGroupChat = PUBLIC_CHAT_TYPES.has(message.chat?.type) || Number(chatId) < 0;
+    if (!isGroupChat) return { ok: false, summaryText: 'Unmuting members must be run inside the target group chat.' };
+    if (!isLiveChatAdmin) return { ok: false, summaryText: 'Only current Telegram administrators of this group can unmute members.' };
+    if (!await this.hasRestrictRights(chatId)) return { ok: false, summaryText: 'TRACaBot needs Telegram Restrict permissions in this group to unmute members.' };
+    const resolved = this.resolveNumericTargetForChat(message, target, chatId);
+    if (!resolved?.id) return { ok: false, summaryText: 'Reply to the user or mention their @username / Telegram ID so I know who to unmute.' };
+    try {
+      await this.restoreMemberPermissions(chatId, Number(resolved.id) || resolved.id);
+    } catch (error) {
+      if (isPermanentTelegramClientError(error)) {
+        return { ok: false, summaryText: `Could not unmute ${plainUserLabel(resolved)}: ${error.telegramDescription || error.message}` };
+      }
+      throw error;
+    }
+    await this.record('restrict_restored', { ...message, from: resolved }, {
+      target: resolved,
+      target_key: targetKey(resolved),
+      restored_by: actor,
+      moderator: actor,
+      reason: boundedText(reason || 'admin unmuted member via AI co-admin', 300),
+      source: 'ai_admin_agent',
+      local_only: true
+    }, { writeDkg: false });
+    return { ok: true, summaryText: `🔊 Unmuted ${plainUserLabel(resolved)} and restored their group messaging permissions.` };
+  }
+
+  async coAdminUnbanUser(message = {}, actor = {}, { target = null, event_id = '', reason = '' } = {}, { isLiveChatAdmin = false } = {}) {
+    const chatId = message.chat?.id;
+    const isGroupChat = PUBLIC_CHAT_TYPES.has(message.chat?.type) || Number(chatId) < 0;
+    if (!isGroupChat) return { ok: false, summaryText: 'Unbanning members must be run inside the target group chat (or ask me to resolve an appeal in DM).' };
+    if (!isLiveChatAdmin) return { ok: false, summaryText: 'Only current Telegram administrators of this group can unban members.' };
+    if (!await this.hasBanRights(chatId)) return { ok: false, summaryText: 'TRACaBot needs Telegram Ban/Unban permissions in this group to unban members.' };
+    let matchingAutoBan = event_id ? this.findEvent(event_id) : null;
+    const resolved = this.resolveNumericTargetForChat(message, target, chatId);
+    if (!matchingAutoBan && resolved?.id) {
+      matchingAutoBan = [...eventsByTypes(this.store, ['ban_executed'])].reverse().find((event) => (
+        this.isAutomaticJoinBan(event)
+        && sameChat(eventChatKey(event), chatId)
+        && this.banEventTargets(event, resolved.id)
+      )) || null;
+    }
+    if (matchingAutoBan && this.isAutomaticJoinBan(matchingAutoBan)) {
+      const override = await this.overrideAutomaticBan({ ban: matchingAutoBan, admin: actor, sourceChat: message.chat, reason });
+      if (!override.ok) {
+        return { ok: false, summaryText: `Could not override automatic ban: ${override.error || 'unknown error'}.` };
+      }
+      if (override.unban?.ok) {
+        return { ok: true, summaryText: `✅ Recorded local override for ${plainUserLabel(override.target || resolved || {})} and lifted the Telegram ban.` };
+      }
+      return { ok: false, summaryText: '⚠️ Recorded local override, but Telegram unban did not complete. Retry in /controls.' };
+    }
+    if (!resolved?.id) return { ok: false, summaryText: 'Reply to a message about the user or provide their Telegram user ID or recent @username to unban them.' };
+    try {
+      await this.unbanMember(chatId, resolved.id, { effectKey: `ai-unban:${chatId}:${resolved.id}:${message.message_id || Date.now()}`, onlyIfBanned: true });
+    } catch (error) {
+      if (isPermanentTelegramClientError(error)) {
+        return { ok: false, summaryText: `Could not unban ${plainUserLabel(resolved)}: ${error.telegramDescription || error.message}` };
+      }
+      throw error;
+    }
+    const priorBan = [...eventsByTypes(this.store, ['ban_executed'])].reverse().find((event) => (
+      event.payload?.provenance !== 'automatic_evidence_policy'
+      && sameChat(eventChatKey(event), chatId)
+      && this.banEventTargets(event, resolved.id)
+    ));
+    if (priorBan && !this.autoBanOverturned(priorBan.id)) {
+      const overturnEvent = await this.record('review_overturned', { ...message, from: resolved }, {
+        target_event_id: priorBan.id,
+        evidence_root_ids: this.localProtectionLineage(priorBan),
+        review_decision: 'reject',
+        reviewed_target: resolved,
+        reviewed_target_key: targetKey(resolved),
+        target_chat_id: String(chatId),
+        correction_source: 'telegram_admin_auto_ban_override',
+        local_override: true,
+        moderator: actor,
+        admin_verified: true,
+        retracted: true,
+        reason: boundedText(reason || 'admin unbanned user via AI co-admin', 300),
+        evidence: [`Current group admin unbanned user via AI co-admin for ban ${priorBan.id}`]
+      }, { writeDkg: false });
+      const banDenied = sharingDenied(priorBan.payload || {});
+      if (!banDenied && this.banContextSharingAllowed(chatId) && !this.config.testMode) {
+        const isNativeBan = priorBan.payload?.source === 'native_chat_member_admin_ban'
+          || priorBan.payload?.enforcement_observed_from === 'telegram_chat_member';
+        const withdrawal = isNativeBan
+          ? banWithdrawalRecord({ banEvent: priorBan, unbanEvent: overturnEvent, config: this.config })
+          : botBanWithdrawalRecord({ banEvent: priorBan, unbanEvent: overturnEvent, config: this.config });
+        await this.enqueueCommunityEvidenceRecord(withdrawal);
+      }
+    }
+    await this.record('unban_executed', { ...message, from: resolved }, {
+      target: resolved,
+      target_key: targetKey(resolved),
+      target_chat_id: String(chatId),
+      moderator: actor,
+      reason: boundedText(reason || 'admin unbanned user via AI co-admin', 300),
+      source: 'ai_admin_agent',
+      local_only: true
+    }, { writeDkg: false });
+    return { ok: true, summaryText: `✅ Unbanned ${plainUserLabel(resolved)} from this group (unbanning permits return; it cannot add the user back).` };
+  }
+
+  async coAdminDeleteMessage(message = {}, actor = {}, { reason = '' } = {}, { isLiveChatAdmin = false } = {}) {
+    const chatId = message.chat?.id;
+    const isGroupChat = PUBLIC_CHAT_TYPES.has(message.chat?.type) || Number(chatId) < 0;
+    if (!isGroupChat) return { ok: false, summaryText: 'Deleting messages must be run inside the group chat.' };
+    if (!isLiveChatAdmin) return { ok: false, summaryText: 'Only current Telegram administrators of this group can delete messages.' };
+    const targetMsgId = message.reply_to_message?.message_id;
+    if (!targetMsgId) return { ok: false, summaryText: 'Reply directly to the message you want me to delete.' };
+    if (!await this.hasDeleteRights(chatId)) return { ok: false, summaryText: 'TRACaBot needs Telegram "Delete messages" permission in this group first.' };
+    try {
+      await this.deleteMessage(chatId, targetMsgId);
+    } catch (error) {
+      if (isPermanentTelegramClientError(error)) {
+        return { ok: false, summaryText: `Could not delete that message: ${error.telegramDescription || error.message}` };
+      }
+      throw error;
+    }
+    await this.record('message_deleted_by_admin_directive', message, {
+      deleted_message_id: targetMsgId,
+      target_chat_id: String(chatId),
+      moderator: actor,
+      reason: boundedText(reason || 'deleted by admin directive', 300),
+      source: 'ai_admin_agent',
+      local_only: true
+    }, { writeDkg: false });
+    return { ok: true, summaryText: '🧹 Deleted the replied message.' };
+  }
+
+  async coAdminRunMaintenance(task = '', { isBotOwner = false, isConfiguredAdmin = false, isLiveChatAdmin = false, chatId = '' } = {}) {
+    const normalizedTask = String(task || '').trim().toLowerCase();
+    const isGroupChat = PUBLIC_CHAT_TYPES.has(String(chatId)) || Number(chatId) < 0;
+    if (normalizedTask === 'refresh_capabilities') {
+      if (!isGroupChat) return { ok: false, summaryText: 'Capability refresh must be run inside a group chat.' };
+      if (!isLiveChatAdmin && !isBotOwner && !isConfiguredAdmin) {
+        return { ok: false, summaryText: 'Only current Telegram administrators of this group can refresh capabilities.' };
+      }
+      this.chatAdmins.delete(String(chatId));
+      const [caps, admins] = await Promise.all([
+        this.getGroupCapabilities(chatId, { force: true }),
+        this.getChatAdmins(chatId)
+      ]);
+      return {
+        ok: true,
+        summaryText: `🔄 Refreshed group capabilities: ${groupCapabilityStatusLabel(caps)} · restrict/ban ${caps.canRestrictMembers ? '✅' : '❌'} · delete ${caps.canDeleteMessages ? '✅' : '❌'} · ${admins.length} live admin(s) cached.`
+      };
+    }
+    if (!isBotOwner && !isConfiguredAdmin) {
+      return { ok: false, summaryText: 'Runtime maintenance tasks (storage prune, outbox flush, evidence promotion, proactive scan, DKG reload) are restricted to configured bot owners/global admins.' };
+    }
+    if (normalizedTask === 'prune_storage') {
+      const prunedRisk = this.store.pruneRiskChecks?.() || 0;
+      const prunedObserved = this.store.pruneObservedMessages?.() || 0;
+      const prunedUpdates = this.store.pruneTelegramUpdates?.() || 0;
+      const stats = this.store.storageStats?.();
+      return {
+        ok: true,
+        summaryText: `🧹 Storage prune complete: removed ${prunedRisk} risk_check row(s), ${prunedObserved} old observed message(s), and ${prunedUpdates} Telegram update(s).${stats ? ` Remaining events: ${stats.totalEvents}.` : ''}`
+      };
+    }
+    if (normalizedTask === 'flush_outbox') {
+      await flushFederationQueue({ store: this.store, config: this.config }).catch(() => null);
+      await this.kickCommunityEvidenceProjection?.();
+      await this.kickForwardedCuration?.(true);
+      const stats = this.store.communityEvidenceStats?.() || {};
+      return {
+        ok: true,
+        summaryText: `📤 Flushed projection & federation queues. Projection outbox: ${stats.pending || 0} pending, ${stats.sent || 0} sent, ${stats.error || 0} error.`
+      };
+    }
+    if (normalizedTask === 'promote_evidence') {
+      const result = await promoteEligibleEvidence({
+        store: this.store,
+        dkg: this.dkg,
+        config: this.config,
+        consentFor: (cid) => this.banContextSharingAllowed(cid)
+      });
+      return {
+        ok: true,
+        summaryText: `🧬 Evidence promotion cycle finished (${result?.promoted ?? 0} promoted).`
+      };
+    }
+    if (normalizedTask === 'proactive_scan') {
+      this.nextProactiveScanAt = 0;
+      await this.proactiveScan();
+      return { ok: true, summaryText: `🔍 Completed an immediate proactive scan across ${this.observedUsers.size} observed member entry/entries.` };
+    }
+    if (normalizedTask === 'reload_dkg') {
+      await this.dkg.ensureContextGraph();
+      const [status, health] = await Promise.all([
+        this.dkg.runtimeStatus().catch(() => null),
+        Promise.resolve(this.dkg.healthSnapshot?.() || null)
+      ]);
+      return {
+        ok: true,
+        summaryText: `🔗 DKG connection checked: ${status?.ok ? `✅ ${status.dkgReleaseVersion || 'reachable'}` : '⚠️ unreachable'}${health ? ` (${health.queryCircuitOpen ? 'circuit open' : 'circuit closed'})` : ''}.`
+      };
+    }
+    return { ok: false, summaryText: `Unknown maintenance task "${normalizedTask}". Supported tasks: prune_storage, flush_outbox, promote_evidence, proactive_scan, refresh_capabilities, reload_dkg.` };
+  }
+
+  async coAdminManageControls(message = {}, actor = {}, params = {}, { isGroupChat = false, isLiveChatAdmin = false } = {}) {
+    const op = String(params.operation || 'controls').trim().toLowerCase();
+    const userId = String(actor.id || '');
+    if (op === 'controls') {
+      const view = await this.controlsView(userId);
+      return { ok: true, summaryText: view.text };
+    }
+    if (op === 'recent_autobans') {
+      const view = await this.recentAutoBansView(userId);
+      return { ok: true, summaryText: view.text };
+    }
+    if (op === 'list_appeals') {
+      if (isGroupChat) {
+        return { ok: true, summaryText: 'Private appeal details are not posted in the group. Open a private chat with me and ask to review appeals or send /appeals.' };
+      }
+      const view = await this.appealsView(userId);
+      return { ok: true, summaryText: view.text };
+    }
+    if (op === 'resolve_appeal') {
+      if (isGroupChat) {
+        return { ok: false, summaryText: 'Resolve private appeals in a private chat with me so appellant details stay private.' };
+      }
+      const appealRef = String(params.appeal_ref || '').trim();
+      const decision = String(params.decision || '').toLowerCase().includes('overturn') ? 'overturn' : 'uphold';
+      if (!appealRef) return { ok: false, summaryText: 'Provide the appeal reference (for example ap-123456) to resolve an appeal.' };
+      const res = await this.resolveAppeal({ appealRef, admin: actor, decision, reason: String(params.reason || ''), sourceChat: message.chat || {} });
+      return {
+        ok: res.ok,
+        summaryText: res.ok
+          ? (decision === 'overturn'
+            ? (res.unban?.ok ? `✅ Appeal ${appealRef} overturned and Telegram unban completed.` : `⚠️ Appeal ${appealRef} overturned locally; Telegram unban is pending retry.`)
+            : `✅ Appeal ${appealRef} upheld.`)
+          : `Could not resolve appeal ${appealRef}: ${res.error || 'failed'}.`
+      };
+    }
+    if (op === 'retry_unban') {
+      const appealRef = String(params.appeal_ref || '').trim();
+      if (!appealRef) return { ok: false, summaryText: 'Provide the appeal reference to retry unban.' };
+      const res = await this.retryAppealUnban(appealRef, actor, message.chat || {});
+      return { ok: res.ok, summaryText: res.ok ? `✅ Telegram unban retry completed for ${appealRef}.` : `⚠️ Unban retry failed for ${appealRef}: ${res.error || 'failed'}.` };
+    }
+    if (op === 'setup_status') {
+      if (!isGroupChat) return { ok: false, summaryText: 'Ask me inside a group chat for its group setup and source-sharing consent status.' };
+      if (!isLiveChatAdmin) return { ok: false, summaryText: 'Only a current admin of this group can inspect or change group setup.' };
+      const chatId = message.chat?.id;
+      const caps = await this.getGroupCapabilities(chatId).catch(() => null);
+      const hosted = (this.config.hostedGroupAllowlist || []).map(String).includes(String(chatId));
+      const operatorConsent = (this.config.shareConsentChats || []).map(String).includes(String(chatId));
+      return {
+        ok: true,
+        summaryText: `Group setup: mode=${caps?.mode || 'unknown'}, hosted self-config=${hosted ? 'allowed' : 'not allowlisted'}, operator consent=${operatorConsent ? 'present' : 'absent'}, source sharing=${this.banContextSharingAllowed(chatId) ? 'eligible' : 'off'}.`
+      };
+    }
+    return { ok: false, summaryText: 'Supported controls operations: controls, recent_autobans, list_appeals, resolve_appeal, retry_unban, setup_status.' };
+  }
+
+  async handleNaturalLanguageRequest(message, { directPrivateAdmin = false, liveAdminGroups = null } = {}) {
     const rawText = messageText(message);
-    const mentionsBot = /@(?:tracabot|tracethembot)\b/i.test(rawText);
-    const safetyLike = isSafetyQuestion(message) || /\b(?:safe|unsafe|legit(?:imate)?|real|fake|scam(?:mer|ming)?|fraud(?:ster)?|risky?|trusted|trustworthy|blacklisted|flagged|suspicious|sus|dangerous|malicious)\b/i.test(rawText);
-    if (safetyLike) return false;
-    if (!this.shouldHandleNaturalLanguage(message)) return false;
-    const text = rawText.replace(/@(?:tracabot|tracethembot)\b/ig, ' ').trim();
+    const ownBot = normalizeBotUsername(this.ownBotUsername());
+    const mentionRe = ownBot
+      ? new RegExp(`@(?:tracabot|tracethembot|${escapeRegExp(ownBot)})\\b`, 'ig')
+      : /@(?:tracabot|tracethembot)\b/ig;
+    const text = rawText.replace(mentionRe, ' ').trim();
+    const threadKey = this.conversationThreadKey(message);
+    const pendingFollowup = this.pendingAdminFollowups.get(threadKey);
+    const offlineOperationalIntent = /\b(?:restart|reboot|owner\s+health|bot\s+health|check\s+(?:your\s+)?health|check\s+(?:your\s+)?status|prune\s+(?:the\s+)?(?:database|db|storage|risk\s+checks?|old\s+logs?))\b/i.test(text);
+    const isCoAdminIntent = Boolean(pendingFollowup) || isAdminSettingCommandText(text) || isHistoryQueryText(text) || isBannedWordDirectiveText(text) || offlineOperationalIntent;
+    const safetyLike = isSafetyQuestion(message);
+    if (safetyLike && !isCoAdminIntent) return false;
+    if (!directPrivateAdmin && !this.shouldHandleNaturalLanguage(message)) return false;
     const lower = text.toLowerCase();
-    const trusted = await this.isTrustedModerator(message).catch(() => false);
+    const actor = actorFromMessage(message);
+    const isBotOwnerUser = this.isBotOwner(actor);
+    const isGlobalConfiguredAdmin = isBotOwnerUser || this.isConfiguredAdmin(actor);
+    const hasPrivateLiveAdminGroups = message.chat?.type === 'private' && Array.isArray(liveAdminGroups) && liveAdminGroups.length > 0;
+    const trusted = message.chat?.type === 'private'
+      ? (isGlobalConfiguredAdmin || hasPrivateLiveAdminGroups)
+      : await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
+    if (!trusted && !directPrivateAdmin && PUBLIC_CHAT_TYPES.has(message.chat?.type || '') && this.matchActiveBannedWord(message.chat.id, rawText)) {
+      return false;
+    }
     const replyOptions = { reply_to_message_id: message.message_id };
 
-    if (await this.handleDeterministicNaturalLanguage(lower, message, trusted, replyOptions)) {
+    if (await this.handleDeterministicNaturalLanguage(lower, message, trusted, replyOptions, { hasPendingFollowup: Boolean(pendingFollowup), isCoAdminIntent })) {
       return true;
     }
 
-    // Let the LLM agent handle the vast majority of direct addresses (greetings, purpose, help, queries, implicit actions, etc.)
-
-    // Primary agentic path (LLM interprets the request and chooses the right capability)
-    if (this.isDirectlyAddressed(message) || this.isRecentBotNearReply(message)) {
-      if (this.naturalLanguageRateLimited(message)) {
+    // Let the LLM co-admin agent handle free-form directives, settings, lists, diagnostics, controls, grounded history Q&A, and multi-turn clarifications
+    if (directPrivateAdmin || Boolean(pendingFollowup) || this.isDirectlyAddressed(message) || this.isRecentBotNearReply(message)) {
+      if (this.naturalLanguageRateLimited(message, { trusted, hasPendingFollowup: Boolean(pendingFollowup) })) {
         await this.sendInteractiveReply(message.chat.id, 'I’m here. Pick an action below, or use /scan and /report as replies when you need to check or report a specific message.', this.dashboardKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
         return true;
       }
@@ -3373,21 +4415,191 @@ export class TelegramShieldBot {
       this.rememberConversationTurn(message, 'user', rawText);
 
       let responded = false;
+      const chatId = message.chat.id;
+      const isGroupChat = PUBLIC_CHAT_TYPES.has(message.chat?.type) || Number(chatId) < 0;
 
       try {
-        const agentDecision = await this.runAgentTurn(message);
-        const chatId = message.chat.id;
+        const isLiveChatAdmin = isGroupChat
+          ? await this.isTelegramChatAdmin(chatId, message.from?.id, { requireLiveLookup: true }).catch(() => false)
+          : false;
+        const capabilities = isGroupChat
+          ? await this.getGroupCapabilities(chatId).catch(() => null)
+          : null;
+        const allowlistBlocked = isGroupChat && this.chatAutonomousCampaignState(chatId).source === 'not_in_allowlist';
+        const joinAutoRemoveAllowlist = (this.config.joinAutoRemoveChats || []).map(String);
+        const joinAutoRemoveAllowlistBlocked = isGroupChat && joinAutoRemoveAllowlist.length > 0 && !joinAutoRemoveAllowlist.includes(String(chatId));
+        const shareConsentAllowed = isGroupChat
+          && ((this.config.hostedGroupAllowlist || []).map(String).includes(String(chatId))
+            || (this.config.shareConsentChats || []).map(String).includes(String(chatId)));
+        // In private DM, non-configured group admins can inspect controls/status for their own groups,
+        // but global settings/lists still fail closed unless they are configured global admins/owners.
+        const settingsTrusted = isGroupChat ? trusted : isGlobalConfiguredAdmin;
+        const contextPacket = buildCoAdminContextPacket({
+          events: this.store.all(),
+          chatId,
+          chatTitle: message.chat?.title || '',
+          isAdmin: trusted,
+          isBotOwner: isBotOwnerUser,
+          settings: this.currentChatSettingsState(chatId),
+          capabilities,
+          llmStatus: this.llm?.status?.() || null,
+          memorySummary: this.banHistoryMemorySummary(null, chatId),
+          bannedWords: trusted ? this.effectiveBannedWords(chatId) : null,
+          safeDomains: trusted ? this.effectiveSafeDomains(chatId) : null,
+          campaignPatterns: trusted ? this.effectiveCampaignPatterns(chatId) : null
+        });
+        const coAdminHandlers = {
+          applySettings: async (changes) => validateAndApplySettingChanges({
+            changes,
+            currentSettings: this.currentChatSettingsState(chatId),
+            actor,
+            chat: message.chat || { id: chatId },
+            isTrustedAdmin: settingsTrusted,
+            isLiveChatAdmin,
+            isBotOwner: isBotOwnerUser,
+            capabilities,
+            allowlistBlocked,
+            joinAutoRemoveAllowlistBlocked,
+            shareConsentAllowed,
+            applyChange: (change) => this.applySingleAdminSettingChange(message, actor, change)
+          }),
+          manageBannedWords: async ({ operation, phrases, scope }) => validateAndApplyBannedWordAction({
+            operation,
+            phrases,
+            scope,
+            currentRules: this.effectiveBannedWords(chatId),
+            actor,
+            chat: message.chat || { id: chatId },
+            isTrustedAdmin: settingsTrusted,
+            isLiveChatAdmin,
+            isGlobalAdmin: isGlobalConfiguredAdmin,
+            applyEvent: ({ eventType, payload }) => this.record(eventType, message, {
+              ...payload,
+              evidence: [`admin updated ban-on-sight list via AI co-admin (${eventType}: ${payload.phrase || 'clear'})`]
+            }, { writeDkg: false })
+          }),
+          manageSafeDomains: async ({ operation, domains, scope }) => validateAndApplySafeDomainAction({
+            operation,
+            domains,
+            scope,
+            currentRules: this.effectiveSafeDomains(chatId),
+            actor,
+            chat: message.chat || { id: chatId },
+            isTrustedAdmin: settingsTrusted,
+            isLiveChatAdmin,
+            isGlobalAdmin: isGlobalConfiguredAdmin,
+            applyEvent: ({ eventType, payload }) => this.record(eventType, message, {
+              ...payload,
+              evidence: [`admin updated safe domains list via AI co-admin (${eventType}: ${payload.domain || 'clear'})`]
+            }, { writeDkg: false })
+          }),
+          manageCampaignPatterns: async ({ operation, patterns, scope }) => validateAndApplyCampaignPatternAction({
+            operation,
+            patterns,
+            scope,
+            currentRules: this.effectiveCampaignPatterns(chatId),
+            actor,
+            chat: message.chat || { id: chatId },
+            isTrustedAdmin: settingsTrusted,
+            isLiveChatAdmin,
+            isGlobalAdmin: isGlobalConfiguredAdmin,
+            applyEvent: ({ eventType, payload }) => this.record(eventType, message, {
+              ...payload,
+              evidence: [`admin updated campaign patterns list via AI co-admin (${eventType}: ${payload.pattern || 'clear'})`]
+            }, { writeDkg: false })
+          }),
+          queryHistory: async (params) => this.executeCoAdminHistoryQuery(params, chatId, trusted),
+          unmuteUser: async (params) => this.coAdminUnmuteUser(message, actor, params, { isLiveChatAdmin }),
+          unbanUser: async (params) => this.coAdminUnbanUser(message, actor, params, { isLiveChatAdmin }),
+          deleteRepliedMessage: async (params) => this.coAdminDeleteMessage(message, actor, params, { isLiveChatAdmin }),
+          checkStatus: async () => {
+            if (!trusted) return { ok: false, summaryText: 'Capability status details are restricted to chat admins.' };
+            if (isGroupChat) return { ok: true, summaryText: await this.formatStatus(message) };
+            const view = await this.protectionStatusView(actor.id || '');
+            return { ok: true, summaryText: view.text };
+          },
+          checkHealth: async () => {
+            if (!isBotOwnerUser) return { ok: false, summaryText: 'Owner health diagnostics are restricted to configured bot owners (set TRACABOT_BOT_OWNER_IDS in .env).' };
+            const healthText = await this.formatOwnerHealth();
+            if (!isGroupChat) return { ok: true, summaryText: healthText };
+            try {
+              await this.send(actor.id, healthText, { private: true });
+              return { ok: true, summaryText: 'Sent full owner health diagnostics to your private chat.' };
+            } catch {
+              return { ok: false, summaryText: 'Open a private chat with me and ask for owner health so internal metrics are not posted in the group.' };
+            }
+          },
+          restartBot: async ({ reason = '', confirmed = false } = {}) => {
+            if (!isBotOwnerUser || confirmed !== true) {
+              return { ok: false, summaryText: 'Restarting TRACaBot is restricted to configured bot owners and requires explicit confirmation.' };
+            }
+            return this.requestGracefulRestart({ actor, chat: message.chat || { id: chatId }, reason });
+          },
+          runMaintenance: async ({ task = '' } = {}) => this.coAdminRunMaintenance(task, {
+            isBotOwner: isBotOwnerUser,
+            isConfiguredAdmin: isGlobalConfiguredAdmin,
+            isLiveChatAdmin,
+            chatId
+          }),
+          manageControls: async (params) => {
+            if (!trusted) return { ok: false, summaryText: 'Protection controls are restricted to chat admins.' };
+            return this.coAdminManageControls(message, actor, params, { isGroupChat, isLiveChatAdmin });
+          },
+          exactCheck: async ({ subject = '' } = {}) => {
+            if (!trusted) return { ok: false, summaryText: 'Exact-subject checks are restricted to chat admins or owners.' };
+            await this.handleCheckCommand({ ...message, text: `/check ${String(subject || '').trim()}`.trim() });
+            return { ok: true, summaryText: '' };
+          },
+          postSafeTip: async () => {
+            if (isGroupChat && !isLiveChatAdmin) return { ok: false, summaryText: 'Only current Telegram administrators of this group can post a safe tip.' };
+            const tip = (await this.generateSafeTip().catch(() => null)) || 'Stay on TRAC: verify through official channels. Never trust unsolicited DMs asking for wallet actions.';
+            return { ok: true, summaryText: `🛡️ ${tip}` };
+          }
+        };
+        const coAdminTurn = await runCoAdminTurn({
+          messageText: text || rawText,
+          replyText: messageText(message.reply_to_message || {}),
+          sender: actor,
+          chatId: String(chatId),
+          chatTitle: message.chat?.title || '',
+          isAdmin: trusted,
+          isLiveChatAdmin,
+          isBotOwner: isBotOwnerUser,
+          chat: message.chat || { id: chatId },
+          history: this.conversationContext(message),
+          pendingKey: threadKey,
+          pendingFollowup,
+          pendingStore: this.pendingAdminFollowups,
+          contextPacket,
+          llm: this.llm,
+          maxChars: Math.max(this.chatConversationMaxChars(chatId) || 700, 1400),
+          handlers: {
+            ...coAdminHandlers,
+            delegateStep: async (action, parameters) => {
+              const res = await this.executeAgentAction(action, parameters || {}, message, trusted, replyOptions);
+              return res?.handled ? { ok: true, summaryText: '' } : { ok: false, summaryText: '' };
+            }
+          }
+        });
 
-        if (agentDecision.action === 'ignore') {
-          await this.sendInteractiveReply(chatId, offTopicRedirect(), this.dashboardKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
+        if (coAdminTurn.handled) {
+          if (coAdminTurn.reply) {
+            this.rememberConversationTurn(message, 'assistant', coAdminTurn.reply);
+            await this.send(chatId, coAdminTurn.reply, replyOptions);
+          }
           responded = true;
-        } else if (agentDecision.needs_clarification) {
-          await this.sendEphemeral(chatId, agentDecision.needs_clarification, replyOptions);
-          responded = true;
-        } else {
-          const result = await this.executeAgentAction(agentDecision.action, agentDecision.parameters || {}, message, trusted, replyOptions);
-          if (result && result.handled) {
+        } else if (!coAdminTurn.handled && coAdminTurn.delegateAction) {
+          if (coAdminTurn.delegateAction === 'ignore') {
+            await this.sendInteractiveReply(chatId, offTopicRedirect(), this.dashboardKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
             responded = true;
+          } else if (coAdminTurn.needs_clarification) {
+            await this.sendEphemeral(chatId, coAdminTurn.needs_clarification, replyOptions);
+            responded = true;
+          } else {
+            const result = await this.executeAgentAction(coAdminTurn.delegateAction, coAdminTurn.parameters || {}, message, trusted, replyOptions);
+            if (result && result.handled) {
+              responded = true;
+            }
           }
         }
 
@@ -3422,9 +4634,10 @@ export class TelegramShieldBot {
   async generalConversationReply(message) {
     const fallback = offTopicRedirect();
     if (!this.llm || !this.chatConversationalEnabled(message?.chat?.id)) return fallback;
-    const prompt = buildGeneralPrompt({ message, maxChars: this.config.conversationMaxChars, history: this.conversationContext(message) });
+    const maxChars = this.chatConversationMaxChars(message?.chat?.id);
+    const prompt = buildGeneralPrompt({ message, maxChars, history: this.conversationContext(message) });
     const response = await this.llm.complete(prompt).catch(() => ({ ok: false, text: '' }));
-    const reply = sanitizeGeneralReply(response.text, { maxChars: this.config.conversationMaxChars, fallback });
+    const reply = sanitizeGeneralReply(response.text, { maxChars, fallback });
     this.rememberConversationTurn(message, 'assistant', reply || fallback);
     return reply || fallback;
   }
@@ -3524,7 +4737,7 @@ export class TelegramShieldBot {
     if (!context) return false;
     const chatId = message.chat.id;
     const replyOptions = { reply_to_message_id: message.message_id };
-    const trusted = await this.isTrustedModerator(message).catch(() => false);
+    const trusted = await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
     const explicitAdminDecision = /\b(confirm(?:ed)?\s+(?:scam|flag)|uphold(?:ed)?\s+(?:scam|flag)|reject(?:ed)?\s+(?:flag|as\s+not\s+(?:a\s+)?scam)|overturn(?:ed)?|false\s+positive|not\s+(?:a\s+)?scam)\b/i.test(messageText(message));
     const classified = await this.classifyAlertReply(message, context, trusted);
     if (!classified) return false;
@@ -3653,7 +4866,7 @@ export class TelegramShieldBot {
     }
 
     if (action === 'explain_event' || action === 'why') {
-      if (!trusted && !await this.isTrustedModerator(message)) {
+      if (!trusted && !await this.isTrustedModerator(message, { requireLiveLookup: true })) {
         await this.sendInteractiveReply(chatId, '⚠️ Event explanations are restricted to configured admins or Telegram chat admins.', this.mainNavKeyboard(message.from?.id || message.from?.username || ''), replyOptions);
         return { handled: true, denied: true };
       }
@@ -3718,7 +4931,18 @@ export class TelegramShieldBot {
     // Phase 8: many of these are now also handled implicitly via context in the cases below.
     if (action === 'mute') {
       if (!trusted) await this.sendEphemeral(chatId, 'Admin-only. I can scan or report suspicious users, but muting requires a trusted moderator.', replyOptions);
-      else await this.handleMuteCommand({ ...message, text: `/mute ${parameters.duration || ''} ${parameters.reason || ''}`.trim() });
+      else {
+        const rawTarget = typeof parameters.target === 'string'
+          ? parameters.target
+          : (parameters.target?.username
+            ? `@${String(parameters.target.username).replace(/^@/, '')}`
+            : (parameters.target?.id ? String(parameters.target.id) : ''));
+        const muteArgs = [rawTarget, parameters.duration || '', parameters.reason || '']
+          .map((part) => String(part || '').trim())
+          .filter(Boolean)
+          .join(' ');
+        await this.handleMuteCommand({ ...message, text: `/mute ${muteArgs}`.trim() });
+      }
       return { handled: true };
     }
 
@@ -3736,7 +4960,8 @@ export class TelegramShieldBot {
         const scanInput = {
           telegramUserId: parameters.target?.id || '',
           username: parameters.target?.username || '',
-          text: message.text || '',
+          // The asker's words are not evidence about the target.
+          text: '',
           label: parameters.target?.label || ''
         };
         const result = await svc.scanTarget(scanInput);
@@ -3779,21 +5004,23 @@ export class TelegramShieldBot {
     }
 
     if (action === 'review' && trusted) {
-      // Phase 8: Real implicit review (confirm/reject) from admin context after flag
+      // Phase 8: Real implicit review (confirm/reject/hide/unhide) from admin context after flag
       const repliedMsgId = message.reply_to_message?.message_id;
       const key = repliedMsgId ? `${chatId}:${repliedMsgId}` : null;
-      const eventId = parameters.event_id || parameters.eventId || parameters.target_event_id || (key ? this.reviewMessageEvents.get(key) : null);
-      const decisionRaw = (parameters.decision || parameters.verdict || '').toLowerCase();
+      let eventId = parameters.event_id || parameters.eventId || parameters.target_event_id || (key ? this.reviewMessageEvents.get(key) : null);
+      if (!eventId && parameters.target) {
+        const resolvedReviewTarget = this.resolveNumericTargetForChat(message, parameters.target, chatId) || (typeof parameters.target === 'object' ? parameters.target : { username: String(parameters.target).replace(/^@/, '') });
+        const matchedReview = this.pendingReviewItems({ chatId, scope: 'current' }).find((event) => eventMatchesTarget(event, resolvedReviewTarget));
+        if (matchedReview) eventId = matchedReview.id;
+      }
+      const decisionRaw = String(parameters.decision || parameters.verdict || '').toLowerCase();
+      const isHide = decisionRaw === 'hide' || decisionRaw === 'hidden';
+      const isUnhide = decisionRaw === 'unhide' || decisionRaw === 'show';
       const isReject = decisionRaw.includes('reject') || decisionRaw.includes('overturn') || decisionRaw.includes('false') || decisionRaw.includes('fake') || decisionRaw.includes('not');
       const isConfirm = decisionRaw.includes('confirm') || decisionRaw.includes('uphold') || decisionRaw.includes('real') || decisionRaw.includes('yes');
 
       if (!eventId) {
-        await this.sendEphemeral(chatId, 'Understood — you want to review. Please include the event ID or reply directly to the flag message.', replyOptions);
-        return { handled: true };
-      }
-
-      if (!isReject && !isConfirm) {
-        await this.sendEphemeral(chatId, 'I need an explicit verdict before recording a review. Say “confirm scam” or “reject as not a scam”.', replyOptions);
+        await this.sendEphemeral(chatId, 'Understood — you want to review. Please include the event ID, target @username, or reply directly to the flag message.', replyOptions);
         return { handled: true };
       }
 
@@ -3804,6 +5031,25 @@ export class TelegramShieldBot {
       }
       if (targetEvent.chat?.id && message.chat?.id && String(targetEvent.chat.id) !== String(message.chat.id)) {
         await this.sendEphemeral(chatId, 'That review item belongs to a different chat. Reopen Reviews in the original chat before recording a decision.', replyOptions);
+        return { handled: true };
+      }
+
+      if (isHide || isUnhide) {
+        const hidden = isHide;
+        const reviewedTarget = targetEvent.user || targetEvent.payload?.target || {};
+        await this.record(hidden ? 'review_hidden' : 'review_unhidden', message, {
+          target_event_id: targetEvent.id,
+          reviewed_target: reviewedTarget,
+          review_chat_id: chatId,
+          moderator: actorFromMessage(message),
+          evidence: [`admin ${hidden ? 'hid' : 'unhid'} review ${shortId(targetEvent.id)} in this channel via AI co-admin`]
+        }, { writeDkg: false });
+        await this.sendEphemeral(chatId, hidden ? `🙈 Hidden pending review ${shortId(targetEvent.id)} in this channel.` : `👁️ Unhidden pending review ${shortId(targetEvent.id)} in this channel.`, replyOptions);
+        return { handled: true };
+      }
+
+      if (!isReject && !isConfirm) {
+        await this.sendEphemeral(chatId, 'I need an explicit verdict before recording a review. Say “confirm scam”, “reject as not a scam”, or “hide review”.', replyOptions);
         return { handled: true };
       }
 
@@ -3851,9 +5097,10 @@ export class TelegramShieldBot {
     if (!this.shouldSendConversation(message, target, risk, explicit)) return '';
     const fallback = fallbackSafetyReply({ target, risk, event });
     if (!this.llm) return fallback;
-    const prompt = buildSafetyPrompt({ message, target, risk, event, maxChars: this.config.conversationMaxChars });
+    const maxChars = this.chatConversationMaxChars(message?.chat?.id);
+    const prompt = buildSafetyPrompt({ message, target, risk, event, maxChars });
     const response = await this.llm.complete(prompt).catch(() => ({ ok: false, text: '' }));
-    return sanitizeSafetyReply(response.text, { risk, maxChars: this.config.conversationMaxChars, fallback });
+    return sanitizeSafetyReply(response.text, { risk, maxChars, fallback });
   }
 
   async extractDmReportWithLlm(text, message) {
@@ -3892,7 +5139,7 @@ export class TelegramShieldBot {
     const hasDmContext = DM_REPORT_RE.test(contextText) || Boolean(message.forward_from || message.forward_sender_name || message.forward_from_chat) || /\b(?:impersonat|pretend|fake|unsolicited)\b/i.test(text);
     const hasRequest = DM_SCAM_REQUEST_RE.test(text) || Boolean(wallets.length || domains.length || scamRequest);
     const hasAlias = Boolean(reportedAlias);
-    const trusted = await this.isTrustedModerator(message).catch(() => false);
+    const trusted = await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
     const boundIdentity = Boolean(message.forward_from?.id || message.forward_from?.username || /@\w{3,32}/.test(text));
     const verifiableIndicator = Boolean(wallets.length || domains.length || message.forward_from?.id || message.forward_from?.username);
     let confidence = 35;
@@ -3954,6 +5201,863 @@ export class TelegramShieldBot {
     };
   }
 
+  isForwardedReportCandidate(message = {}) {
+    const hasOrigin = Boolean(message.forward_origin || message.forward_from || message.forward_from_chat || message.forward_sender_name);
+    return message.chat?.type === 'private' && Boolean(message.from) && hasOrigin;
+  }
+
+  forwardedNoticeAllowed(submitterId = '', now = Date.now()) {
+    const key = String(submitterId || 'unknown');
+    const previous = this.forwardedNoticeAt.get(key) || 0;
+    if (now - previous < FORWARDED_REPORT_LIMITS.noticeWindowMs) return false;
+    this.forwardedNoticeAt.delete(key);
+    this.forwardedNoticeAt.set(key, now);
+    while (this.forwardedNoticeAt.size > 500) {
+      this.forwardedNoticeAt.delete(this.forwardedNoticeAt.keys().next().value);
+    }
+    return true;
+  }
+
+  async handleForwardedReport(message = {}) {
+    const submitterId = String(message.from?.id || '');
+    const origin = parseForwardedOrigin(message, submitterId);
+    return this.submitForwardedReport({
+      message,
+      contentMessage: message,
+      origin,
+      submitterId,
+      route: 'private_forward',
+      receiptMode: 'private'
+    });
+  }
+
+  botMentionEntity(message = {}) {
+    const text = messageText(message);
+    const username = this.ownBotUsername();
+    const entities = [...(message.entities || []), ...(message.caption_entities || [])]
+      .filter((entity) => entity && Number.isInteger(entity.offset) && Number.isInteger(entity.length))
+      .sort((a, b) => a.offset - b.offset);
+    for (const entity of entities) {
+      if (entity.type === 'text_mention' && entity.user?.id !== undefined
+        && (String(entity.user.id) === String(this.botId || '')
+          || (username && normalizeBotUsername(entity.user.username) === username))) {
+        return { entity, text: text.slice(entity.offset, entity.offset + entity.length) };
+      }
+      if (entity.type === 'mention') {
+        const token = normalizeBotUsername(text.slice(entity.offset, entity.offset + entity.length));
+        if (username && token === username) return { entity, text: text.slice(entity.offset, entity.offset + entity.length) };
+      }
+      if (entity.type === 'bot_command') {
+        const token = text.slice(entity.offset, entity.offset + entity.length);
+        if (username && new RegExp(`@${escapeRegExp(username)}$`, 'i').test(token)) {
+          return { entity, text: token };
+        }
+      }
+    }
+    if (!username) return null;
+    const match = new RegExp(`(?<![\\w@.])@${escapeRegExp(username)}\\b`, 'i').exec(text);
+    return match ? { entity: null, text: match[0] } : null;
+  }
+
+  mentionRemainder(message = {}) {
+    const text = messageText(message);
+    const mention = this.botMentionEntity(message);
+    if (!mention) return text.trim();
+    if (mention.entity) {
+      return `${text.slice(0, mention.entity.offset)} ${text.slice(mention.entity.offset + mention.entity.length)}`
+        .replace(/\s+/g, ' ').trim();
+    }
+    return text.replace(mention.text, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  async handleGroupReportMention(message = {}) {
+    const chatType = message.chat?.type;
+    const isGroup = chatType === 'group' || chatType === 'supergroup'
+      || (!chatType && Number(message.chat?.id || 0) < 0);
+    if (!isGroup) return false;
+    if (!message.from || message.from.is_bot === true) return false;
+    if (this.botId && String(message.from.id || '') === String(this.botId)) return false;
+    if (!this.botMentionEntity(message)) return false;
+    const submitterId = String(message.from.id || '');
+    const remainder = this.mentionRemainder(message);
+    if (!message.reply_to_message) {
+      if (!remainder) {
+        if (this.forwardedNoticeAllowed(submitterId)) {
+          await this.send(message.chat.id, 'Reply to the message and tag me to report it.', { reply_to_message_id: message.message_id });
+        }
+        return true;
+      }
+      if (!/^report\s*[:–-]\s+/i.test(remainder)) return false;
+      const contentText = remainder.replace(/^report\s*[:–-]\s+/i, '').trim();
+      if (!contentText) {
+        if (this.forwardedNoticeAllowed(submitterId)) {
+          await this.send(message.chat.id, 'Reply to the message and tag me to report it.', { reply_to_message_id: message.message_id });
+        }
+        return true;
+      }
+      await this.submitForwardedReport({
+        message,
+        contentMessage: { ...message, text: contentText },
+        origin: {
+          attributable: false,
+          target: null,
+          originType: 'group_mention_text',
+          originRef: '',
+          originDate: 0,
+          conflict: false,
+          selfForward: false,
+          botOrigin: false,
+          limitation: 'The report text was supplied without a replied message; no sender identity is inferred from names or @mentions.'
+        },
+        submitterId,
+        route: 'group_mention_text',
+        receiptMode: 'group'
+      });
+      return true;
+    }
+    if (ASKS_QUESTION_RE.test(remainder) && SAFETY_TERM_RE.test(remainder) && !/\breport\b/i.test(remainder)) return false;
+    if (!/\breport\b/i.test(remainder) && (
+      isAdminSettingCommandText(remainder)
+      || isHistoryQueryText(remainder)
+      || isBannedWordDirectiveText(remainder)
+      || /\b(?:unmute|mute|unban|delete\s+(?:this|that|the)?\s*message|remove\s+(?:this|that|the)?\s*message|whitelist|allowlist|safe\s+domains?|campaign\s+patterns?|safe\s+tip|daily\s+tip|restart|reboot|health|status|prune|flush|promote|refresh|controls|exact\s+check|false\s+positive|not\s+(?:a\s+)?scam(?:mer)?|overturn|reject\s+flag|confirm\s+scam)\b/i.test(remainder)
+    )) return false;
+    const repliedFrom = message.reply_to_message.from;
+    if ((repliedFrom?.is_bot === true && !message.reply_to_message.sender_chat) || (this.botId && String(repliedFrom?.id || '') === String(this.botId))) {
+      // Preserve existing alert/review replies; never target the bot as the accused.
+      return false;
+    }
+    const origin = reportOriginFromReply(message, { submitterId, botId: this.botId });
+    if (!origin) return false;
+    if (origin.botOrigin) {
+      if (this.forwardedNoticeAllowed(submitterId)) {
+        await this.send(message.chat.id, 'Reply to the suspicious message itself and tag me to report it.', { reply_to_message_id: message.message_id });
+      }
+      return true;
+    }
+    const result = await this.submitForwardedReport({
+      message,
+      contentMessage: message.reply_to_message,
+      origin,
+      submitterId,
+      route: 'group_mention_reply',
+      receiptMode: 'group'
+    });
+    if (result?.accepted && await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false)) {
+      await this.handleMentionReplyScan(message);
+    }
+    return true;
+  }
+
+  async submitForwardedReport({ message = {}, contentMessage = {}, origin = {}, submitterId = '', route = 'private_forward', receiptMode = 'private' } = {}) {
+    const now = Date.now();
+    if (!submitterId || message.from?.is_bot === true || message.sender_chat) {
+      if (submitterId && this.forwardedNoticeAllowed(submitterId, now)) {
+        await this.send(message.chat.id, formatForwardedDenial('unsupported'), { reply_to_message_id: message.message_id });
+      }
+      return null;
+    }
+    const content = forwardedContent(contentMessage);
+    if (origin.selfForward || origin.botOrigin || !content.text) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        const reason = origin.selfForward ? 'self_forward' : origin.botOrigin ? 'bot_origin' : 'unsupported';
+        await this.send(message.chat.id, formatForwardedDenial(reason), { reply_to_message_id: message.message_id });
+      }
+      return null;
+    }
+    const fingerprint = forwardedFingerprint({ origin, content: content.text, submitterId });
+    let precheck;
+    try {
+      precheck = this.store.precheckForwardedReport({
+        fingerprint: fingerprint.fingerprint,
+        submitterId,
+        targetUserId: origin.attributable ? origin.target.id : '',
+        limits: FORWARDED_REPORT_LIMITS,
+        now
+      });
+    } catch {
+      precheck = { allowed: false, duplicate: false, reason: 'storage_error' };
+    }
+    if (precheck?.duplicate) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        await this.send(message.chat.id, formatForwardedReceipt({
+          reportId: precheck.reportId,
+          duplicate: true,
+          origin,
+          mode: receiptMode
+        }), { reply_to_message_id: message.message_id, disable_web_page_preview: true });
+        try { this.store.incrementMetric?.('forwarded_reports_duplicate'); } catch {}
+      }
+      return precheck.report || null;
+    }
+    if (!precheck?.allowed) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        await this.send(message.chat.id, formatForwardedDenial(precheck?.reason || 'storage_error', precheck?.retryAfterMs), { reply_to_message_id: message.message_id });
+        try { this.store.incrementMetric?.(`forwarded_reports_rejected_${precheck?.reason || 'storage_error'}`); } catch {}
+      }
+      return null;
+    }
+    let analysis;
+    try {
+      analysis = this.analyzer({ text: content.text, user: origin.target || {}, globalIntel: null });
+    } catch {
+      analysis = { confidence: 0, scam_type: 'unknown', evidence: [] };
+    }
+    let priorEvidence = [];
+    let priorEvidenceLookup = origin.attributable ? 'unavailable' : 'not_checked';
+    if (origin.attributable && typeof this.dkg.queryProtectionEvidence === 'function') {
+      try {
+        const result = await this.dkg.queryProtectionEvidence({ userId: origin.target.id });
+        if (result?.ok) {
+          priorEvidence = result.evidence || [];
+          priorEvidenceLookup = result.complete === false ? 'partial' : 'available';
+        } else priorEvidenceLookup = 'unavailable';
+      } catch {
+        priorEvidenceLookup = 'unavailable';
+      }
+    }
+    let reliability = reliabilityFromOutcomes({});
+    let corroboration = 0;
+    try {
+      reliability = reliabilityFromOutcomes(this.store.reviewedOutcomesForSubmitter?.(submitterId) || {});
+      corroboration = origin.attributable ? Number(this.store.substantiatedReportsForTarget?.(origin.target.id) || 0) : 0;
+    } catch {
+      reliability = reliabilityFromOutcomes({});
+      corroboration = 0;
+    }
+    const assessment = assessForwardedReport({
+      origin,
+      content: content.text,
+      analysis,
+      priorEvidence,
+      priorEvidenceLookup,
+      corroboration,
+      reliability
+    });
+    let admission;
+    try {
+      admission = this.store.admitForwardedReport({
+        report: {
+          reportId: fingerprint.reportId,
+          fingerprint: fingerprint.fingerprint,
+          submitterId,
+          targetUserId: origin.attributable ? origin.target.id : '',
+          originType: origin.originType,
+          originRef: origin.originRef,
+          originDate: origin.originDate,
+          contentFingerprint: fingerprint.contentFingerprint,
+          contentText: content.text,
+          contentTruncated: content.truncated,
+          sourceChatId: message.chat?.type === 'private' || Number(message.chat?.id) > 0 ? '' : String(message.chat?.id || ''),
+          publicationPolicy: REPORT_PUBLICATION_POLICY_VERSION,
+          assessment
+        },
+        limits: FORWARDED_REPORT_LIMITS,
+        now
+      });
+    } catch {
+      admission = { accepted: false, duplicate: false, reason: 'storage_error' };
+    }
+    if (!admission.accepted && admission.duplicate) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        await this.send(message.chat.id, formatForwardedReceipt({
+          reportId: admission.reportId,
+          duplicate: true,
+          origin,
+          mode: receiptMode
+        }), { reply_to_message_id: message.message_id, disable_web_page_preview: true });
+        try { this.store.incrementMetric?.('forwarded_reports_duplicate'); } catch {}
+      }
+      return admission.report || null;
+    }
+    if (!admission.accepted) {
+      if (this.forwardedNoticeAllowed(submitterId, now)) {
+        await this.send(message.chat.id, formatForwardedDenial(admission.reason, admission.retryAfterMs), { reply_to_message_id: message.message_id });
+        try { this.store.incrementMetric?.(`forwarded_reports_rejected_${admission.reason || 'unknown'}`); } catch {}
+      }
+      return null;
+    }
+    const target = origin.attributable ? { ...origin.target } : null;
+    try {
+      await this.record('forwarded_report_submitted', message, {
+        report_id: admission.reportId,
+        intake_route: route,
+        target,
+        target_key: target ? targetKey(target) : '',
+        target_user_id: target?.id || '',
+        origin_type: origin.originType,
+        attribution: origin.attributable ? 'telegram_user_origin' : 'unattributable',
+        assessment_label: assessment.label,
+        assessment_score: assessment.score,
+        content_indicators: assessment.indicators,
+        prior_evidence_count: assessment.priorEvidence.count,
+        prior_evidence_lookup: assessment.priorEvidence.lookup,
+        corroboration_count: assessment.corroboration.count,
+        reporter_bucket: assessment.reporter.bucket,
+        reporter_weight: assessment.reporter.weight,
+        provisional: true,
+        local_only: true,
+        consent_to_share: false,
+        privacy_opt_out: true,
+        publication_status: 'local_only',
+        content_expires_at: admission.contentExpiresAt,
+        metadata_expires_at: admission.metadataExpiresAt,
+        evidence: [
+          `private ${route.replace(/_/g, ' ')} ${admission.reportId} stored locally`,
+          `assessment ${assessment.label} (${assessment.score}/100); provisional local assessment only`,
+          `origin ${origin.originType}; verifiable user identity ${origin.attributable ? 'present' : 'absent'}`
+        ]
+      }, { writeDkg: false, idempotencyKey: `forwarded-report:${admission.reportId}` });
+    } catch {
+      // The durable intake row is authoritative; do not fail the receipt or
+      // re-admit the report because a secondary audit write failed.
+    }
+    if (target?.id && this.store.markForwardedReportsForReassessment) {
+      try {
+        this.store.markForwardedReportsForReassessment({
+          targetUserId: target.id,
+          exceptReportId: admission.reportId,
+          now,
+          limit: FORWARDED_CURATION_LIMITS.maxReassessRows
+        });
+      } catch {}
+    }
+    this.communityCheckCache.clear();
+    this.communityCheckLastAt.clear();
+    await this.send(message.chat.id, formatForwardedReceipt({
+      reportId: admission.reportId,
+      origin,
+      mode: receiptMode
+    }), { reply_to_message_id: message.message_id, disable_web_page_preview: true });
+    try { this.store.incrementMetric?.('forwarded_reports_accepted'); } catch {}
+    return admission;
+  }
+
+  kickForwardedCuration(force = false) {
+    if (this.forwardedCurationPromise) return this.forwardedCurationPromise;
+    if (!force && Date.now() < this.nextForwardedCurationAt) return null;
+    this.nextForwardedCurationAt = Date.now() + FORWARDED_CURATION_LIMITS.intervalMs;
+    this.forwardedCurationPromise = curateForwardedReports({
+      store: this.store,
+      dkg: this.dkg,
+      config: this.config,
+      now: Date.now(),
+      batchSize: FORWARDED_CURATION_LIMITS.batchSize,
+      logger: console
+    }).then(async (result) => {
+      if (result?.processed) this.communityCheckCache.clear();
+      await this.kickCommunityEvidenceProjection();
+      return result;
+    }).catch((error) => {
+      console.error(`forwarded curation cycle failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { processed: 0, results: [] };
+    }).finally(() => {
+      this.forwardedCurationPromise = null;
+    });
+    return this.forwardedCurationPromise;
+  }
+
+  kickCommunityEvidenceProjection() {
+    if (this.communityEvidencePromise) return this.communityEvidencePromise;
+    this.communityEvidencePromise = projectCommunityEvidence({
+      store: this.store,
+      dkg: this.dkg,
+      config: this.config,
+      now: Date.now(),
+      logger: console
+    }).catch((error) => {
+      console.error(`community evidence projection failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { processed: 0, results: [] };
+    }).finally(() => {
+      this.communityEvidencePromise = null;
+    });
+    return this.communityEvidencePromise;
+  }
+
+  maybeCurateForwardedReports() {
+    return this.kickForwardedCuration(false);
+  }
+
+  async handleForwardedCommand(message = {}) {
+    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
+    if (!isPrivate) {
+      await this.sendCleanCommandReply(message, 'Forwarded report review is private. Open a private chat with this bot and send /forwarded.');
+      return;
+    }
+    if (!this.isBotOwner(message.from || {})) {
+      await this.sendCleanCommandReply(message, 'Forwarded report review is restricted to the configured bot operator.');
+      return;
+    }
+    const botUsername = this.ownBotUsername() || await this.botUsername().catch(() => '');
+    const args = String(message.text || '').replace(commandRegex('forwarded', botUsername), '').trim();
+    if (!args) {
+      let pending;
+      try {
+        pending = this.store.listForwardedReports?.({ status: 'pending', limit: 10 }) || [];
+      } catch {
+        await this.sendCleanCommandReply(message, 'The private forwarded-report store is unavailable.');
+        return;
+      }
+      const lines = ['📥 Provisional local reports', ''];
+      if (!pending.length) lines.push('No pending reports. Intake is automatic; this optional operator view is not required for assessment.');
+      for (const report of pending) {
+        const target = report.target_user_id ? `user ${report.target_user_id}` : 'no verifiable user ID';
+        const automated = report.curation?.category ? `automated ${report.curation.category}` : 'automated pending';
+        lines.push(`• ${report.report_id} · ${ageLabel(report.created_at)} · ${automated} · human unverified · ${target}`);
+      }
+      lines.push('', 'Inspect: /forwarded <id>. Optional human override: /forwarded <id> substantiated|unsubstantiated|false [reason]. Reverse: /forwarded <id> reverse [reason].');
+      lines.push('Automated categories are local suspected data, not human verification. Operator decisions never create a global finding, sanction, federation, skill record, or group notification. A substantiated decision can append only this report’s sanitized report-scoped revision; false/reverse can append a withdrawal when a sent revision exists. Raw content expires after 30 days; minimal metadata after 180 days.');
+      await this.sendCleanCommandReply(message, lines.join('\n'));
+      return;
+    }
+    const [reference = '', action = '', ...reasonParts] = args.split(/\s+/).filter(Boolean);
+    let found;
+    try {
+      found = this.store.getForwardedReport?.(reference) || { found: false, ambiguous: false, report: null };
+    } catch {
+      await this.sendCleanCommandReply(message, 'The private forwarded-report store is unavailable.');
+      return;
+    }
+    if (found.ambiguous) {
+      await this.sendCleanCommandReply(message, 'That report ID prefix matches more than one entry. Use the full report ID.');
+      return;
+    }
+    if (!found.found || !found.report) {
+      await this.sendCleanCommandReply(message, 'Forwarded report not found.');
+      return;
+    }
+    const report = found.report;
+    if (!action) {
+      await this.sendCleanCommandReply(message, formatForwardedReviewDetail(report));
+      return;
+    }
+    if (!['substantiated', 'unsubstantiated', 'false', 'reverse'].includes(action)) {
+      await this.sendCleanCommandReply(message, 'Usage: /forwarded <id> substantiated|unsubstantiated|false|reverse [reason]');
+      return;
+    }
+    const reason = boundedText(reasonParts.join(' ') || (action === 'reverse' ? 'operator reversed the prior forwarded-report decision' : `operator marked forwarded report ${action}`), 500);
+    const reviewerId = String(message.from?.id || message.from?.username || '');
+    if (action === 'reverse') {
+      const effectKey = `forwarded-reverse:${report.report_id}`;
+      let claim;
+      try {
+        claim = this.store.beginEffect?.(effectKey, 'forwarded-report-reversal', { reportId: report.report_id });
+      } catch {
+        await this.sendCleanCommandReply(message, 'The reversal was not saved because storage failed.');
+        return;
+      }
+      if (claim?.completed) {
+        await this.sendCleanCommandReply(message, 'That report was already reversed.');
+        return;
+      }
+      if (claim?.inProgress) {
+        await this.sendCleanCommandReply(message, 'A reversal for that report is already in progress.');
+        return;
+      }
+      if (claim?.uncertain) {
+        await this.sendCleanCommandReply(message, 'The prior reversal outcome is unknown; manual verification is required.');
+        return;
+      }
+      let result;
+      try {
+        result = this.store.reverseForwardedReport?.({ reportId: report.report_id, reviewerId, reason, now: Date.now() }) || { ok: false, error: 'storage_error' };
+      } catch {
+        result = { ok: false, error: 'storage_error' };
+      }
+      if (!result.ok) {
+        try { this.store.failEffect?.(effectKey, result.error); } catch {}
+        const errors = {
+          not_found: 'Forwarded report not found.',
+          already_reversed: 'That report was already reversed.',
+          not_reviewed: 'Only a reviewed report can be reversed.',
+          storage_error: 'The reversal was not saved because storage failed.'
+        };
+        await this.sendCleanCommandReply(message, errors[result.error] || 'The reversal could not be recorded.');
+        return;
+      }
+      try {
+        await this.record('forwarded_report_review_reversed', message, {
+          report_id: report.report_id,
+          prior_status: result.priorStatus,
+          status: 'reversed',
+          target_user_id: report.target_user_id,
+          target_key: report.target_user_id ? `id:${report.target_user_id}` : '',
+          reviewer: { id: message.from?.id || '', username: message.from?.username || '' },
+          reason,
+          provisional: true,
+          local_only: true,
+          consent_to_share: false,
+          privacy_opt_out: true,
+          publication_status: 'local_only',
+          decision_scope: 'private_provisional_queue',
+          admin_verified: false,
+          local_admin_verified: false,
+          evidence: [`operator reversed private forwarded-report outcome for ${report.report_id}`]
+        }, { writeDkg: false, idempotencyKey: `forwarded-reverse-event:${report.report_id}` });
+      } catch {
+        // Row status is authoritative; audit failure must not fake a global result.
+      }
+      try { this.store.completeEffect?.(effectKey, { status: 'reversed', priorStatus: result.priorStatus }); } catch {}
+      this.communityCheckCache.clear();
+      this.communityCheckLastAt.clear();
+      let correctedReport = null;
+      try { correctedReport = this.store.getForwardedReport?.(report.report_id)?.report || null; } catch {}
+      const enqueueResult = correctedReport
+        ? await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord(correctedReport, { config: this.config }), correctedReport)
+        : { enqueued: false, reason: 'report_reference_missing' };
+      await this.sendCleanCommandReply(message, `↩️ Reversed ${report.report_id}. Prior outcome ${result.priorStatus} no longer counts toward reporter reliability or corroboration. No global blacklist, sanction, or group notification was created. ${this.forwardedCorrectionDisposition(enqueueResult)}`);
+      return;
+    }
+    const effectKey = `forwarded-review:${report.report_id}`;
+    let claim;
+    try {
+      claim = this.store.beginEffect?.(effectKey, 'forwarded-report-review', { reportId: report.report_id });
+    } catch {
+      await this.sendCleanCommandReply(message, 'The review was not saved because storage failed.');
+      return;
+    }
+    if (claim?.completed) {
+      await this.sendCleanCommandReply(message, 'That report was already reviewed.');
+      return;
+    }
+    if (claim?.inProgress) {
+      await this.sendCleanCommandReply(message, 'A review decision for that report is already in progress.');
+      return;
+    }
+    if (claim?.uncertain) {
+      await this.sendCleanCommandReply(message, 'The prior review outcome is unknown; manual verification is required.');
+      return;
+    }
+    let result;
+    try {
+      result = this.store.decideForwardedReport?.({ reportId: report.report_id, decision: action, reviewerId, reason, now: Date.now() }) || { ok: false, error: 'storage_error' };
+    } catch {
+      result = { ok: false, error: 'storage_error' };
+    }
+    if (!result.ok) {
+      try { this.store.failEffect?.(effectKey, result.error); } catch {}
+      const errors = {
+        not_found: 'Forwarded report not found.',
+        already_reviewed: 'That report was already reviewed. Use reverse if the decision was wrong.',
+        expired: 'The raw content retention period elapsed, so this report can no longer be reviewed.',
+        invalid_decision: 'Unsupported review decision.',
+        storage_error: 'The review was not saved because storage failed.'
+      };
+      await this.sendCleanCommandReply(message, errors[result.error] || 'The review could not be recorded.');
+      return;
+    }
+    try {
+      await this.record('forwarded_report_reviewed', message, {
+        report_id: report.report_id,
+        decision: action,
+        status: result.status,
+        target_user_id: report.target_user_id,
+        target_key: report.target_user_id ? `id:${report.target_user_id}` : '',
+        reviewer: { id: message.from?.id || '', username: message.from?.username || '' },
+        reason,
+        provisional: true,
+        local_only: true,
+        consent_to_share: false,
+        privacy_opt_out: true,
+        publication_status: 'local_only',
+        decision_scope: 'private_provisional_queue',
+        admin_verified: false,
+        local_admin_verified: false,
+        trust_basis: 'bot_owner_private_queue_review',
+        evidence: [`operator recorded private forwarded-report outcome ${result.status} for ${report.report_id}`]
+      }, { writeDkg: false, idempotencyKey: `forwarded-review-event:${report.report_id}` });
+    } catch {
+      // Row status is authoritative; do not claim DKG/public authority.
+    }
+    try { this.store.completeEffect?.(effectKey, { status: result.status }); } catch {}
+    this.communityCheckCache.clear();
+    this.communityCheckLastAt.clear();
+    let correctionDisposition = '';
+    if (['substantiated', 'false'].includes(action)) {
+      let storedReport = null;
+      try { storedReport = this.store.getForwardedReport?.(report.report_id)?.report || null; } catch {}
+      if (action === 'false') {
+        const enqueueResult = storedReport
+          ? await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord(storedReport, { config: this.config }), storedReport)
+          : { enqueued: false, reason: 'report_reference_missing' };
+        correctionDisposition = this.forwardedCorrectionDisposition(enqueueResult);
+      } else if (storedReport) {
+        await this.enqueueCommunityEvidenceRecord(reportEvidenceRecord(storedReport, { config: this.config }), storedReport);
+      }
+    }
+    const labels = {
+      substantiated: '✅ Marked substantiated for local review history. This is not a global blacklist or automatic sanction.',
+      unsubstantiated: '◻️ Marked unsubstantiated. This is neutral and is not treated as dishonest reporting.',
+      false: `⚠️ Marked as a false report. The bounded reporter-reliability penalty applies; no global finding was created. ${correctionDisposition || 'No public withdrawal was queued.'}`
+    };
+    await this.sendCleanCommandReply(message, `${labels[action]} Report ${report.report_id}. Raw content remains private and expires on its retention schedule.`);
+  }
+
+  exactCheckSubject(message = {}) {
+    const reply = message.reply_to_message;
+    const forwardedReply = Boolean(reply
+      && (reply.forward_origin || reply.forward_from || reply.forward_from_chat || reply.forward_sender_name));
+    if (forwardedReply) {
+      const origin = parseForwardedOrigin(reply, '');
+      // A reply to a forwarded message names the local forwarder in `from`.
+      // Check only the Telegram-attributed original account when it is a user.
+      if (origin.attributable && origin.target?.id) {
+        return { type: 'telegram_user', exact: origin.target.id, attributable: true };
+      }
+    } else if (reply?.from?.id && reply.from.is_bot !== true) {
+      return { type: 'telegram_user', exact: String(reply.from.id), attributable: true };
+    }
+    const arg = this.commandText(message, 'check').trim();
+    if (!arg) return forwardedReply ? { type: 'forwarded_unattributable' } : null;
+    if (/^@/.test(arg)) return { type: 'username', exact: arg, attributable: false };
+    if (/^[1-9]\d{0,19}$/.test(arg)) return { type: 'telegram_user', exact: arg, attributable: true };
+    const wallets = extractWallets(arg);
+    if (wallets.length === 1 && wallets[0] === arg) return { type: 'wallet', exact: arg, attributable: true };
+    const domains = extractDomains(arg);
+    if (domains.length === 1 && domains[0] === arg.toLowerCase().replace(/\.$/, '')) {
+      return { type: 'domain', exact: domains[0], attributable: true };
+    }
+    return null;
+  }
+
+  async handleCheckCommand(message = {}) {
+    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
+    const actor = actorFromMessage(message);
+    if (isPrivate && !this.isBotOwner(actor)) {
+      await this.sendCleanCommandReply(message, '⚠️ /check is available only to configured bot owners in private chat or a current group admin.');
+      return;
+    }
+    if (!isPrivate) {
+      const liveAdmin = await this.isTelegramChatAdmin(message.chat?.id, actor.id, { requireLiveLookup: true }).catch(() => false);
+      if (!liveAdmin) {
+        await this.sendCleanCommandReply(message, 'Only a current admin of this group can run an exact-subject evidence check.');
+        return;
+      }
+    }
+    const subject = this.exactCheckSubject(message);
+    if (!subject) {
+      await this.sendCleanCommandReply(message, 'Usage: /check <exact Telegram numeric ID|domain|wallet> or reply to a user message with /check. A username or display name is not identity and cannot be checked.');
+      return;
+    }
+    if (subject.type === 'forwarded_unattributable') {
+      await this.sendCleanCommandReply(message, 'That replied message is a forward with no Telegram-verifiable individual sender. Check the original account with /check <numeric ID>; a display name or local forwarder is not identity.');
+      return;
+    }
+    if (subject.type === 'username') {
+      await this.sendCleanCommandReply(message, 'A username is not a stable identity. Reply to the user or use the exact numeric Telegram ID.');
+      return;
+    }
+    const key = `${message.chat?.id || ''}:${subject.type}:${subject.exact}`;
+    const now = Date.now();
+    let view = null;
+    const cached = this.communityCheckCache.get(key);
+    if (cached && now - cached.at < 5 * 60 * 1000) view = cached.view;
+    if (!view) {
+      const last = this.communityCheckLastAt.get(key) || 0;
+      if (now - last < 15000) {
+        await this.sendCleanCommandReply(message, 'An exact check for that subject was just run. Try again in a few seconds.');
+        return;
+      }
+      this.communityCheckLastAt.set(key, now);
+      const history = this.store.all();
+      const reports = subject.type === 'telegram_user'
+        ? this.store.listForwardedReportsForTarget?.(subject.exact, { limit: 20 }) || []
+        : [];
+      const bans = history.filter((event) => event.event_type === 'ban_executed');
+      let graphEvidence = [];
+      let graphError = '';
+      let graphChecked = false;
+      if (subject.type === 'telegram_user' && typeof this.dkg?.queryProtectionEvidence === 'function') {
+        graphChecked = true;
+        try {
+          const result = await this.dkg.queryProtectionEvidence({ userId: subject.exact });
+          if (result?.ok) {
+            graphEvidence = result.evidence || [];
+            graphError = result.error || '';
+          } else graphError = result?.error || 'unavailable';
+        } catch {
+          graphError = 'unavailable';
+        }
+      }
+      view = reconcileCommunityEvidence({ subject, reports, bans, history, graphEvidence, graphError, graphChecked, now });
+      this.communityCheckCache.set(key, { at: now, view });
+      while (this.communityCheckCache.size > 200) this.communityCheckCache.delete(this.communityCheckCache.keys().next().value);
+      while (this.communityCheckLastAt.size > 200) this.communityCheckLastAt.delete(this.communityCheckLastAt.keys().next().value);
+    }
+    const text = formatCommunityCheck(view);
+    if (isPrivate) {
+      await this.send(message.chat.id, text, { reply_to_message_id: message.message_id });
+      return;
+    }
+    try {
+      await this.send(actor.id, text);
+      await this.sendCleanCommandReply(message, 'Evidence check sent privately to the requesting admin.');
+    } catch {
+      await this.sendCleanCommandReply(message, 'Open a private chat with this bot and send /check <exact subject>; the detailed result is not posted to the group.');
+    }
+  }
+
+  async handleSupplementCommand(message = {}) {
+    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
+    if (!isPrivate) {
+      await this.sendCleanCommandReply(message, 'Supplemental report notes are private. Open a private chat with this bot and send /supplement <report id> <note>.');
+      return;
+    }
+    const args = this.commandText(message, 'supplement');
+    const [reference = '', ...noteParts] = args.split(/\s+/).filter(Boolean);
+    const note = boundedText(noteParts.join(' '), 500);
+    if (!reference || note.length < 3) {
+      await this.sendCleanCommandReply(message, 'Usage: /supplement <report id> <short factual note>. The note stays local and is not a scam confirmation.');
+      return;
+    }
+    if (!/^fwd_[a-f0-9]{16}$/i.test(reference)) {
+      await this.sendCleanCommandReply(message, 'Use the full report ID from your receipt (for example fwd_ followed by 16 characters). Prefix checks are not available here.');
+      return;
+    }
+    let found;
+    try {
+      found = this.store.getForwardedReport?.(reference) || { found: false, ambiguous: false, report: null };
+    } catch {
+      await this.sendCleanCommandReply(message, 'The private report store is unavailable, so the note was not saved.');
+      return;
+    }
+    if (found.ambiguous) {
+      await this.sendCleanCommandReply(message, 'That report ID prefix matches more than one entry. Use the full report ID.');
+      return;
+    }
+    if (!found.found || !found.report) {
+      await this.sendCleanCommandReply(message, 'Report not found.');
+      return;
+    }
+    const report = found.report;
+    const actor = actorFromMessage(message);
+    const owner = this.isBotOwner(actor);
+    if (!owner && String(report.submitter_id || '') !== String(actor.id || '')) {
+      await this.sendCleanCommandReply(message, 'Only the original reporter or the configured bot owner can add a note to that report.');
+      return;
+    }
+    if (report.status === 'expired' || Date.parse(report.metadata_expires_at || '') <= Date.now()) {
+      await this.sendCleanCommandReply(message, 'That report has expired, so no additional note can be attached.');
+      return;
+    }
+    if (!this.forwardedNoticeAllowed(`supplement:${actor.id || actor.username || ''}`, Date.now())) {
+      await this.sendCleanCommandReply(message, 'Too many report notes in a short period. Try again later.');
+      return;
+    }
+    try {
+      await this.record('forwarded_report_supplement', message, {
+        report_id: report.report_id,
+        note,
+        target_user_id: report.target_user_id || '',
+        target_key: report.target_user_id ? `id:${report.target_user_id}` : '',
+        submitter_id: String(actor.id || ''),
+        source: 'reporter_or_owner_supplement',
+        provisional: true,
+        local_only: true,
+        consent_to_share: false,
+        privacy_opt_out: true,
+        publication_status: 'local_only',
+        admin_verified: false,
+        human_verified: false,
+        evidence: [`supplement added to private provisional report ${report.report_id}`]
+      }, { writeDkg: false, idempotencyKey: `forwarded-supplement:${report.report_id}:${createHash('sha256').update(note).digest('hex').slice(0, 12)}` });
+    } catch {
+      await this.sendCleanCommandReply(message, 'The note was not saved because local storage failed.');
+      return;
+    }
+    const pending = report.status === 'pending';
+    let scheduling = 'not_pending';
+    if (pending) {
+      const now = Date.now();
+      scheduling = 'failed';
+      try {
+        const marked = Number(this.store.markForwardedReportForReassessment?.({ reportId: report.report_id, now }) || 0);
+        const after = this.store.getForwardedCuration?.(report.report_id) || null;
+        const dueNow = Boolean(after?.next_at) && Date.parse(after.next_at) <= now;
+        // Only claim a queue when a row is actually due; deferred or absent
+        // curation is stored but not rescheduled here.
+        scheduling = marked > 0 || dueNow ? 'queued' : 'not_scheduled';
+      } catch {
+        scheduling = 'failed';
+      }
+      let peersMarked = 0;
+      if (report.target_user_id) {
+        try {
+          peersMarked = Number(this.store.markForwardedReportsForReassessment?.({ targetUserId: report.target_user_id, exceptReportId: report.report_id, now }) || 0);
+        } catch {}
+      }
+      if (scheduling === 'queued' || peersMarked > 0) this.kickForwardedCuration(true);
+    }
+    const schedulingText = {
+      queued: 'and scheduled for reassessment',
+      not_scheduled: '. This report is not currently scheduled for automated reassessment, so no reassessment was queued',
+      failed: ', but automated reassessment could not be scheduled',
+      not_pending: '. It already has a final local outcome, so automated reassessment does not run'
+    }[scheduling];
+    await this.sendCleanCommandReply(message, `Thanks—your note was attached locally to ${report.report_id}${schedulingText}. It is not a confirmed scam or a publish instruction.`);
+  }
+
+  async handleSetupCommand(message = {}) {
+    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
+    if (isPrivate) {
+      await this.sendCleanCommandReply(message, 'Group setup is used by a current group admin inside the group. Add the bot to a group, then send /setup there.');
+      return;
+    }
+    const chatId = message.chat?.id;
+    const actor = actorFromMessage(message);
+    const liveAdmin = await this.isTelegramChatAdmin(chatId, actor.id, { requireLiveLookup: true }).catch(() => false);
+    if (!liveAdmin) {
+      await this.sendCleanCommandReply(message, 'Only a current admin of this group can use /setup.');
+      return;
+    }
+    const hosted = (this.config.hostedGroupAllowlist || []).map(String).includes(String(chatId));
+    const operatorConsent = (this.config.shareConsentChats || []).map(String).includes(String(chatId));
+    const args = this.commandText(message, 'setup').toLowerCase();
+    if (args.startsWith('consent')) {
+      if (!hosted && !operatorConsent) {
+        await this.sendCleanCommandReply(message, 'Hosted source-sharing self-configuration is not enabled for this group. You can still report suspicious messages by replying/tagging the bot or forwarding a DM; the curator reviews eligible evidence under the report-scoped policy. Ask the bot operator if this group should also be allowlisted for automatic source-wide sharing.');
+        return;
+      }
+      const value = args.split(/\s+/)[1] || '';
+      if (!['on', 'off'].includes(value)) {
+        await this.sendCleanCommandReply(message, 'Usage: /setup consent on|off');
+        return;
+      }
+      try {
+        this.store.setCommunityShareConsent({ chatId, consent: value === 'on', updatedBy: String(actor.id || actor.username || ''), now: Date.now() });
+      } catch {
+        await this.sendCleanCommandReply(message, 'The local setup change was not saved.');
+        return;
+      }
+      const effective = this.banContextSharingAllowed(chatId);
+      await this.sendCleanCommandReply(message, [
+        `Group source-sharing consent: ${value === 'on' ? 'on' : 'off'} for this chat.`,
+        `Effective projection now: ${effective ? 'eligible (subject to a separate operator flag and safe serializer)' : 'not eligible'}.`,
+        this.config.graphProjection === true
+          ? 'Operator graph projection flag is on; delivery still requires explicit consent, safe validation, and a healthy outbox.'
+          : 'Operator graph projection flag is off, so no new shared write will occur.',
+        'Raw messages, reporter identity, usernames, chat titles and attachments are never part of a projection.'
+      ].join('\n'));
+      return;
+    }
+    const capabilities = await this.getGroupCapabilities(chatId).catch(() => null);
+    const projectionGraph = this.config.graphProjection === true && this.config.graphProjectionGraph
+      ? await this.dkg?.verifyProjectionGraph?.().catch(() => ({ ok: false, error: 'unavailable' }))
+      : null;
+    await this.sendCleanCommandReply(message, [
+      `Setup status for this group`,
+      `Mode: ${capabilities?.mode || 'unknown'}${capabilities?.degraded ? ' (degraded)' : ''}`,
+      `Hosted self-configuration: ${hosted ? 'allowed by operator' : 'not allowlisted'}`,
+      `Operator consent entry: ${operatorConsent ? 'present' : 'not present'}`,
+      `Local consent setting: ${this.store.getCommunityShareConsent?.(chatId) === true ? 'on' : this.store.getCommunityShareConsent?.(chatId) === false ? 'off' : 'not set'}`,
+      `Source sharing effective: ${this.banContextSharingAllowed(chatId) ? 'eligible' : 'off'}`,
+      `Graph projection: ${this.config.graphProjection === true ? 'configured on' : 'off'}${projectionGraph ? ` (${projectionGraph.ok ? 'public SWM graph verified' : 'public SWM graph unavailable'})` : ''}`,
+      '',
+      'Use /setup consent on|off to set this group’s optional source-sharing preference when the operator allows it. Protection, reports and local review work with or without sharing. Reports by reply/tag or private forward are accepted even when this group is not enabled for source-wide automatic sharing; the curator applies a separate report-scoped publication policy. Source-wide opt-out always vetoes report-scoped publication from this chat.',
+      'Admin actions require current live Telegram rights. A bot owner cannot bypass group administration.'
+    ].join('\n'));
+  }
+
   async handleDmReport(message, explicitText = '') {
     const report = await this.buildDmReport(message, explicitText);
     const event = await this.record('report_review_needed', message, report.payload, { writeDkg: false });
@@ -3963,21 +6067,27 @@ export class TelegramShieldBot {
     return event;
   }
 
-  knownCampaignPatterns() {
-    const configured = (this.config.knownCampaignPatterns || []).map(normalizeCampaignLabel).filter(Boolean);
-    return [...new Set([...DEFAULT_KNOWN_CAMPAIGN_PATTERNS, ...configured])];
+  knownCampaignPatterns(chatId = '') {
+    const learned = extractLearnedBanHistoryAliases(this.store.all(), {
+      minActors: Math.max(2, Number(this.config.knownCampaignMinBanRoots || 2))
+    }).map((item) => item.alias);
+    const dynamic = typeof this.effectiveCampaignPatterns === 'function'
+      ? this.effectiveCampaignPatterns(chatId).patterns
+      : (this.config.knownCampaignPatterns || []).map(normalizeCampaignLabel).filter(Boolean);
+    return [...new Set([...learned, ...dynamic])];
   }
 
   /**
-   * Count prior ban_executed roots that share this target's id or campaign-style aliases
-   * (e.g. repeated "BC GAME" renames with different Telegram IDs).
+   * Count prior ban_executed roots that share this target's id or dynamically learned
+   * campaign-style aliases from non-overturned admin ban history.
    */
-  localBanRootsForTarget(target = {}) {
+  localBanRootsForTarget(target = {}, chatId = '') {
     const id = target?.id ? String(target.id) : '';
-    const patterns = this.knownCampaignPatterns();
+    const patterns = this.knownCampaignPatterns(chatId);
     const campaignFingerprint = matchKnownCampaignFingerprint(target, patterns);
     const events = this.store.all().filter((event) => event.event_type === 'ban_executed'
-      && event.payload?.campaign_root_eligible !== false);
+      && event.payload?.campaign_root_eligible !== false
+      && !this.autoBanOverturned(event.id));
     const matched = [];
     for (const event of events) {
       const user = event.user || event.payload?.target || {};
@@ -4022,13 +6132,13 @@ export class TelegramShieldBot {
     return null;
   }
 
-  async assess(message, targetUser = actorFromMessage(message), text = message.text || '') {
+  async assess(message, targetUser = actorFromMessage(message), text = message.text || '', { authoredByTarget = false } = {}) {
     const bounded = boundedText(text);
     const policy = this.chatPolicy(message.chat?.id);
-    this.rememberUser(message.chat, targetUser, bounded);
+    this.rememberUser(message.chat, targetUser, bounded, { authoredByTarget });
     const aliases = actorAliases(targetUser);
-    const campaignFingerprint = matchKnownCampaignFingerprint(targetUser, this.knownCampaignPatterns());
-    const dkgIntel = await this.dkg.queryRiskIndicators({ username: targetUser.username, userId: targetUser.id, aliases, text: bounded });
+    const campaignFingerprint = matchKnownCampaignFingerprint(targetUser, this.knownCampaignPatterns(message.chat?.id));
+    const dkgIntel = await this.budgetedRiskIndicators(message, targetUser, { username: targetUser.username, userId: targetUser.id, aliases, text: bounded });
 
     // Phase 4: Check for prior high-severity admin actions on this actor across communities
     const adminHistory = (typeof this.dkg.queryAdminHistoryForActor === 'function')
@@ -4159,7 +6269,7 @@ export class TelegramShieldBot {
 
   /**
    * Proactively process SangMata rename alerts from group polling (getUpdates).
-   * Clear known campaigns (e.g. BC GAME) with prior ban roots auto-ban + channel notice.
+   * Dynamically learned campaigns from admin ban history & SWM with prior ban roots auto-ban + notify.
    * @returns {Promise<boolean>} true if message was handled as SangMata
    */
   async handleSangMataMessage(message) {
@@ -4189,7 +6299,7 @@ export class TelegramShieldBot {
 
     const chatId = message.chat.id;
     const idempotencyKey = `known-campaign-identity:${source}:${chatId}:${sourceId}:${target.id}`;
-    const already = this.store.all().some((event) => (
+    const already = eventsByTypes(this.store, ['ban_executed', 'risk_review_needed', 'risk_action_suppressed', checkEventType]).some((event) => (
       ['ban_executed', 'risk_review_needed', 'risk_action_suppressed', checkEventType].includes(event.event_type)
       && event.payload?.identity_source_id
       && String(event.payload.identity_source_id) === String(sourceId)
@@ -4209,14 +6319,15 @@ export class TelegramShieldBot {
     ].filter(Boolean).join('\n');
     const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText);
     const policy = this.chatPolicy(chatId);
+    const knownCampaignAutoBanOn = this.chatKnownCampaignAutoBanEnabled(chatId);
     const eligibility = evaluateKnownCampaignAutoBan({
       target,
       risk,
-      patterns: this.knownCampaignPatterns(),
+      patterns: this.knownCampaignPatterns(chatId),
       localBanRoots: Number(risk.local_ban_roots || 0),
       dkgBanRoots: Number(risk.dkg_ban_roots || 0),
       minBanRoots: this.config.knownCampaignMinBanRoots || 2,
-      enabled: this.config.knownCampaignAutoBan !== false,
+      enabled: knownCampaignAutoBanOn,
       banThreshold: policy.banThreshold
     });
     const localDecision = this.localProtectionDecision(target, chatId);
@@ -4225,8 +6336,8 @@ export class TelegramShieldBot {
       reason: localDecision.reason,
       roots: localDecision.roots || []
     };
-    const campaignPolicy = this.activeCampaignPolicy(chatId, target);
-    if (this.config.knownCampaignAutoBan === false || !campaignPolicy) confirmed.eligible = false;
+    const campaignPolicy = this.isAutonomousEnforcementEnabled(chatId) ? CAMPAIGN_POLICIES[0] : null;
+    if (!knownCampaignAutoBanOn || !campaignPolicy) confirmed.eligible = false;
     if (confirmed.eligible && risk.recommended_action !== 'ignore') {
       eligibility.eligible = true;
       eligibility.reason = confirmed.reason;
@@ -4236,8 +6347,8 @@ export class TelegramShieldBot {
     // Local ban counts and name-only matches cannot authorize cross-group bans.
     eligibility.eligible = confirmed.eligible && (eligibility.eligible || confirmed.reason === 'previous_admin_ban_same_actor');
     if (!confirmed.eligible && eligibility.reason !== 'no_campaign_fingerprint' && eligibility.reason !== 'false_positive_suppressed') eligibility.reason = confirmed.reason;
-    if (!CAMPAIGN_POLICIES.some((item) => this.chatCampaignPolicyEnabled(chatId, item.id))) eligibility.reason = 'chat_campaign_policy_not_enabled';
-    if (this.config.knownCampaignAutoBan === false) eligibility.reason = 'known_campaign_auto_ban_disabled';
+    if (!this.isAutonomousEnforcementEnabled(chatId)) eligibility.reason = 'chat_campaign_policy_not_enabled';
+    if (!knownCampaignAutoBanOn) eligibility.reason = 'known_campaign_auto_ban_disabled';
 
     if (!eligibility.eligible) {
       await this.record(checkEventType, { ...message, from: target }, {
@@ -4258,10 +6369,11 @@ export class TelegramShieldBot {
         ].filter(Boolean)
       }, { writeDkg: false, idempotencyKey: `${idempotencyKey}:check` });
       if (risk.confidence >= policy.restrictThreshold) {
+        // The names come from Telegram's own identity record or the verified SangMata bot.
         await this.applyRiskAction({ ...message, from: target, text: targetText }, {
           ...risk,
           evidence: [...(risk.evidence || []), `${sourceLabel} held for admin review`]
-        });
+        }, { findingProvenance: 'target_authored' });
       }
       return true;
     }
@@ -4425,33 +6537,49 @@ export class TelegramShieldBot {
     return this.record('fraud_finding', message, {
       ...risk,
       publication_status: 'context_graph_auto_publish_eligible',
-      evidence: [...risk.evidence, 'high-confidence finding automatically published to the Context Graph for cross-community reuse']
+      consent_to_share: this.banContextSharingAllowed(message.chat?.id),
+      evidence: [...risk.evidence, 'high-confidence finding eligible for Context Graph sharing']
     });
   }
 
   async maybeAutoBanConfirmedActor(message, target, risk) {
-    if (this.config.knownCampaignAutoBan === false || !target?.id || target.is_bot === true || risk.recommended_action === 'ignore'
-      || !this.activeCampaignPolicy(message.chat?.id, target)) return false;
+    if (!this.chatKnownCampaignAutoBanEnabled(message.chat?.id) || !target?.id || target.is_bot === true || risk.recommended_action === 'ignore'
+      || !this.isAutonomousEnforcementEnabled(message.chat?.id)) return false;
     const decision = this.localProtectionDecision(target, message.chat?.id);
     if (decision.action !== 'remove') return false;
     const effectKey = `confirmed-actor:${message.chat.id}:${target.id}:${message.message_id || 'message'}`;
-    const result = await this.enforceConfirmedScam(message.chat.id, target, [message.message_id].filter(Boolean), effectKey);
+    const deleteMessages = this.chatAutoDeleteEnabled(message.chat?.id);
+    const result = await this.enforceConfirmedScam(message.chat.id, target, [message.message_id].filter(Boolean), effectKey, { deleteMessages });
     if (!result.banned) return false;
-    await this.record('ban_executed', { ...message, from: target }, {
-      ...risk, target, target_key: targetKey(target), admin_verified: false,
+    const banContext = this.buildBanContext(message.chat?.id, target.id, Date.now());
+    const event = await this.record('ban_executed', { ...message, from: target }, {
+      ...risk,
+      ...(banContext && banContext.observed_message_count > 0 ? { ban_context: banContext } : {}),
+      target, target_key: targetKey(target), admin_verified: false,
       source: 'confirmed_campaign_auto_ban', auto_ban_reason: decision.reason,
       evidence_root_ids: decision.roots, confidence: 100,
       evidence: [...(risk.evidence || []), `Auto-ban based on active same-chat local admin review roots: ${decision.roots.join(', ')}`]
-    }, { writeDkg: this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false, idempotencyKey: `${effectKey}:evidence` });
+    }, { writeDkg: this.banContextSharingAllowed(message.chat?.id), idempotencyKey: `${effectKey}:evidence` });
+    if (this.banContextSharingAllowed(message.chat?.id) && !this.config.testMode) {
+      await this.enqueueCommunityEvidenceRecord(botBanEvidenceRecord(event, { config: this.config }));
+    }
     return true;
   }
 
-  async applyRiskAction(message, risk) {
+  /**
+   * `findingProvenance` must be 'target_authored' (the target wrote the assessed text or
+   * owns the assessed identity) or 'moderator' for a fraud_finding to be published; any
+   * other caller only queues the risk for admin review.
+   */
+  async applyRiskAction(message, risk, { findingProvenance = '' } = {}) {
     const policy = this.chatPolicy(message.chat?.id);
     const check = await this.record('risk_check', message, risk);
+    if (risk.warning_context === true) return check;
     if (risk.confidence < policy.warnThreshold) return check;
+    const mayPublishFinding = findingProvenance === 'target_authored' || findingProvenance === 'moderator';
+    const withheld = 'fraud_finding withheld: assessed text not verified as target-authored or moderator-confirmed';
     if (!canAutonomouslyEscalate(risk)) {
-      if (isObviousLocalScam(risk)) {
+      if (isObviousLocalScam(risk) && mayPublishFinding) {
         // Auto-delete of user messages disabled during testing period (except join challenges)
         const deletedMessage = false;
         const finding = await this.publishHighConfidenceFinding(message, {
@@ -4468,22 +6596,39 @@ export class TelegramShieldBot {
       }
       return this.record('risk_review_needed', message, {
         ...risk,
-        evidence: [...risk.evidence, 'local-only signal held for review; no DKG evidence']
+        evidence: [...risk.evidence, 'local-only signal held for review; no DKG evidence', ...(mayPublishFinding ? [] : [withheld])]
       }, { writeDkg: false });
     }
 
     const actor = actorFromMessage(message);
-    if (actor.is_bot === true || await this.isTelegramChatAdmin(message.chat.id, actor.id)) {
+    let actorIsAdmin = false;
+    let adminLookupFailed = false;
+    if (actor.is_bot !== true) {
+      try {
+        actorIsAdmin = await this.isTelegramChatAdmin(message.chat.id, actor.id, { throwOnFailure: true, requireLiveLookup: true });
+      } catch {
+        adminLookupFailed = true;
+      }
+    }
+    if (actor.is_bot === true || actorIsAdmin || adminLookupFailed) {
       const review = await this.record('risk_action_suppressed', message, {
         ...risk,
-        evidence: [...risk.evidence, actor.is_bot === true ? 'auto-action suppressed for Telegram bot account' : 'auto-action suppressed for Telegram chat admin', 'queued for admin review without channel alert']
+        evidence: [
+          ...risk.evidence,
+          actor.is_bot === true
+            ? 'auto-action suppressed for Telegram bot account'
+            : adminLookupFailed
+              ? 'auto-action suppressed after Telegram admin lookup failure'
+              : 'auto-action suppressed for Telegram chat admin',
+          'queued for admin review without channel alert'
+        ]
       }, { writeDkg: false });
       return review;
     }
 
     // Auto-delete of user messages disabled during testing period (except join challenges)
     const deletedMessage = false;
-    const finding = risk.confidence >= policy.actionThreshold ? await this.publishHighConfidenceFinding(message, {
+    const finding = mayPublishFinding && risk.confidence >= policy.actionThreshold ? await this.publishHighConfidenceFinding(message, {
       ...risk,
       recommended_action: 'admin_review',
       evidence: [...risk.evidence, 'triggering message removal disabled during testing', 'auto ban/restrict disabled for message classifier decisions; admin review required']
@@ -4492,14 +6637,14 @@ export class TelegramShieldBot {
       ...risk,
       recommended_action: 'admin_review',
       finding_event_id: finding?.id || '',
-      evidence: [...risk.evidence, 'triggering message removal disabled during testing', 'auto ban/restrict disabled for message classifier decisions; admin review required', 'queued for admin review without channel alert']
+      evidence: [...risk.evidence, 'triggering message removal disabled during testing', 'auto ban/restrict disabled for message classifier decisions; admin review required', 'queued for admin review without channel alert', ...(mayPublishFinding ? [] : [withheld])]
     }, { writeDkg: false });
     return review;
   }
 
   async handleMuteCommand(message) {
     const chatId = message.chat.id;
-    if (!await this.isTrustedModerator(message)) {
+    if (!await this.isTrustedModerator(message, { requireLiveLookup: true })) {
       await this.sendCleanCommandReply(message, '⚠️ /mute is restricted to configured admins or Telegram chat admins.');
       return;
     }
@@ -4514,14 +6659,31 @@ export class TelegramShieldBot {
       await this.sendCleanCommandReply(message, 'Reply to the user you want muted, mention them after /mute, or use a Telegram ID. Example: /mute 5 minutes.');
       return;
     }
-    if (replyUser.is_bot === true || await this.isTelegramChatAdmin(chatId, replyUser.id)) {
+    let replyUserIsAdmin = false;
+    if (replyUser.is_bot !== true) {
+      try {
+        replyUserIsAdmin = await this.isTelegramChatAdmin(chatId, replyUser.id, { throwOnFailure: true, requireLiveLookup: true });
+      } catch {
+        await this.sendCleanCommandReply(message, 'I could not verify whether the target account is a Telegram admin; mute cancelled safely.');
+        return;
+      }
+    }
+    if (replyUser.is_bot === true || replyUserIsAdmin) {
       await this.sendCleanCommandReply(message, 'I will not mute bot accounts or Telegram chat admins.');
       return;
     }
     const seconds = parseDurationSeconds(argText);
     const untilDate = Math.floor(Date.now() / 1000) + seconds;
     const reason = argText.replace(/\b\d+\s*(minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i, '').replace(/^@?\w{3,32}\s*/, '').trim() || `admin mute for ${humanDuration(seconds)}`;
-    await this.muteMember(chatId, replyUser.id, untilDate);
+    try {
+      await this.muteMember(chatId, replyUser.id, untilDate);
+    } catch (error) {
+      if (isPermanentTelegramClientError(error)) {
+        await this.sendCleanCommandReply(message, `⚠️ Could not mute ${plainUserLabel(replyUser)}: ${error.telegramDescription || error.message}`);
+        return;
+      }
+      throw error;
+    }
     const event = await this.record('restrict_executed', { ...message, from: replyUser }, {
       reason,
       moderator: actorFromMessage(message),
@@ -4538,912 +6700,6 @@ export class TelegramShieldBot {
     await this.sendCleanCommandReply(message, `🔇 Muted ${userMention(replyUser)} for ${humanDuration(seconds)}. Event: ${event.id}.`, { parse_mode: 'HTML' });
   }
 
-  appealCaseRef(ban = {}) {
-    return `case-${createHash('sha256').update(`ban:${ban.id || ''}`).digest('hex').slice(0, 10)}`;
-  }
-
-  appealRef(receiptId = '') {
-    return `ap-${createHash('sha256').update(String(receiptId)).digest('hex').slice(0, 10)}`;
-  }
-
-  banEventTargets(ban = {}, userId = '') {
-    const target = ban.payload?.target || ban.user || {};
-    const key = String(ban.payload?.target_key || '');
-    return String(target.id || '') === String(userId) || key === `id:${userId}`;
-  }
-
-  eventTimeMs(event = {}) {
-    const parsed = Date.parse(event.payload?.occurred_at || event.timestamp || '');
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-
-  newerIndependentBanFor({ ban = {}, userId = '', chatId = '' } = {}) {
-    const targetId = String(userId || ban.payload?.target?.id || ban.user?.id || '');
-    const caseChatId = String(chatId || ban.chat?.id || ban.payload?.target_chat_id || '');
-    const caseTime = this.eventTimeMs(ban);
-    if (!targetId || !caseChatId || !caseTime) return null;
-    return this.store.all().find((event) => {
-      if (event.event_type !== 'ban_executed') return false;
-      if (String(event.id || '') === String(ban.id || '')) return false;
-      if (event.payload?.provenance === 'automatic_evidence_policy') return false;
-      if (ban.id && String(event.payload?.source_event_id || '') === String(ban.id)) return false;
-      if (!this.banEventTargets(event, targetId)) return false;
-      const eventChatId = event.payload?.target_chat_id || event.chat?.id || '';
-      if (!sameChat(eventChatId, caseChatId)) return false;
-      // Equal timestamps are ambiguous but conservative: a distinct ban at the
-      // same second blocks an old unban/retry. True redelivery is deduped by
-      // the stable native update/transition id, not by timestamp alone.
-      return this.eventTimeMs(event) >= caseTime;
-    }) || null;
-  }
-
-  appealResolutionFor(banId = '') {
-    return [...this.store.all()].reverse().find((event) => event.event_type === 'appeal_resolved'
-      && String(event.payload?.ban_event_id || '') === String(banId || '')) || null;
-  }
-
-  appealCasesForUser(userId = '') {
-    const id = String(userId || '');
-    if (!id) return [];
-    const resolutions = new Map();
-    for (const event of this.store.all()) {
-      if (event.event_type === 'appeal_resolved' && event.payload?.ban_event_id) {
-        resolutions.set(String(event.payload.ban_event_id), event);
-      }
-    }
-    return this.store.all()
-      .filter((event) => event.event_type === 'ban_executed'
-        && event.payload?.provenance !== 'automatic_evidence_policy'
-        && this.banEventTargets(event, id))
-      .sort((a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || ''))
-      .slice(0, 10)
-      .map((ban) => {
-        const resolution = resolutions.get(String(ban.id)) || null;
-        return {
-          ban,
-          caseRef: this.appealCaseRef(ban),
-          createdAt: ban.timestamp || '',
-          status: resolution ? String(resolution.payload?.status || resolution.payload?.decision || 'resolved') : 'banned'
-        };
-      });
-  }
-
-  pendingAppeals(chatId = '') {
-    const events = this.store.all();
-    const resolved = new Set(events
-      .filter((event) => event.event_type === 'appeal_resolved' && event.payload?.appeal_ref)
-      .map((event) => String(event.payload.appeal_ref)));
-    return events
-      .filter((event) => event.event_type === 'appeal_submitted' && event.payload?.appeal_ref && !resolved.has(String(event.payload.appeal_ref)))
-      .filter((event) => !chatId || sameChat(event.payload?.target_chat_id, chatId))
-      .sort((a, b) => Date.parse(a.timestamp || '') - Date.parse(b.timestamp || ''))
-      .slice(0, 20);
-  }
-
-  appealById(appealRef = '') {
-    return this.store.all().find((event) => event.event_type === 'appeal_submitted'
-      && String(event.payload?.appeal_ref || '') === String(appealRef || '')) || null;
-  }
-
-  isAppealAdminForChat(userId = '', chatId = '') {
-    if (!userId || !chatId) return Promise.resolve(false);
-    // Only a current Telegram administrator of the affected group can resolve
-    // an appeal. Configured bot owners do not inherit group jurisdiction.
-    return this.isTelegramChatAdmin(chatId, userId, { requireLiveLookup: true, throwOnFailure: true })
-      .catch(() => false);
-  }
-
-  joinAutoRemovalPaused(chatId = '') {
-    const id = String(chatId || '');
-    if (!id) return false;
-    const row = [...this.store.all()].reverse().find((event) => event.event_type === 'join_auto_removal_setting_changed'
-      && sameChat(event.chat?.id || event.payload?.target_chat_id, id));
-    return row?.payload?.paused === true;
-  }
-
-  async setJoinAutoRemovalPaused(chat = {}, paused = false, actor = {}, source = 'controls') {
-    const chatId = String(chat.id || chat.chat_id || '');
-    if (!chatId) throw new Error('missing chat for join auto-removal setting');
-    const next = paused === true;
-    if (this.joinAutoRemovalPaused(chatId) === next) return { paused: next, changed: false };
-    const event = await this.record('join_auto_removal_setting_changed', {
-      chat: { id: chatId, type: chat.type || 'supergroup', title: chat.title || '' },
-      from: actor,
-      message_id: chat.message_id
-    }, {
-      paused: next,
-      moderator: actor,
-      source,
-      target_chat_id: chatId,
-      evidence: [next
-        ? 'Current group admin paused future automatic join removals; evidence capture and sharing remain active.'
-        : 'Current group admin resumed future automatic join removals; configured policy still controls enforcement.']
-    }, { writeDkg: false, idempotencyKey: `join-auto-removal-setting:${chatId}:${next}:${actor.id || actor.username || ''}:${this.currentUpdateId || Date.now()}` });
-    return { paused: next, changed: true, event };
-  }
-
-  controlGroupCandidates() {
-    const candidates = new Map();
-    const remember = (id, title = '', lastAt = 0) => {
-      const key = String(id || '');
-      if (!/^-\d{1,24}$/.test(key)) return;
-      const existing = candidates.get(key) || { id: key, title: '', lastAt: 0 };
-      candidates.set(key, {
-        id: key,
-        title: existing.title || String(title || '').slice(0, 80),
-        lastAt: Math.max(existing.lastAt, Number(lastAt) || 0)
-      });
-    };
-    for (const event of this.store.all()) {
-      const id = event.chat?.id || event.payload?.target_chat_id;
-      remember(id, event.chat?.title || event.payload?.target_chat_title || '', Date.parse(event.timestamp || '') || 0);
-    }
-    for (const chat of this.seenChats.values()) remember(chat.id, chat.title || '', Date.now());
-    return [...candidates.values()].sort((a, b) => b.lastAt - a.lastAt).slice(0, 20);
-  }
-
-  async controlGroupsForAdmin(userId = '') {
-    const groups = [];
-    for (const candidate of this.controlGroupCandidates()) {
-      if (await this.isAppealAdminForChat(userId, candidate.id)) groups.push(candidate);
-    }
-    return groups;
-  }
-
-  isAutomaticJoinBan(event = {}) {
-    return event.event_type === 'ban_executed'
-      && (event.payload?.source === 'silent_join_protection'
-        || event.payload?.enforcement_observed_from === 'tracabot_join_protection');
-  }
-
-  autoBanOverturned(banId = '') {
-    return this.store.all().some((event) => (event.event_type === 'review_overturned'
-      && String(event.payload?.target_event_id || '') === String(banId || ''))
-      || (event.event_type === 'auto_ban_override'
-        && String(event.payload?.ban_event_id || '') === String(banId || '')
-        && ['unban_completed', 'overturned', 'unban_pending', 'overturned_unban_pending'].includes(String(event.payload?.status || ''))));
-  }
-
-  autoBanOverrideRecord(banId = '') {
-    return [...this.store.all()].reverse().find((event) => event.event_type === 'auto_ban_override'
-      && String(event.payload?.ban_event_id || '') === String(banId || '')) || null;
-  }
-
-  autoBanNeedsRetry(banId = '') {
-    const status = String(this.autoBanOverrideRecord(banId)?.payload?.status || '');
-    return status === 'unban_pending' || status === 'overturned_unban_pending';
-  }
-
-  recentAutoBansForChat(chatId = '', limit = 3) {
-    return [...this.store.all()]
-      .filter((event) => this.isAutomaticJoinBan(event) && sameChat(event.chat?.id, chatId) && (!this.autoBanOverturned(event.id) || this.autoBanNeedsRetry(event.id)))
-      .sort((a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || ''))
-      .slice(0, limit);
-  }
-
-  controlFooterRows(userId = '', current = '') {
-    const nav = [
-      ['🛡️ Protection controls', 'controls', 'controls'],
-      ['🩺 Status', 'controls-status', 'status'],
-      ['🚨 Recent automatic bans', 'controls-recent', 'recent'],
-      ['📣 Appeals', 'appeals', 'appeals']
-    ].filter((item) => item[2] !== current);
-    const rows = [];
-    for (let index = 0; index < nav.length; index += 2) {
-      rows.push(nav.slice(index, index + 2).map(([label, action]) => button(label, callbackData(action, userId))));
-    }
-    const refreshAction = current === 'status' ? 'controls-status'
-      : current === 'recent' ? 'controls-recent'
-        : current === 'appeals' ? 'appeals' : 'controls-refresh';
-    rows.push([button('🔄 Refresh', callbackData(refreshAction, userId)), button('✖️ Close', callbackData('close', userId))]);
-    return rows;
-  }
-
-  async controlsView(userId = '') {
-    const groups = await this.controlGroupsForAdmin(userId);
-    const rows = [];
-    const lines = [
-      '🛡️ Protection controls',
-      '',
-      'Only current Telegram admins of the affected group can pause removals or review auto-bans. Bot owners do not bypass group administration.',
-      'Pausing stops future automatic join removals only. Evidence capture and sharing continue. Resume cannot enable a policy configured off.',
-      ''
-    ];
-    if (!groups.length) {
-      lines.push('No groups were found where you are a current Telegram admin.');
-      rows.push(...this.controlFooterRows(userId, 'controls'));
-      return { text: lines.join('\n'), rows, groups };
-    }
-    const recent = [];
-    for (const group of groups) {
-      const paused = this.joinAutoRemovalPaused(group.id);
-      const policyEnabled = this.config.joinAutoRemove === true;
-      const allowedChats = this.config.joinAutoRemoveChats || [];
-      const chatAllowed = !allowedChats.length || allowedChats.map(String).includes(group.id);
-      const state = paused ? '⏸️ Paused by admin' : (policyEnabled && chatAllowed ? '▶️ Running' : '⚪ Configured off');
-      const capabilities = await this.getGroupCapabilities(group.id, { force: true }).catch(() => null);
-      lines.push(`• ${group.title || group.id} — ${state} · ${capabilities ? groupCapabilityStatusLabel(capabilities) : '⚠️ degraded'}`);
-      rows.push([button(`${paused ? '▶️ Resume' : '⏸️ Pause'} future join removals · ${(group.title || group.id).slice(0, 24)}`, callbackData('controls-join-toggle', userId, group.id, paused ? 'off' : 'on'))]);
-      for (const ban of this.recentAutoBansForChat(group.id, 3)) recent.push({ ban, group });
-    }
-    recent.sort((a, b) => Date.parse(b.ban.timestamp || '') - Date.parse(a.ban.timestamp || ''));
-    if (recent.length) {
-      lines.push('', 'Recent automatic join bans');
-      for (const { ban, group } of recent.slice(0, 8)) {
-        const target = ban.payload?.target || ban.user || {};
-        lines.push(`• ${displayName(target) || target.id || 'target'} · ${ageLabel(ban.timestamp)} · ${group.title || group.id}`);
-        rows.push([button(`Review auto-ban · ${(displayName(target) || target.id || 'target').slice(0, 24)}`, callbackData('controls-ban-open', userId, shortId(ban.id)))]);
-      }
-    } else {
-      lines.push('', 'No recent automatic join bans need review.');
-    }
-    rows.push(...this.controlFooterRows(userId, 'controls'));
-    return { text: lines.join('\n'), rows, groups };
-  }
-
-  async protectionStatusView(userId = '') {
-    const groups = await this.controlGroupsForAdmin(userId);
-    const lines = [
-      '🩺 Protection status',
-      '',
-      'Live current-admin scope only. Bot owners without group admin status see nothing here.',
-      ''
-    ];
-    if (!groups.length) {
-      lines.push('No groups were found where you are a current Telegram admin.');
-      return { text: lines.join('\n'), rows: this.controlFooterRows(userId, 'status'), groups };
-    }
-    const trustedLayers = (this.config.joinTrustedLayers || ['local']).join(', ');
-    for (const group of groups) {
-      const paused = this.joinAutoRemovalPaused(group.id);
-      const policyEnabled = this.config.joinAutoRemove === true;
-      const allowedChats = this.config.joinAutoRemoveChats || [];
-      const chatAllowed = !allowedChats.length || allowedChats.map(String).includes(group.id);
-      const capabilities = await this.getGroupCapabilities(group.id, { force: true }).catch(() => null);
-      const state = paused ? '⏸️ Paused by admin' : (policyEnabled && chatAllowed ? '▶️ Running' : '⚪ Configured off');
-      const coverage = capabilities?.coverage || {};
-      lines.push(`• ${group.title || group.id} — ${state}`);
-      lines.push(`  Mode: ${capabilities ? groupCapabilityStatusLabel(capabilities) : '⚠️ Degraded / permission lookup unavailable'}`);
-      lines.push(`  Auto-remove config: ${policyEnabled ? (chatAllowed ? 'on for this group' : 'off for this group') : 'off'}; trusted layers: ${trustedLayers}`);
-      lines.push(`  Bot rights: restrict/ban ${capabilities?.canRestrictMembers ? '✅' : '❌'}, delete ${capabilities?.canDeleteMessages ? '✅' : '❌'}; pause is separate from unban`);
-      lines.push(`  Coverage: ban feed ${coverage.banCapture === 'live_chat_member' ? 'live admin' : (coverage.banCapture === 'unknown' ? 'unknown/degraded' : 'none')}; joins ${coverage.joins === 'live_chat_member_and_service' ? 'live chat_member + service messages' : (coverage.joins === 'service_messages_only' ? 'service messages only (partial)' : (coverage.joins === 'unknown' ? 'unknown/degraded' : 'none'))}`);
-      lines.push(`  Messages: ${capabilities?.ordinaryMessageVisibility === 'all' ? 'all group messages' : capabilities?.ordinaryMessageVisibility === 'broader_delivery_unverified' ? 'broader delivery configured; effective coverage unverified (leave/re-add may be required)' : capabilities?.ordinaryMessageVisibility === 'limited' ? 'privacy-limited visibility' : capabilities?.ordinaryMessageVisibility === 'none' ? 'none (bot removed)' : 'unknown'}; history: never available`);
-    }
-    return { text: lines.join('\n'), rows: this.controlFooterRows(userId, 'status'), groups };
-  }
-
-  async recentAutoBansView(userId = '') {
-    const groups = await this.controlGroupsForAdmin(userId);
-    const recent = [];
-    for (const group of groups) {
-      for (const ban of this.recentAutoBansForChat(group.id, 5)) recent.push({ ban, group });
-    }
-    recent.sort((a, b) => Date.parse(b.ban.timestamp || '') - Date.parse(a.ban.timestamp || ''));
-    const lines = [
-      '🚨 Recent automatic join bans',
-      '',
-      'Only bans from groups where you are a current Telegram admin are shown.',
-      ''
-    ];
-    const rows = [];
-    if (!recent.length) {
-      lines.push('No recent automatic join bans need review.');
-    } else {
-      for (const { ban, group } of recent.slice(0, 10)) {
-        const target = ban.payload?.target || ban.user || {};
-        lines.push(`• ${displayName(target) || target.id || 'target'} · ${ageLabel(ban.timestamp)} · ${group.title || group.id}`);
-        rows.push([button(`Review auto-ban · ${(displayName(target) || target.id || 'target').slice(0, 24)}`, callbackData('controls-ban-open', userId, shortId(ban.id)))]);
-      }
-      lines.push('', 'Select one to review. Override / allow return is an admin action and does not need a member appeal.');
-    }
-    rows.push(...this.controlFooterRows(userId, 'recent'));
-    return { text: lines.join('\n'), rows, groups };
-  }
-
-  async handleControlsCommand(message = {}) {
-    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
-    if (!isPrivate) {
-      await this.sendCleanCommandReply(message, 'Protection controls are private. Open a private chat with this bot and send /controls.');
-      return;
-    }
-    const view = await this.controlsView(message.from?.id || message.from?.username || '');
-    await this.sendInteractiveReply(message.chat.id, view.text, view.rows, { reply_to_message_id: message.message_id });
-  }
-
-  async handleStatusCommand(message = {}) {
-    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
-    if (!isPrivate) {
-      await this.sendCleanCommandReply(message, 'Capability status is private. Open a private chat with this bot and send /status. Group admins can also open Status from the bot menu.');
-      return;
-    }
-    const view = await this.protectionStatusView(message.from?.id || message.from?.username || '');
-    await this.sendInteractiveReply(message.chat.id, view.text, view.rows, { reply_to_message_id: message.message_id });
-  }
-
-  async showAutoBanControl(shortEventId = '', admin = {}, sourceChat = {}) {
-    const ban = this.findEvent(shortEventId);
-    if (!ban || !this.isAutomaticJoinBan(ban)) return { ok: false, error: 'auto_ban_not_found' };
-    const chatId = String(ban.chat?.id || ban.payload?.target_chat_id || '');
-    if (!await this.isAppealAdminForChat(admin.id, chatId)) return { ok: false, error: 'not_chat_admin' };
-    const target = ban.payload?.target || ban.user || {};
-    const latestOverride = this.autoBanOverrideRecord(ban.id);
-    const correction = this.store.all().find((event) => event.event_type === 'review_overturned'
-      && String(event.payload?.target_event_id || '') === String(ban.id));
-    const overridden = Boolean(correction || latestOverride);
-    const unbanPending = latestOverride?.payload?.status === 'unban_pending' || latestOverride?.payload?.status === 'overturned_unban_pending';
-    const status = unbanPending ? 'local override recorded; Telegram unban pending'
-      : overridden ? 'local override already recorded' : 'active automatic removal';
-    const text = [
-      '🛡️ Automatic join ban',
-      '',
-      `Target: ${displayName(target) || target.id || 'unknown'}`,
-      `Group: ${ban.chat?.title || chatId}`,
-      `When: ${ageLabel(ban.timestamp)}`,
-      `Status: ${status}`,
-      '',
-      'Override records a group-scoped local correction and requests an idempotent Telegram unban. It does not revoke a creator-curator global record.',
-      'If you pause future removals, that is separate from whether this user was actually unbanned.'
-    ].join('\n');
-    const rows = unbanPending
-      ? [
-        [button('🔁 Retry unban', callbackData('controls-ban-retry', admin.id || 'admin', shortId(ban.id)))],
-        [button('↩️ Back', callbackData('controls-recent', admin.id || 'admin')), button('✖️ Close', callbackData('close', admin.id || 'admin'))]
-      ]
-      : overridden
-        ? [[button('🔄 Refresh controls', callbackData('controls-refresh', admin.id || 'admin')), button('✖️ Close', callbackData('close', admin.id || 'admin'))]]
-        : [
-          [button('Override / allow return', callbackData('controls-ban-confirm', admin.id || 'admin', shortId(ban.id)))],
-          [button('↩️ Back', callbackData('controls-refresh', admin.id || 'admin')), button('✖️ Close', callbackData('close', admin.id || 'admin'))]
-        ];
-    return { ok: true, text, rows, ban, target, chatId, overridden, unbanPending };
-  }
-
-  async overrideAutomaticBan({ ban = null, admin = {}, sourceChat = {}, reason = '' } = {}) {
-    if (!ban || !this.isAutomaticJoinBan(ban)) return { ok: false, error: 'auto_ban_not_found' };
-    const chatId = String(ban.chat?.id || ban.payload?.target_chat_id || '');
-    if (!chatId) return { ok: false, error: 'ban_chat_unavailable' };
-    if (!await this.isAppealAdminForChat(admin.id, chatId)) return { ok: false, error: 'not_chat_admin' };
-    const existing = this.store.all().find((event) => event.event_type === 'review_overturned'
-      && String(event.payload?.target_event_id || '') === String(ban.id))
-      || this.autoBanOverrideRecord(ban.id)
-      || this.store.all().find((event) => event.event_type === 'auto_ban_override' && event.payload?.ban_event_id === ban.id);
-    if (existing) {
-      const latestOverride = this.autoBanOverrideRecord(ban.id);
-      return {
-        ok: true,
-        already: true,
-        correction: existing,
-        ban,
-        unbanPending: latestOverride?.payload?.status === 'unban_pending'
-          || latestOverride?.payload?.status === 'overturned_unban_pending'
-      };
-    }
-    const target = ban.payload?.target || ban.user || {};
-    if (!target.id) return { ok: false, error: 'missing_target' };
-    const newerBan = this.newerIndependentBanFor({ ban, userId: target.id, chatId });
-    if (newerBan) {
-      return { ok: false, error: 'ban_superseded', newer_ban_event_id: newerBan.id, ban };
-    }
-    const source = 'telegram_admin_auto_ban_override';
-    const resolutionChat = { id: sourceChat.id || `auto:${ban.id}`, type: sourceChat.type || 'private', title: sourceChat.title || 'auto-ban override' };
-    const adminMessage = { chat: resolutionChat, from: admin, message_id: sourceChat.message_id };
-    const resolutionReason = boundedText(reason || 'current group admin overrode an automatic join removal', 500);
-    const correction = await this.record('review_overturned', {
-      chat: ban.chat || { id: chatId, type: 'supergroup' },
-      from: admin,
-      date: Math.floor(Date.now() / 1000)
-    }, {
-      target_event_id: ban.id,
-      evidence_root_ids: this.localProtectionLineage(ban),
-      review_decision: 'reject',
-      reviewed_target: target,
-      reviewed_target_key: `id:${target.id}`,
-      target_chat_id: chatId,
-      target_chat_title: ban.chat?.title || '',
-      target_chat_type: ban.chat?.type || 'supergroup',
-      review_chat_id: resolutionChat.id,
-      review_scope: 'same_channel',
-      review_jurisdiction: 'local_channel',
-      review_weight: 1,
-      local_approval: false,
-      correction_source: source,
-      local_override: true,
-      creator_global_record_unchanged: true,
-      reason: resolutionReason,
-      reviewer: admin,
-      moderator: admin,
-      admin_verified: true,
-      retracted: true,
-      evidence: [`Current group admin overrode automatic join ban ${ban.id}: ${resolutionReason}`]
-    }, { writeDkg: false, idempotencyKey: `auto-ban-override:${ban.id}` });
-    await this.record('creator_reconsideration_requested', adminMessage, {
-      target,
-      target_key: `id:${target.id}`,
-      ban_event_id: ban.id,
-      status: 'pending_creator_review',
-      local_only: true,
-      consent_to_share: false,
-      evidence: ['Automatic join ban local override queued for creator-curator reconsideration; no global record was revoked locally.']
-    }, { writeDkg: false, idempotencyKey: `auto-ban-reconsider:${ban.id}` });
-    const unban = await this.unbanForAppeal(chatId, target.id, `auto-ban-override:${ban.id}`, adminMessage, { reconcileFirst: true });
-    const resolution = await this.record('auto_ban_override', adminMessage, {
-      ban_event_id: ban.id,
-      target,
-      target_key: `id:${target.id}`,
-      target_chat_id: chatId,
-      decision: 'overturn',
-      status: unban.ok ? 'unban_completed' : 'unban_pending',
-      unban_ok: unban.ok === true,
-      unban_attempts: unban.attempts || 0,
-      unban_error: unban.error ? String(unban.error).slice(0, 240) : '',
-      correction_event_id: correction.id,
-      moderator: admin,
-      creator_global_record_unchanged: true,
-      evidence: [unban.ok
-        ? 'Local correction recorded and Telegram unban completed. Unban only permits return; it cannot add a user.'
-        : 'Local correction recorded but Telegram unban did not complete; admins still see failure state.']
-    }, { writeDkg: false, idempotencyKey: `auto-ban-override-result:${ban.id}` });
-    return { ok: true, already: false, correction, resolution, unban, ban, target, chatId };
-  }
-
-  async retryAutomaticBanOverride({ ban = null, admin = {}, sourceChat = {}, requestId = '' } = {}) {
-    if (!ban || !this.isAutomaticJoinBan(ban)) return { ok: false, error: 'auto_ban_not_found' };
-    const chatId = String(ban.chat?.id || ban.payload?.target_chat_id || '');
-    if (!chatId) return { ok: false, error: 'ban_chat_unavailable' };
-    if (!await this.isAppealAdminForChat(admin.id, chatId)) return { ok: false, error: 'not_chat_admin' };
-    const correction = this.store.all().find((event) => event.event_type === 'review_overturned'
-      && String(event.payload?.target_event_id || '') === String(ban.id));
-    if (!correction) return { ok: false, error: 'override_not_found' };
-    const target = ban.payload?.target || ban.user || {};
-    if (!target.id) return { ok: false, error: 'missing_target' };
-    const newerBan = this.newerIndependentBanFor({ ban, userId: target.id, chatId });
-    if (newerBan) {
-      return { ok: false, error: 'ban_superseded', newer_ban_event_id: newerBan.id, ban };
-    }
-    const resolutionChat = { id: sourceChat.id || `auto:${ban.id}`, type: sourceChat.type || 'private', title: sourceChat.title || 'auto-ban override retry' };
-    const adminMessage = { chat: resolutionChat, from: admin, message_id: sourceChat.message_id };
-    const unban = await this.unbanForAppeal(chatId, target.id, `auto-ban-override:${ban.id}`, adminMessage, { reconcileFirst: true });
-    const priorRetries = this.store.all().filter((event) => event.event_type === 'auto_ban_override'
-      && String(event.payload?.ban_event_id || '') === String(ban.id)).length;
-    const retryKey = requestId
-      ? `auto-ban-override-retry:${ban.id}:${requestId}`
-      : `auto-ban-override-retry:${ban.id}:${priorRetries}:${unban.ok ? 'ok' : 'pending'}`;
-    const resolution = await this.record('auto_ban_override', adminMessage, {
-      ban_event_id: ban.id,
-      target,
-      target_key: `id:${target.id}`,
-      target_chat_id: chatId,
-      decision: 'overturn',
-      status: unban.ok ? 'unban_completed' : 'unban_pending',
-      unban_ok: unban.ok === true,
-      unban_attempts: unban.attempts || 0,
-      unban_error: unban.error ? String(unban.error).slice(0, 240) : '',
-      correction_event_id: correction.id,
-      moderator: admin,
-      retry: true,
-      creator_global_record_unchanged: true,
-      evidence: [unban.ok
-        ? 'Safe unban retry completed after a local auto-ban correction; unban only permits return.'
-        : 'Safe unban retry did not complete; the local correction remains and the failure is still visible to admins.']
-    }, { writeDkg: false, idempotencyKey: retryKey });
-    return { ok: true, already: false, correction, resolution, unban, ban, target, chatId };
-  }
-
-  appealStatusLine(item = {}) {
-    const age = ageLabel(item.createdAt);
-    return `• ${item.caseRef} · ${age} · ${item.status}`;
-  }
-
-  async handleAppealCommand(message) {
-    const userId = String(message.from?.id || '');
-    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
-    if (!userId) return;
-    if (!isPrivate) {
-      const username = this.ownBotUsername() || await this.botUsername().catch(() => '');
-      const link = username ? `https://t.me/${username}` : '';
-      await this.sendCleanCommandReply(message, [
-        'Appeals are handled in a private chat so other members do not see your case.',
-        link ? `Open ${link} and send /appeal there.` : 'Open a private chat with this bot and send /appeal there.',
-        'Telegram only lets the bot message you privately after you start it. Your ban case is stored locally from the group action, so you can start the private chat later.'
-      ].join('\n'), { disable_web_page_preview: true });
-      return;
-    }
-    const arg = this.commandText(message, 'appeal');
-    const cases = this.appealCasesForUser(userId);
-    if (!cases.length) {
-      await this.sendCleanCommandReply(message, [
-        'No locally stored ban case is linked to this Telegram account.',
-        'If you were banned, start this private chat and send /appeal after the group action is recorded. The bot cannot message you first, but it can look up your own case when you arrive here.',
-        'Include the case code and a short reason: /appeal case-abc123 I believe this was a mistake.'
-      ].join('\n'));
-      return;
-    }
-    const [selector = '', ...reasonParts] = arg.split(/\s+/).filter(Boolean);
-    const reason = reasonParts.join(' ').replace(/\s+/g, ' ').trim();
-    if (!selector) {
-      await this.sendCleanCommandReply(message, [
-        'Your local ban case(s):',
-        ...cases.map(this.appealStatusLine.bind(this)),
-        '',
-        'To appeal one case, send: /appeal <case code> <short reason>',
-        'Example: /appeal ' + cases[0].caseRef + ' I believe this was a false positive.',
-        'Only you and authorized admins for the affected group can see the case details.'
-      ].join('\n'));
-      return;
-    }
-    const numeric = /^\d{1,2}$/.test(selector) ? Number(selector) - 1 : -1;
-    const selected = numeric >= 0 ? cases[numeric] : cases.find((item) => item.caseRef === selector || String(item.ban.id).startsWith(selector));
-    if (!selected) {
-      await this.sendCleanCommandReply(message, 'That case code does not match a ban stored for this Telegram account. Send /appeal to list your own cases.');
-      return;
-    }
-    if (selected.status === 'overturned' || selected.status === 'overturned_unban_pending') {
-      await this.sendCleanCommandReply(message, `Case ${selected.caseRef} was already overturned. A local unban was requested; if you still cannot return, ask a group admin because Telegram may have restricted the account separately.`);
-      return;
-    }
-    if (selected.status === 'upheld') {
-      await this.sendCleanCommandReply(message, `Case ${selected.caseRef} was finally upheld by the group admin. Re-appealing the same local ban is not accepted. Ask the group admin to reopen it with new evidence.`);
-      return;
-    }
-    if (reason.length < 10 || reason.length > (this.config.appealMaxReasonChars || 500)) {
-      await this.sendCleanCommandReply(message, `Add a short reason (10-${this.config.appealMaxReasonChars || 500} characters) after the case code.`);
-      return;
-    }
-    const now = Date.now();
-    const dedupMs = (this.config.appealDedupHours || 24) * 60 * 60 * 1000;
-    const open = this.store.all().some((event) => event.event_type === 'appeal_submitted'
-      && event.payload?.appealant_id === userId
-      && String(event.payload?.ban_event_id || '') === String(selected.ban.id)
-      && now - Date.parse(event.timestamp || '') < dedupMs
-      && !this.appealResolutionFor(selected.ban.id));
-    if (open) {
-      await this.sendCleanCommandReply(message, `An appeal for ${selected.caseRef} is already pending. Admins will review it; duplicate submissions are not stored.`);
-      return;
-    }
-    const perHour = this.store.all().filter((event) => event.event_type === 'appeal_submitted'
-      && event.payload?.appealant_id === userId
-      && now - Date.parse(event.timestamp || '') < 60 * 60 * 1000).length;
-    if (perHour >= (this.config.appealMaxPerHour || 3)) {
-      await this.sendCleanCommandReply(message, 'Too many appeals in the last hour. Try again later.');
-      return;
-    }
-    const receiptId = `appeal-${randomUUID()}`;
-    const appealRef = this.appealRef(receiptId);
-    const banChat = selected.ban.chat || {};
-    const event = await this.record('appeal_submitted', {
-      chat: { id: message.chat.id, type: 'private' },
-      from: message.from,
-      message_id: message.message_id
-    }, {
-      appeal_receipt_id: receiptId,
-      appeal_ref: appealRef,
-      ban_event_id: selected.ban.id,
-      case_ref: selected.caseRef,
-      appealant_id: userId,
-      target: { id: userId },
-      target_key: `id:${userId}`,
-      target_chat_id: String(banChat.id || selected.ban.payload?.target_chat_id || ''),
-      target_chat_type: String(banChat.type || selected.ban.payload?.target_chat_type || ''),
-      reason: boundedText(reason, this.config.appealMaxReasonChars || 500),
-      provenance: 'telegram_private_appeal',
-      status: 'pending',
-      consent_to_share: false,
-      local_only: true,
-      evidence: [`Private appeal submitted for own local ban case ${selected.caseRef}; no group broadcast.`]
-    }, { writeDkg: false, idempotencyKey: `appeal-submit:${selected.ban.id}:${message.message_id || this.currentUpdateId || receiptId}` });
-    await this.notifyAppealAdmins(event);
-    await this.sendCleanCommandReply(message, [
-      `Appeal received for ${selected.caseRef}. Receipt: ${appealRef}.`,
-      'Admins for the affected group can review it. If they overturn the ban, the bot asks Telegram to lift it. Telegram permission or API failures are retried and shown to admins.',
-      'A local admin override does not change a creator-curator global record; a curator reconsideration request is queued locally.'
-    ].join('\n'));
-  }
-
-  async notifyAppealAdmins(appeal = {}) {
-    const chatId = String(appeal.payload?.target_chat_id || '');
-    if (!chatId) return;
-    const recipients = new Set();
-    try {
-      const members = await this.call('getChatAdministrators', { chat_id: chatId });
-      for (const member of members || []) {
-        if (member?.user?.id && member.user.is_bot !== true) recipients.add(String(member.user.id));
-      }
-    } catch {
-      // Fail closed: no unrelated owner or cached recipient gets appeal details.
-      return;
-    }
-    const text = [
-      '📣 New private ban appeal',
-      `Case: ${appeal.payload?.case_ref || 'unknown'} · Ref: ${appeal.payload?.appeal_ref || 'unknown'}`,
-      `Reason: ${String(appeal.payload?.reason || '').slice(0, 400)}`,
-      'Only admins for the affected group can resolve this. The creator-curator global record is unchanged by a local decision.'
-    ].join('\n');
-    const keyboard = inlineKeyboard([[
-      button('✅ Uphold ban', callbackData('appeal-uphold', 'admin', appeal.payload?.appeal_ref || '')),
-      button('↩️ Overturn', callbackData('appeal-overturn', 'admin', appeal.payload?.appeal_ref || ''))
-    ]]);
-    for (const recipient of recipients) {
-      // Telegram blocks bot-initiated DMs until the admin starts the bot. A
-      // failed notice is expected and never changes the appeal state.
-      this.send(recipient, text, { reply_markup: keyboard }).catch(() => null);
-    }
-  }
-
-  async appealsView(userId = '') {
-    const appeals = this.pendingAppeals('');
-    const visible = [];
-    for (const appeal of appeals) {
-      if (await this.isAppealAdminForChat(userId, appeal.payload?.target_chat_id)) visible.push(appeal);
-    }
-    if (!visible.length) {
-      return {
-        text: 'No pending appeals are available to you. Appeals appear after a banned user starts a private chat and submits /appeal.',
-        rows: this.controlFooterRows(userId, 'appeals'),
-        appeals: []
-      };
-    }
-    const lines = ['📣 Pending private ban appeals', ''];
-    const rows = [];
-    for (const appeal of visible.slice(0, 8)) {
-      lines.push(`• ${appeal.payload?.case_ref || 'case'} · ${ageLabel(appeal.timestamp)} · ${String(appeal.payload?.reason || '').slice(0, 180)}`);
-      rows.push([
-        button('✅ Uphold', callbackData('appeal-uphold', 'admin', appeal.payload?.appeal_ref || '')),
-        button('↩️ Overturn', callbackData('appeal-overturn', 'admin', appeal.payload?.appeal_ref || ''))
-      ]);
-    }
-    lines.push('', 'Uphold keeps the local ban. Overturn records a local correction and asks Telegram to lift the ban. A local decision never rewrites the creator-curator global record.');
-    rows.push(...this.controlFooterRows(userId, 'appeals'));
-    return { text: lines.join('\n'), rows, appeals: visible };
-  }
-
-  async handleAppealsCommand(message) {
-    const fromId = String(message.from?.id || '');
-    const isPrivate = message.chat?.type === 'private' || Number(message.chat?.id || 0) > 0;
-    const chatId = String(message.chat?.id || '');
-    if (!isPrivate) {
-      if (!await this.isTelegramChatAdmin(chatId, fromId, { requireLiveLookup: true, throwOnFailure: true }).catch(() => false)) {
-        await this.sendCleanCommandReply(message, 'Appeal review is restricted to actual admins of this group.');
-        return;
-      }
-      await this.sendCleanCommandReply(message, 'Private appeal details are not posted in the group. Open a private chat with this bot and send /appeals to review pending cases for groups you moderate.');
-      return;
-    }
-    const view = await this.appealsView(fromId);
-    await this.sendInteractiveReply(message.chat.id, view.text, view.rows, { reply_to_message_id: message.message_id });
-  }
-
-  async resolveAppeal({ appealRef = '', admin = {}, decision = 'uphold', reason = '', sourceChat = {} } = {}) {
-    const appeal = this.appealById(appealRef);
-    if (!appeal) return { ok: false, error: 'appeal_not_found' };
-    if (this.appealResolutionFor(appeal.payload?.ban_event_id)) return { ok: false, error: 'appeal_already_resolved' };
-    const ban = this.store.all().find((event) => event.id === appeal.payload?.ban_event_id);
-    if (!ban) return { ok: false, error: 'ban_not_found' };
-    const banChatId = String(ban.chat?.id || appeal.payload?.target_chat_id || '');
-    if (!banChatId) return { ok: false, error: 'ban_chat_unavailable' };
-    if (!await this.isAppealAdminForChat(admin.id, banChatId)) return { ok: false, error: 'not_chat_admin' };
-    const newerBan = decision === 'overturn'
-      ? this.newerIndependentBanFor({
-        ban,
-        userId: appeal.payload?.appealant_id || ban.payload?.target?.id || ban.user?.id,
-        chatId: banChatId
-      })
-      : null;
-    if (newerBan) {
-      return { ok: false, error: 'ban_superseded', newer_ban_event_id: newerBan.id, ban };
-    }
-    const resolution = decision === 'overturn' ? 'overturn' : 'uphold';
-    const resolutionReason = boundedText(reason || (resolution === 'overturn' ? 'group admin overturned the ban from a private appeal' : 'group admin upheld the ban from a private appeal'), 500);
-    const resolutionChat = { id: sourceChat.id || `appeal:${appealRef}`, type: sourceChat.type || 'private', title: sourceChat.title || 'appeal review' };
-    const adminMessage = { chat: resolutionChat, from: admin, message_id: sourceChat.message_id };
-    let unban = null;
-    if (resolution === 'overturn') {
-      const correction = await this.record('review_overturned', {
-        chat: ban.chat || { id: banChatId, type: appeal.payload?.target_chat_type || 'supergroup' },
-        from: admin,
-        date: Math.floor(Date.now() / 1000)
-      }, {
-        target_event_id: ban.id,
-        evidence_root_ids: this.localProtectionLineage(ban),
-        review_decision: 'reject',
-        reviewed_target: ban.payload?.target || ban.user || { id: appeal.payload?.appealant_id },
-        reviewed_target_key: `id:${appeal.payload?.appealant_id || ''}`,
-        target_chat_id: banChatId,
-        target_chat_title: ban.chat?.title || '',
-        target_chat_type: ban.chat?.type || 'supergroup',
-        review_chat_id: resolutionChat.id,
-        review_scope: 'same_channel',
-        review_jurisdiction: 'local_channel',
-        review_weight: 1,
-        local_approval: false,
-        correction_source: 'telegram_private_appeal_overturn',
-        appeal_ref: appealRef,
-        appeal_receipt_id: appeal.payload?.appeal_receipt_id || '',
-        local_override: true,
-        creator_global_record_unchanged: true,
-        reason: resolutionReason,
-        reviewer: admin,
-        admin_verified: true,
-        retracted: true,
-        evidence: [`Group admin overturned local ban ${ban.id} from private appeal ${appealRef}: ${resolutionReason}`]
-      }, { writeDkg: false, idempotencyKey: `appeal-overturn:${appealRef}` });
-      await this.record('creator_reconsideration_requested', adminMessage, {
-        target: { id: appeal.payload?.appealant_id },
-        target_key: `id:${appeal.payload?.appealant_id || ''}`,
-        ban_event_id: ban.id,
-        appeal_ref: appealRef,
-        status: 'pending_creator_review',
-        local_only: true,
-        consent_to_share: false,
-        evidence: ['Local appeal correction is queued for creator-curator reconsideration; no global record was revoked locally.']
-      }, { writeDkg: false, idempotencyKey: `appeal-reconsider:${appealRef}` });
-      unban = await this.unbanForAppeal(banChatId, appeal.payload?.appealant_id, appealRef, adminMessage);
-      await this.record('appeal_resolved', adminMessage, {
-        appeal_ref: appealRef,
-        appeal_receipt_id: appeal.payload?.appeal_receipt_id || '',
-        ban_event_id: ban.id,
-        case_ref: appeal.payload?.case_ref || '',
-        target: { id: appeal.payload?.appealant_id },
-        target_key: `id:${appeal.payload?.appealant_id || ''}`,
-        target_chat_id: banChatId,
-        decision: 'overturn',
-        status: unban?.ok ? 'overturned' : 'overturned_unban_pending',
-        correction_event_id: correction.id,
-        unban_ok: unban?.ok === true,
-        unban_attempts: unban?.attempts || 0,
-        unban_error: unban?.error ? String(unban.error).slice(0, 240) : '',
-        creator_global_record_unchanged: true,
-        moderator: admin,
-        reason: resolutionReason,
-        evidence: [`Appeal ${appealRef} overturned locally; creator global record untouched.`]
-      }, { writeDkg: false, idempotencyKey: `appeal-resolved:${appealRef}` });
-    } else {
-      await this.record('appeal_resolved', adminMessage, {
-        appeal_ref: appealRef,
-        appeal_receipt_id: appeal.payload?.appeal_receipt_id || '',
-        ban_event_id: ban.id,
-        case_ref: appeal.payload?.case_ref || '',
-        target: { id: appeal.payload?.appealant_id },
-        target_key: `id:${appeal.payload?.appealant_id || ''}`,
-        target_chat_id: banChatId,
-        decision: 'uphold',
-        status: 'upheld',
-        creator_global_record_unchanged: true,
-        moderator: admin,
-        reason: resolutionReason,
-        evidence: [`Appeal ${appealRef} upheld locally; creator global record untouched.`]
-      }, { writeDkg: false, idempotencyKey: `appeal-resolved:${appealRef}` });
-    }
-    const userText = resolution === 'overturn'
-      ? (unban?.ok
-        ? 'Your appeal was upheld. A local admin overturned the ban and Telegram was asked to lift it. You can try to return to the group. Telegram permissions can still block re-entry.'
-        : `Your appeal was upheld. A local admin overturned the ban, but Telegram unban did not succeed after ${unban?.attempts || 0} attempt(s). The failure is visible to admins; ask them to retry.`)
-      : 'Your appeal was reviewed. The local ban was upheld.';
-    this.send(appeal.payload?.appealant_id, userText).catch(() => null);
-    return { ok: true, decision: resolution, unban, appeal, ban };
-  }
-
-  async retryAppealUnban(appealRef = '', admin = {}, sourceChat = {}) {
-    const appeal = this.appealById(appealRef);
-    if (!appeal) return { ok: false, error: 'appeal_not_found' };
-    const resolution = this.appealResolutionFor(appeal.payload?.ban_event_id);
-    if (!resolution || resolution.payload?.decision !== 'overturn') return { ok: false, error: 'appeal_not_overturned' };
-    const banChatId = String(resolution.payload?.target_chat_id || appeal.payload?.target_chat_id || '');
-    if (!await this.isAppealAdminForChat(admin.id, banChatId)) return { ok: false, error: 'not_chat_admin' };
-    const caseBan = this.findEvent(appeal.payload?.ban_event_id) || {
-      id: appeal.payload?.ban_event_id || '',
-      timestamp: appeal.timestamp || '',
-      chat: { id: banChatId },
-      payload: {
-        target: { id: appeal.payload?.appealant_id },
-        target_chat_id: banChatId
-      }
-    };
-    const newerBan = this.newerIndependentBanFor({
-      ban: caseBan,
-      userId: appeal.payload?.appealant_id,
-      chatId: banChatId
-    });
-    if (newerBan) {
-      return { ok: false, error: 'ban_superseded', newer_ban_event_id: newerBan.id, ban: caseBan };
-    }
-    const adminMessage = { chat: sourceChat, from: admin, message_id: sourceChat.message_id };
-    const unban = await this.unbanForAppeal(banChatId, appeal.payload?.appealant_id, appealRef, adminMessage, { reconcileFirst: true });
-    await this.record('appeal_unban_retry_result', adminMessage, {
-      appeal_ref: appealRef,
-      target: { id: appeal.payload?.appealant_id },
-      target_chat_id: banChatId,
-      ok: unban.ok,
-      attempts: unban.attempts,
-      error: unban.error ? String(unban.error).slice(0, 240) : '',
-      evidence: ['Admin requested a manual retry of the idempotent Telegram unban.']
-    }, { writeDkg: false, idempotencyKey: `appeal-unban-retry-result:${appealRef}:${Date.now()}` });
-    return { ok: unban.ok, unban, error: unban.ok ? '' : 'unban_failed' };
-  }
-
-  async unbanForAppeal(chatId = '', userId = '', appealRef = '', adminMessage = {}, { reconcileFirst = false } = {}) {
-    if (!chatId || !userId) return { ok: false, attempts: 0, error: 'missing_target' };
-    if (!await this.hasBanRights(chatId)) {
-      await this.record('appeal_unban_failed', adminMessage, {
-        appeal_ref: appealRef,
-        target: { id: userId },
-        target_chat_id: chatId,
-        attempt: 0,
-        error: 'missing_ban_rights',
-        evidence: ['Appeal overturn recorded; Telegram unban could not run because the bot lacks ban rights.']
-      }, { writeDkg: false, idempotencyKey: `appeal-unban-missing-rights:${appealRef}` });
-      return { ok: false, attempts: 0, error: 'missing_ban_rights' };
-    }
-    const reconcile = async () => {
-      try {
-        const member = await this.call('getChatMember', { chat_id: chatId, user_id: Number(userId) || userId });
-        // Telegram reports a still-banned user as "kicked". Any other state
-        // means the idempotent unban already took effect or is unnecessary.
-        return member && member.status !== 'kicked' ? { ok: true } : { ok: false };
-      } catch {
-        return { ok: false, unknown: true };
-      }
-    };
-    if (reconcileFirst) {
-      const current = await reconcile();
-      if (current.ok) {
-        await this.record('appeal_unban_completed', adminMessage, {
-          appeal_ref: appealRef,
-          target: { id: userId },
-          target_chat_id: chatId,
-          attempts: 0,
-          reconciled: true,
-          evidence: ['Telegram member state already permitted return; no duplicate unban call was made.']
-        }, { writeDkg: false, idempotencyKey: `appeal-unban-reconciled:${appealRef}` });
-        return { ok: true, attempts: 0, reconciled: true };
-      }
-    }
-    let lastError = '';
-    const runId = randomUUID();
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      if (attempt > 1) {
-        const current = await reconcile();
-        if (current.ok) {
-          await this.record('appeal_unban_completed', adminMessage, {
-            appeal_ref: appealRef,
-            target: { id: userId },
-            target_chat_id: chatId,
-            attempts: attempt - 1,
-            reconciled: true,
-            evidence: ['A retry reconciled the current Telegram member state; no duplicate unban call was made.']
-          }, { writeDkg: false, idempotencyKey: `appeal-unban-reconciled:${appealRef}` });
-          return { ok: true, attempts: attempt - 1, reconciled: true };
-        }
-      }
-      try {
-        // A distinct key per attempt is required after an uncertain timeout:
-        // the previous effect may still be unresolved, but unban is idempotent
-        // and only permits return. It cannot add a user.
-        await this.callEffect('unbanChatMember', { chat_id: chatId, user_id: Number(userId) || userId, only_if_banned: true }, `appeal-unban:${appealRef}:${runId}:${attempt}`);
-        await this.record('appeal_unban_completed', adminMessage, {
-          appeal_ref: appealRef,
-          target: { id: userId },
-          target_chat_id: chatId,
-          attempts: attempt,
-          run_id: runId,
-          evidence: ['Telegram unban succeeded. Unban can only permit return; it cannot add a user back.']
-        }, { writeDkg: false, idempotencyKey: `appeal-unban-completed:${appealRef}:${runId}:${attempt}` });
-        return { ok: true, attempts: attempt };
-      } catch (error) {
-        lastError = error instanceof Error ? error.message : String(error);
-        await this.record('appeal_unban_failed', adminMessage, {
-          appeal_ref: appealRef,
-          target: { id: userId },
-          target_chat_id: chatId,
-          attempt,
-          run_id: runId,
-          outcome_unknown: error?.telegramOutcomeUnknown === true,
-          error: String(lastError).slice(0, 240),
-          evidence: [`Telegram unban attempt ${attempt} failed; visible to admins and safe to retry.`]
-        }, { writeDkg: false, idempotencyKey: `appeal-unban-failed:${appealRef}:${runId}:${attempt}` });
-      }
-    }
-    return { ok: false, attempts: 3, error: lastError || 'unban_failed' };
-  }
 
   async handleCommand(message) {
     const text = message.text || '';
@@ -5453,7 +6709,7 @@ export class TelegramShieldBot {
       const isPrivateChat = message.chat?.type === 'private' || Number(chatId) > 0;
       const replyContext = isPrivateChat ? { reply_to_message_id: message.message_id } : {};
       const helpText = isPrivateChat
-        ? [this.formatHelp(), '', 'Banned from a group that uses TRACaBot? Send /appeal here to list your own locally stored ban cases. Telegram only lets the bot message you after you start this private chat; the bot cannot send the first DM.', 'Group admins: use Protection controls, Status, Recent automatic bans, or Appeals below. /status shows effective mode, rights, and coverage limits; only current admins of the affected group see its details, and bot owners do not bypass group administration.'].join('\n')
+        ? [this.formatHelp(), '', 'Forward a suspicious DM here: TRACaBot saves the text or caption with a private reference and assesses it automatically. In a group you can also reply to a suspicious message and mention the bot. A saved report is not a confirmed scammer or global blacklist and does not trigger an automatic ban. Raw report content and your identity stay private; only a sanitized report-scoped finding may be shared if evidence is sufficient. Hidden/channel/chat origins never become a user-ID claim, and raw report content expires after up to 30 days. Open Help for limits and the automated-assessment boundaries.', '', 'Banned from a group that uses TRACaBot? Send /appeal here to list your own locally stored ban cases. Telegram only lets the bot message you after you start this private chat; the bot cannot send the first DM.', 'Group admins: use Protection controls, Status, Recent automatic bans, or Appeals below. /status shows effective mode, rights, and coverage limits; only current admins of the affected group see its details, and bot owners do not bypass group administration.'].join('\n')
         : this.formatHelp();
       await this.sendInteractiveReply(chatId, helpText, this.dashboardKeyboard(message.from?.id || message.from?.username || '', { includeControls: isPrivateChat }), replyContext);
       await this.cleanupMenuTrigger(message);
@@ -5469,6 +6725,22 @@ export class TelegramShieldBot {
     }
     if (isCommand(text, 'appeal', botUsername)) {
       await this.handleAppealCommand(message);
+      return;
+    }
+    if (isCommand(text, 'forwarded', botUsername)) {
+      await this.handleForwardedCommand(message);
+      return;
+    }
+    if (isCommand(text, 'supplement', botUsername)) {
+      await this.handleSupplementCommand(message);
+      return;
+    }
+    if (isCommand(text, 'check', botUsername)) {
+      await this.handleCheckCommand(message);
+      return;
+    }
+    if (isCommand(text, 'setup', botUsername)) {
+      await this.handleSetupCommand(message);
       return;
     }
     if (isCommand(text, 'controls', botUsername)) {
@@ -5525,12 +6797,19 @@ export class TelegramShieldBot {
     }
     if (isCommand(text, 'scan', botUsername)) {
       if (await this.rejectNonOwnerPrivateReport(message)) return;
-      const { target, text: targetText } = this.resolveCommandTarget(message, 'scan');
-      const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText);
+      const { target, targetAuthoredText } = this.resolveCommandTarget(message, 'scan');
+      // `/scan <id> <text>`: the asker's text is never evidence about, or memory of, the target.
+      const targetText = targetAuthoredText;
+      const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText, { authoredByTarget: Boolean(targetAuthoredText) });
       const event = await this.record('risk_query', { ...message, from: target }, risk);
-      await this.recordConversationArtifact({ ...message, from: target }, { risk, text: targetText || message.text, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
-      const finding = risk.confidence >= 80 ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetText }, risk) : null;
-      await this.maybeRecordCampaign({ ...message, from: target, text: targetText }, risk);
+      await this.recordConversationArtifact(message, { risk, text: message.text, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id], target });
+      // A fraud_finding pins text on the target: only for text they authored, only
+      // from moderators (live admin lookup), and only when the risk itself qualifies.
+      const mayPublishFinding = Boolean(targetAuthoredText)
+        && this.canPublishFindingFromRisk(risk)
+        && await this.isTrustedModerator(message, { requireLiveLookup: true });
+      const finding = mayPublishFinding ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetAuthoredText }, risk) : null;
+      if (targetAuthoredText) await this.maybeRecordCampaign({ ...message, from: target, text: targetAuthoredText }, risk);
       await this.sendCleanInteractiveCommandReply(message, formatScanReply({ target, risk, eventId: event.id, findingId: finding?.id }), this.scanKeyboard(message.from?.id || message.from?.username || '', target, event.id));
       return;
     }
@@ -5596,8 +6875,10 @@ export class TelegramShieldBot {
     }
     if (isCommand(text, 'ban', botUsername)) {
       const { target, text: targetText } = this.resolveCommandTarget(message, 'ban');
-      const replyUser = target?.id ? target : message.reply_to_message?.from;
-      if (!await this.isTrustedModerator(message)) {
+      const replyUser = (target?.id && target.kind !== 'wallet')
+        ? target
+        : (message.reply_to_message ? (verifiedSangmataTarget(message.reply_to_message) || message.reply_to_message.from) : null);
+      if (!await this.isTrustedModerator(message, { requireLiveLookup: true })) {
         const event = await this.record('ban_rejected_unauthorized', { ...message, from: target }, {
           reason: 'manual /ban rejected because requester is not a configured admin or Telegram chat admin',
           requester: actorFromMessage(message),
@@ -5615,9 +6896,30 @@ export class TelegramShieldBot {
         await this.sendCleanCommandReply(message, `⚠️ I can scan or report ${target.label || target.username || 'that target'}, but Telegram needs you to reply to the exact user's message before I can ban them. I saved the evidence for admin review.`);
         return;
       }
+      const ownBotId = this.botId || await this.getBotId().catch(() => null);
+      if (isSangMataBotUser(replyUser)) {
+        await this.record('ban_rejected_protected_target', { ...message, from: replyUser }, {
+          target: replyUser,
+          reason: 'could not extract renamed user ID from SangMata message; refusing to ban SangMata',
+          requester: actorFromMessage(message),
+          local_only: true,
+          evidence: ['manual /ban refused to target SangMata bot account']
+        }, { writeDkg: false });
+        await this.sendCleanCommandReply(message, '⚠️ I could not extract a target user ID from that SangMata message, so I did not ban SangMata. Reply with /ban <user_id>.');
+        return;
+      }
+      if (ownBotId && String(replyUser.id) === String(ownBotId)) {
+        await this.sendCleanCommandReply(message, '⚠️ I will not ban myself. Reply to the user you want banned or pass their Telegram user ID.');
+        return;
+      }
       const reason = this.commandReason(message, 'ban', 'admin requested ban');
-      const context = [reason, message.reply_to_message?.text || ''].filter(Boolean).join('\n');
-      const risk = await this.assess({ ...message, from: replyUser, text: context }, replyUser, context);
+      const reasonProvided = reason !== 'admin requested ban';
+      const repliedMessageText = messageText(message.reply_to_message);
+      const assessText = repliedMessageText || (reasonProvided ? reason : '');
+      const context = assessText || reason;
+      const risk = await this.assess({ ...message, from: replyUser, text: assessText }, replyUser, assessText, {
+        authoredByTarget: Boolean(repliedMessageText) && String(message.reply_to_message?.from?.id || '') === String(replyUser.id || '')
+      });
       if (!await this.hasBanRights(chatId)) {
         const event = await this.record('ban_requested_no_rights', { ...message, from: replyUser }, {
           ...risk,
@@ -5631,7 +6933,25 @@ export class TelegramShieldBot {
         return;
       }
       const effectPrefix = `manual-ban:${chatId}:${message.message_id}:${replyUser.id}`;
-      await this.callEffect('banChatMember', { chat_id: chatId, user_id: replyUser.id }, `${effectPrefix}:ban`);
+      try {
+        await this.callEffect('banChatMember', { chat_id: chatId, user_id: replyUser.id }, `${effectPrefix}:ban`);
+      } catch (error) {
+        if (isPermanentTelegramClientError(error)) {
+          await this.record('ban_failed', { ...message, from: replyUser }, {
+            ...risk,
+            target: replyUser,
+            target_key: targetKey(replyUser),
+            reason,
+            error: error.telegramDescription || error.message,
+            requester: actorFromMessage(message),
+            local_only: true,
+            evidence: [...(risk.evidence || []), `Telegram rejected manual /ban: ${error.telegramDescription || error.message}`]
+          }, { writeDkg: false });
+          await this.sendCleanCommandReply(message, `⚠️ Could not ban ${plainUserLabel(replyUser)}: ${error.telegramDescription || error.message}`);
+          return;
+        }
+        throw error;
+      }
       const repliedMessageId = String(message.reply_to_message?.from?.id || '') === String(replyUser.id || '') ? message.reply_to_message?.message_id : '';
       const deletedMessages = await this.deleteKnownUserMessages(chatId, replyUser.id, [repliedMessageId], effectPrefix);
       const repliedMessageDeleted = Boolean(repliedMessageId && deletedMessages.deleted > 0);
@@ -5656,538 +6976,23 @@ export class TelegramShieldBot {
     if (!this.isBotMentionReplyScan(message)) return false;
     if (await this.rejectNonOwnerPrivateReport(message)) return true;
     const targetMessage = message.reply_to_message;
-    const target = sangmataTargetFromText(targetMessage.text || '') || actorFromMessage(targetMessage);
-    const targetText = messageText(targetMessage) || messageText(message);
-    const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText);
+    const target = verifiedSangmataTarget(targetMessage) || actorFromMessage(targetMessage);
+    // Never substitute the replier's own words when the target's message has no text.
+    const targetText = messageText(targetMessage);
+    const risk = await this.assess({ ...message, from: target, text: targetText }, target, targetText, {
+      authoredByTarget: Boolean(targetText) && actorKey(actorFromMessage(targetMessage)) === actorKey(target)
+    });
     const event = await this.record('risk_query', { ...message, from: target, text: targetText }, risk);
     await this.recordConversationArtifact({ ...message, from: target }, { risk, text: targetText, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
-    const finding = risk.confidence >= 80 ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetText }, risk) : null;
+    const mayPublishFinding = Boolean(targetText)
+      && this.canPublishFindingFromRisk(risk)
+      && await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
+    const finding = mayPublishFinding ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetText }, risk) : null;
     await this.maybeRecordCampaign({ ...message, from: target, text: targetText }, risk);
     await this.sendInteractiveReply(message.chat.id, formatScanReply({ target, risk, eventId: event.id, findingId: finding?.id }), this.replyScanKeyboard(message.from?.id || message.from?.username || '', target, event.id), { reply_to_message_id: message.message_id });
     return true;
   }
 
-  challengeKey(chatId, userId) {
-    return `${chatId}:${userId}`;
-  }
-
-  markJoinChallengeSolved(chatId, userId) {
-    const key = this.challengeKey(chatId, userId);
-    this.solvedJoinChallenges.set(key, Date.now() + SOLVED_JOIN_CHALLENGE_TTL_MS);
-    return key;
-  }
-
-  wasJoinChallengeRecentlySolved(chatId, userId) {
-    const key = this.challengeKey(chatId, userId);
-    const expiresAt = this.solvedJoinChallenges.get(key) || 0;
-    if (expiresAt <= Date.now()) {
-      this.solvedJoinChallenges.delete(key);
-      return false;
-    }
-    return true;
-  }
-
-  async challengeText(chatId, member) {
-    const ttl = this.config.joinChallengeTtlSeconds || 60;
-    const username = await this.botUsername().catch(() => 'tracethembot');
-    const dmLink = `https://t.me/${username}?start=${verifyStartPayload(chatId, member.id)}`;
-    const memoryCard = this.selectMemoryCardChallenge(chatId, member);
-    if (memoryCard) {
-      return [
-        '🛡️ TRACaBot Memory Check',
-        '',
-        `${userMention(member)}, quick anti-bot check before posting.`,
-        '',
-        'TRACaBot uses shared agent memory to remember scam signals across communities.',
-        '',
-        'Open DM and answer one memory question to unlock.',
-        `Time limit: ${ttl}s.`
-      ].join('\n');
-    }
-    const qa = this.selectJoinChallengeQa(chatId, member);
-    if (qa) {
-      return [
-        '🛡️ TRACaBot',
-        '',
-        `${userMention(member)}, quick check before posting:`,
-        '',
-        `1. Open this Knowledge Asset: ${qa.assetUrl}`,
-        `2. Answer: ${escapeHtml(qa.question)}`,
-        `3. DM the answer to me: ${dmLink}`,
-        '',
-        'A Knowledge Asset is a verifiable data item on the Decentralized Knowledge Graph. This one explains TRACaBot in plain language.',
-        '',
-        `You are restricted here until verified. Time limit: ${ttl}s.`
-      ].join('\n');
-    }
-    return [
-      '🛡️ TRACaBot',
-      '',
-      `${userMention(member)}, quick check before posting:`,
-      '',
-      '1. Go to https://dkg.origintrail.io/',
-      '2. Copy any Knowledge Asset address shown there. It starts with did:dkg:',
-      `3. Send that address to me in DM: ${dmLink}`,
-      '',
-      `You are restricted here until verified. Time limit: ${ttl}s.`
-    ].join('\n');
-  }
-
-  joinChallengeKeyboard(chatId, member, challenge) {
-    if (challenge?.mode !== 'memory-card') return null;
-    const username = this.botUsernameCache || 'tracethembot';
-    return inlineKeyboard([
-      [urlButton('🧠 Answer in DM', `https://t.me/${username}?start=${verifyStartPayload(chatId, member.id)}`)],
-      [button('❔ What is memory?', callbackData('join-info', String(member.id)))]
-    ]);
-  }
-
-  memoryCardText(card) {
-    const rows = [
-      '🧠 Memory Check',
-      '',
-      'TRACaBot memory stores reusable safety records that agents can recognize across communities.',
-      '',
-      'Memory card:'
-    ];
-    if (card.memoryId && card.field !== 'ID') rows.push(`ID: ${card.memoryId}`);
-    if (card.field && card.value) rows.push(`${card.field}: ${card.value}`);
-    if (card.signal) rows.push(`Signal: ${card.signal}`);
-    if (card.alert) rows.push(`Alert: ${card.alert}`);
-    if (card.use) rows.push(`Use: ${card.use}`);
-    rows.push('', card.question);
-    return rows.join('\n');
-  }
-
-  memoryCardKeyboard(chatId, userId, card) {
-    return inlineKeyboard(card.options.map((option, index) => [button(option, callbackData('join-answer', chatId, userId, card.id, index))]));
-  }
-
-  ualChallengeEducationText() {
-    return [
-      'You shared a did:dkg: address, which points to verifiable knowledge AI agents can use, remember, and trust.',
-      '',
-      'TRACaBot agent uses this shared knowledge to help agents verify information together and catch scammers across communities.',
-      '',
-      'Shared memory that agents can verify and reuse is the future of trusted, decentralized AI.',
-      '',
-      'For more information: https://x.com/BranaRakic/status/2040159452431560995'
-    ].join('\n');
-  }
-
-  async startJoinChallenge(message, member) {
-    const chatId = message.chat.id;
-    if (!await this.hasRestrictRights(chatId)) {
-      await this.record('join_challenge_skipped_no_admin', { ...message, from: member }, {
-        target: member,
-        target_key: targetKey(member),
-        evidence: ['join challenge skipped because TRACaBot is not a Telegram group admin with restriction rights']
-      }, { writeDkg: false });
-      return false;
-    }
-    const expiresAt = Date.now() + (this.config.joinChallengeTtlSeconds ?? 60) * 1000;
-    const key = this.challengeKey(chatId, member.id);
-    const memoryCard = this.selectMemoryCardChallenge(chatId, member);
-    const qa = memoryCard ? null : this.selectJoinChallengeQa(chatId, member);
-    const challenge = { chat: message.chat, user: member, startedAt: Date.now(), expiresAt, messageId: '', attempts: 0, mode: memoryCard ? 'memory-card' : (qa ? 'qa' : 'ual'), qa, memoryCard, restricted: false };
-    this.joinChallenges.set(key, challenge);
-    this.scheduleJoinChallengeExpiry(key, challenge);
-    let restricted = false;
-    try {
-      await this.restrict(chatId, member.id, Math.floor(expiresAt / 1000));
-      restricted = true;
-      challenge.restricted = true;
-      const username = await this.botUsername().catch(() => 'tracethembot');
-      this.botUsernameCache = username;
-      if (!await this.challengeGroupSendAllowed(chatId)) throw new Error('capability_lost_before_prompt');
-      const sent = await this.send(chatId, await this.challengeText(chatId, member), { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: this.joinChallengeKeyboard(chatId, member, challenge) });
-      challenge.messageId = sent?.message_id || '';
-    } catch (error) {
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
-      if (restricted) await this.restoreMemberPermissions(chatId, member.id).catch(() => null);
-      await this.record('join_challenge_start_failed', { ...message, from: member }, {
-        target: member,
-        target_key: targetKey(member),
-        error: error instanceof Error ? error.message : String(error),
-        restricted_text_only: restricted,
-        evidence: ['join challenge could not be started safely; restrictions were not left without an active challenge']
-      }, { writeDkg: false });
-      return false;
-    }
-    await this.record('join_challenge_started', { ...message, from: member }, {
-      target: member,
-      target_key: targetKey(member),
-      alias_keys: challengeAliasSignals(member),
-      challenge_type: challenge.mode === 'memory-card' ? 'memory_card' : (qa ? 'dkg_asset_qa' : 'dkg_ual'),
-      challenge_id: memoryCard?.id || qa?.id || '',
-      ttl_seconds: this.config.joinChallengeTtlSeconds || 60,
-      restricted_text_only: restricted,
-      evidence: [challenge.mode === 'memory-card' ? 'new user asked to answer a TRACaBot memory-card challenge' : (qa ? 'new user asked to answer a DKG Knowledge Asset question' : 'new user asked to verify with a DKG Knowledge Asset UAL')]
-    }, { writeDkg: false });
-  }
-
-  clearJoinChallengeTimer(key) {
-    const timer = this.joinChallengeTimers.get(key);
-    if (timer) clearTimeout(timer);
-    this.joinChallengeTimers.delete(key);
-  }
-
-  scheduleJoinChallengeExpiry(key, challenge) {
-    this.clearJoinChallengeTimer(key);
-    const delay = Math.max(0, challenge.expiresAt - Date.now());
-    const graceMs = Math.min(250, Math.max(10, delay * 0.1));
-    const timer = setTimeout(() => {
-      this.expireJoinChallenges().catch((error) => console.error(error instanceof Error ? error.message : String(error)));
-    }, delay + graceMs);
-    timer.unref?.();
-    this.joinChallengeTimers.set(key, timer);
-  }
-
-  async challengeGroupSendAllowed(chatId = '') {
-    const key = String(chatId || '');
-    if (!key || Number(key) > 0) return false;
-    const capabilities = await this.getGroupCapabilities(key, { force: true }).catch(() => null);
-    return Boolean(capabilities
-      && capabilities.botOperationsEnabled
-      && capabilities.mode === GROUP_MODE_ADMIN
-      && capabilities.canRunJoinChallenge
-      && capabilities.canPostMessages);
-  }
-
-  async deactivateJoinChallenge(challenge, { dm = false, replyChatId = '' } = {}) {
-    if (!challenge?.chat?.id || !challenge?.user?.id) return false;
-    const key = this.challengeKey(challenge.chat.id, challenge.user.id);
-    this.joinChallenges.delete(key);
-    this.clearJoinChallengeTimer(key);
-    this.solvedJoinChallenges.delete(key);
-    if (dm && replyChatId) {
-      await this.send(replyChatId, 'Verification is paused because TRACaBot no longer has admin restriction rights in that group. A current group admin can restart verification.', { private: true }).catch(() => null);
-    }
-    return true;
-  }
-
-  async deleteJoinChallengePrompt(challenge) {
-    if (!challenge?.messageId || !challenge.chat?.id) return false;
-    if (!await this.hasDeleteRights(challenge.chat.id)) return false;
-    await this.deleteMessage(challenge.chat.id, challenge.messageId).catch(() => null);
-    return true;
-  }
-
-  selectJoinChallengeQa(chatId, member = {}) {
-    if (this.config.joinChallengeMode !== 'qa') return null;
-    if (!this.config.joinChallengeAssetUrl || !Array.isArray(this.config.joinChallengeQaBank) || this.config.joinChallengeQaBank.length === 0) return null;
-    const bucket = Math.floor(Date.now() / Math.max(1, (this.config.joinChallengeTtlSeconds || 60) * 1000));
-    const seed = `${chatId}:${member.id}:${bucket}`;
-    let hash = 0;
-    for (const char of seed) hash = ((hash * 31) + char.charCodeAt(0)) >>> 0;
-    const entry = this.config.joinChallengeQaBank[hash % this.config.joinChallengeQaBank.length];
-    return { ...entry, assetUrl: this.config.joinChallengeAssetUrl };
-  }
-
-  selectMemoryCardChallenge(chatId, member = {}) {
-    if (this.config.joinChallengeMode !== 'memory-card') return null;
-    const bucket = Math.floor(Date.now() / Math.max(1, (this.config.joinChallengeTtlSeconds || 60) * 1000));
-    const seed = `${chatId}:${member.id}:${bucket}`;
-    let hash = 0;
-    for (const char of seed) hash = ((hash * 31) + char.charCodeAt(0)) >>> 0;
-    const template = MEMORY_CARD_CHALLENGES[hash % MEMORY_CARD_CHALLENGES.length];
-    return { ...template, options: [...template.options] };
-  }
-
-  pendingChallengeFor(message) {
-    if (!message.from?.id || !message.chat?.id) return null;
-    return this.joinChallenges.get(this.challengeKey(message.chat.id, message.from.id));
-  }
-
-  pendingDmChallengeFor(userId) {
-    for (const [key, challenge] of this.joinChallenges.entries()) {
-      if (String(challenge.user?.id) === String(userId)) return { key, challenge };
-    }
-    return null;
-  }
-
-  async sendJoinChallengeDmIntro(message) {
-    const payload = parseVerifyStartPayload(this.commandText(message, 'start'));
-    if (!payload || String(payload.userId) !== String(message.from?.id)) {
-      await this.send(message.chat.id, 'I could not match this verification link to your Telegram account. Please use the link TRACaBot posted for you in the group.');
-      return true;
-    }
-    const challenge = this.joinChallenges.get(this.challengeKey(payload.chatId, payload.userId));
-    if (!challenge) {
-      await this.send(message.chat.id, 'I do not see an active DKG join challenge for you. If you just joined, ask an admin to restart the challenge or try rejoining.');
-      return true;
-    }
-    if (challenge.mode === 'memory-card') {
-      await this.send(message.chat.id, this.memoryCardText(challenge.memoryCard), { private: true, reply_markup: this.memoryCardKeyboard(payload.chatId, payload.userId, challenge.memoryCard) });
-    } else if (challenge.mode === 'qa') {
-      await this.send(message.chat.id, `Open the Knowledge Asset from the group challenge, then answer this question here:\n\n${challenge.qa?.question || 'What does the asset ask?'}`);
-    } else {
-      await this.send(message.chat.id, 'Paste the Knowledge Asset address here. It should start with did:dkg:. I will verify it and unlock your group access.');
-    }
-    return true;
-  }
-
-  async handleJoinChallengeDm(message) {
-    if (message.chat?.type !== 'private') return false;
-    const pending = this.pendingDmChallengeFor(message.from?.id);
-    if (!pending) return false;
-    await this.handleJoinChallengeMessage({ ...message, chat: pending.challenge.chat }, pending.challenge, { sourceChatId: message.chat.id, dm: true });
-    return true;
-  }
-
-  async applyJoinChallengeFailureAction(challenge, reason = 'max_attempts') {
-    const action = this.config.joinChallengeAction || 'kick';
-    if (!await this.hasRestrictRights(challenge.chat.id)) return false;
-    if (action === 'ban') {
-      await this.ban(challenge.chat.id, challenge.user.id).catch(() => null);
-      return true;
-    }
-    if (action === 'kick') {
-      await this.ban(challenge.chat.id, challenge.user.id)
-        .then(() => this.unbanMember(challenge.chat.id, challenge.user.id, { onlyIfBanned: true }))
-        .catch(() => null);
-      return true;
-    }
-    if (action === 'mute') {
-      const restrictedUntil = Math.floor(Date.now() / 1000) + 24 * 60 * 60;
-      await this.allowTextOnly(challenge.chat.id, challenge.user.id, restrictedUntil).catch(() => null);
-      return true;
-    }
-    return Boolean(reason);
-  }
-
-  async maybeFailJoinChallenge(message, challenge, options = {}) {
-    const capabilities = await this.getGroupCapabilities(challenge.chat.id, { force: true }).catch(() => null);
-    if (!capabilities?.canRunJoinChallenge) {
-      return this.deactivateJoinChallenge(challenge, { dm: options.dm === true, replyChatId: options.sourceChatId || '' });
-    }
-    const maxAttempts = this.config.joinChallengeMaxAttempts || 3;
-    if (challenge.attempts < maxAttempts) return false;
-    const chatId = challenge.chat.id;
-    const key = this.challengeKey(chatId, challenge.user.id);
-    this.joinChallenges.delete(key);
-    this.clearJoinChallengeTimer(key);
-    const actionApplied = await this.applyJoinChallengeFailureAction(challenge, 'max_attempts');
-    const event = await this.record('join_challenge_failed_max_attempts', { ...message, chat: challenge.chat, from: challenge.user }, {
-      target: challenge.user,
-      target_key: targetKey(challenge.user),
-      alias_keys: challengeAliasSignals(challenge.user),
-      action: this.config.joinChallengeAction || 'kick',
-      action_applied: actionApplied,
-      attempts: challenge.attempts,
-      max_attempts: maxAttempts,
-      verification_channel: options.dm ? 'dm' : 'group',
-      evidence: [`new user failed DKG join challenge after ${challenge.attempts} attempts`]
-    }, { writeDkg: false });
-    await this.maybeRecordJoinChallengeRepeatFailure({ ...message, chat: challenge.chat, from: challenge.user }, event);
-    await this.deleteJoinChallengePrompt(challenge);
-    if (options.dm && options.sourceChatId) await this.send(options.sourceChatId, 'Verification failed too many times. Ask a group admin to reset your access.', { private: true }).catch(() => null);
-    if (await this.challengeGroupSendAllowed(chatId)) {
-      await this.sendEphemeral(chatId, `${userMention(challenge.user)} did not complete DKG verification after ${challenge.attempts} attempts.`, { parse_mode: 'HTML', autoDelete: true }, this.config.successMessageTtlSeconds || 45).catch(() => null);
-    }
-    return true;
-  }
-
-  async handleJoinChallengeMessage(message, challenge, options = {}) {
-    const text = String(message.text || '').trim();
-    const chatId = message.chat.id;
-    const replyChatId = options.sourceChatId || chatId;
-    const capabilities = await this.getGroupCapabilities(chatId, { force: true }).catch(() => null);
-    if (!capabilities?.canRunJoinChallenge) {
-      return this.deactivateJoinChallenge(challenge, { dm: options.dm === true, replyChatId: options.dm ? replyChatId : '' });
-    }
-    const key = this.challengeKey(chatId, message.from.id);
-    const shouldRemindInGroup = !options.dm && !challenge.groupReminderSent;
-    if (!options.dm) {
-      challenge.attempts += 1;
-      if (this.config.joinChallengeDeleteBadAttempts !== false && await this.hasDeleteRights(chatId)) {
-        await this.deleteMessage(chatId, message.message_id).catch(() => null);
-      }
-      await this.record('join_challenge_bad_attempt', message, {
-        target: message.from,
-        target_key: targetKey(message.from),
-        alias_keys: challengeAliasSignals(message.from),
-        attempts: challenge.attempts,
-        challenge_type: challenge.mode === 'memory-card' ? 'memory_card' : (challenge.mode === 'qa' ? 'dkg_asset_qa' : 'dkg_ual'),
-        challenge_id: challenge.memoryCard?.id || challenge.qa?.id || '',
-        verification_channel: 'group',
-        evidence: ['pending join challenge user tried to answer in group instead of DM verification link']
-      }, { writeDkg: false });
-      if (await this.maybeFailJoinChallenge(message, challenge, options)) return true;
-      if (shouldRemindInGroup) {
-        challenge.groupReminderSent = true;
-        const username = await this.botUsername().catch(() => 'tracethembot');
-        const dmLink = `https://t.me/${username}?start=${verifyStartPayload(chatId, message.from.id)}`;
-        if (await this.challengeGroupSendAllowed(chatId)) {
-          await this.sendEphemeral(replyChatId, `${userMention(message.from)}, verification only works in DM. Use your verification link: ${dmLink}`, { reply_to_message_id: challenge.messageId || message.message_id, parse_mode: 'HTML', disable_web_page_preview: true, autoDelete: true }, this.config.challengeMessageTtlSeconds || 120);
-        }
-      }
-      return true;
-    }
-    if (challenge.mode === 'memory-card') {
-      const selected = this.resolveMemoryCardAnswer(challenge.memoryCard, text);
-      return this.handleMemoryCardAnswer({ id: '', from: message.from, message: { chat: { id: replyChatId, type: 'private' }, message_id: message.message_id } }, challenge, selected, options);
-    }
-    if (challenge.mode === 'qa') {
-      const normalized = normalizeChallengeAnswer(text);
-      const accepted = (challenge.qa?.answers || []).map(normalizeChallengeAnswer).filter(Boolean);
-      if (!accepted.includes(normalized)) {
-        challenge.attempts += 1;
-        if (this.config.joinChallengeDeleteBadAttempts !== false && !options.dm && await this.hasDeleteRights(chatId)) {
-          await this.deleteMessage(chatId, message.message_id).catch(() => null);
-        }
-        await this.record('join_challenge_bad_attempt', message, {
-          target: message.from,
-          target_key: targetKey(message.from),
-          alias_keys: challengeAliasSignals(message.from),
-          attempts: challenge.attempts,
-          challenge_type: 'dkg_asset_qa',
-          challenge_id: challenge.qa?.id || '',
-          verification_channel: options.dm ? 'dm' : 'group',
-          evidence: ['pending join challenge user sent an incorrect DKG asset answer']
-        }, { writeDkg: false });
-        if (await this.maybeFailJoinChallenge(message, challenge, options)) return true;
-        const invalidText = `${options.dm ? '' : `${userMention(message.from)}, `}that answer did not match this DKG challenge. Open the Knowledge Asset again and answer: ${escapeHtml(challenge.qa?.question || 'the posted question')}`;
-        if (options.dm) await this.send(replyChatId, invalidText, { disable_web_page_preview: true, private: true, parse_mode: 'HTML' });
-        else if (shouldRemindInGroup && await this.challengeGroupSendAllowed(chatId)) {
-          challenge.groupReminderSent = true;
-          await this.sendEphemeral(replyChatId, invalidText, { reply_to_message_id: challenge.messageId || message.message_id, parse_mode: 'HTML', disable_web_page_preview: true, autoDelete: true }, this.config.challengeMessageTtlSeconds || 120);
-        }
-        return true;
-      }
-      return this.completeJoinChallenge(message, challenge, options, { answer: normalized, validationReason: 'qa_answer_match' });
-    }
-    if (!DKG_UAL_RE.test(text)) {
-      challenge.attempts += 1;
-      if (this.config.joinChallengeDeleteBadAttempts !== false && await this.hasDeleteRights(chatId)) {
-        await this.deleteMessage(chatId, message.message_id).catch(() => null);
-      }
-      await this.record('join_challenge_bad_attempt', message, {
-        target: message.from,
-        target_key: targetKey(message.from),
-        alias_keys: challengeAliasSignals(message.from),
-        attempts: challenge.attempts,
-        verification_channel: options.dm ? 'dm' : 'group',
-        evidence: ['pending join challenge user sent an invalid Knowledge Asset address first message']
-      }, { writeDkg: false });
-      if (await this.maybeFailJoinChallenge(message, challenge, options)) return true;
-      const reminderText = `${options.dm ? '' : `${userMention(message.from)}, `}paste a Knowledge Asset address that starts with did:dkg: to complete verification.`;
-      if (options.dm) await this.send(replyChatId, reminderText, { private: true });
-      else if (shouldRemindInGroup && await this.challengeGroupSendAllowed(chatId)) {
-        challenge.groupReminderSent = true;
-        await this.sendEphemeral(replyChatId, reminderText, { reply_to_message_id: challenge.messageId || message.message_id, parse_mode: 'HTML', autoDelete: true }, this.config.challengeMessageTtlSeconds || 120);
-      }
-      return true;
-    }
-    const validation = this.config.joinChallengeDkgValidate === false ? { ok: true, reason: 'format_only' } : await this.dkg.validateUal(text);
-    if (!validation.ok) {
-      challenge.attempts += 1;
-      if (this.config.joinChallengeDeleteBadAttempts !== false && await this.hasDeleteRights(chatId)) {
-        await this.deleteMessage(chatId, message.message_id).catch(() => null);
-      }
-      await this.record('join_challenge_bad_attempt', message, {
-        target: message.from,
-        target_key: targetKey(message.from),
-        alias_keys: challengeAliasSignals(message.from),
-        attempts: challenge.attempts,
-        ual: text.slice(0, 240),
-        validation_reason: validation.reason,
-        verification_channel: options.dm ? 'dm' : 'group',
-        evidence: ['pending join challenge user sent a Knowledge Asset address that did not validate on DKG']
-      }, { writeDkg: false });
-      if (await this.maybeFailJoinChallenge(message, challenge, options)) return true;
-      const invalidText = `${options.dm ? '' : `${userMention(message.from)}, `}I could not validate that Knowledge Asset address. Try another one from https://dkg.origintrail.io/.`;
-      if (options.dm) await this.send(replyChatId, invalidText, { disable_web_page_preview: true, private: true });
-      else if (shouldRemindInGroup && await this.challengeGroupSendAllowed(chatId)) {
-        challenge.groupReminderSent = true;
-        await this.sendEphemeral(replyChatId, invalidText, { reply_to_message_id: message.message_id, parse_mode: 'HTML', disable_web_page_preview: true, autoDelete: true }, this.config.challengeMessageTtlSeconds || 120);
-      }
-      return true;
-    }
-    return this.completeJoinChallenge(message, challenge, options, { ual: text.slice(0, 240), validationReason: validation.reason });
-  }
-
-  resolveMemoryCardAnswer(card, text = '') {
-    const value = String(text || '').trim();
-    const letter = value.match(/^[abc]$/i)?.[0]?.toLowerCase();
-    if (letter) return letter.charCodeAt(0) - 97;
-    const normalized = normalizeChallengeAnswer(value);
-    return (card?.options || []).findIndex((option) => normalizeChallengeAnswer(option) === normalized);
-  }
-
-  async handleMemoryCardAnswer(query, challenge, selectedIndex, options = {}) {
-    const card = challenge.memoryCard || {};
-    const sourceChatId = options.sourceChatId || query.message?.chat?.id || query.from?.id;
-    const message = { chat: challenge.chat, from: challenge.user, message_id: query.message?.message_id, text: card.options?.[selectedIndex] || '' };
-    if (selectedIndex === card.answerIndex) {
-      if (query.id) await this.answerCallback(query.id, 'Correct. Unlocking...').catch(() => null);
-      if (query.message?.chat?.id && query.message?.message_id) await this.editInteractiveMessage(query.message.chat.id, query.message.message_id, `✅ Correct.\n\n${card.explanation || 'That is the reusable memory detail TRACaBot can carry across communities.'}`, [], { disable_web_page_preview: true }).catch(() => null);
-      return this.completeJoinChallenge(message, challenge, { ...options, dm: true, sourceChatId }, { answer: card.options[selectedIndex], validationReason: 'memory_card_answer_match' });
-    }
-
-    challenge.attempts += 1;
-    await this.record('join_challenge_bad_attempt', message, {
-      target: challenge.user,
-      target_key: targetKey(challenge.user),
-      alias_keys: challengeAliasSignals(challenge.user),
-      attempts: challenge.attempts,
-      challenge_type: 'memory_card',
-      challenge_id: card.id || '',
-      selected_answer: card.options?.[selectedIndex] || '',
-      verification_channel: 'dm',
-      evidence: ['pending join challenge user selected an incorrect TRACaBot memory-card answer']
-    }, { writeDkg: false });
-    if (await this.maybeFailJoinChallenge(message, challenge, { ...options, dm: true, sourceChatId })) return true;
-    const reply = `Not quite. Look for the answer that matches the memory card.\n\n${this.memoryCardText(card)}`;
-    if (query.id) await this.answerCallback(query.id, 'Not quite. Try again.').catch(() => null);
-    if (query.message?.chat?.id && query.message?.message_id) await this.editInteractiveMessage(query.message.chat.id, query.message.message_id, reply, this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, card), { disable_web_page_preview: true }).catch(() => null);
-    else if (sourceChatId) await this.send(sourceChatId, reply, { private: true, reply_markup: this.memoryCardKeyboard(challenge.chat.id, challenge.user.id, card) }).catch(() => null);
-    return true;
-  }
-
-  async completeJoinChallenge(message, challenge, options = {}, result = {}) {
-    const chatId = message.chat.id;
-    const replyChatId = options.sourceChatId || chatId;
-    const capabilities = await this.getGroupCapabilities(chatId, { force: true }).catch(() => null);
-    if (!capabilities?.canRunJoinChallenge) {
-      return this.deactivateJoinChallenge(challenge, { dm: options.dm === true, replyChatId: options.dm ? replyChatId : '' });
-    }
-    const key = this.challengeKey(chatId, message.from.id);
-    this.joinChallenges.delete(key);
-    this.clearJoinChallengeTimer(key);
-    this.markJoinChallengeSolved(chatId, message.from.id);
-    if (await this.hasRestrictRights(chatId)) await this.restoreMemberPermissions(chatId, message.from.id).catch(() => null);
-    if (this.config.joinChallengeDeleteOnPass !== false && await this.hasDeleteRights(chatId)) {
-      if (!options.dm) await this.deleteMessage(chatId, message.message_id).catch(() => null);
-      if (challenge.messageId) await this.deleteMessage(chatId, challenge.messageId).catch(() => null);
-    }
-    await this.record('join_challenge_solved', message, {
-      target: message.from,
-      target_key: targetKey(message.from),
-      alias_keys: challengeAliasSignals(message.from),
-      ual: result.ual || '',
-      answer: result.answer || '',
-      validation_reason: result.validationReason || '',
-      challenge_type: challenge.mode === 'memory-card' ? 'memory_card' : (challenge.mode === 'qa' ? 'dkg_asset_qa' : 'dkg_ual'),
-      challenge_id: challenge.memoryCard?.id || challenge.qa?.id || '',
-      verification_channel: options.dm ? 'dm' : 'group',
-      evidence: [challenge.mode === 'memory-card' ? 'new user answered the TRACaBot memory-card challenge' : (challenge.mode === 'qa' ? 'new user answered the DKG Knowledge Asset challenge' : 'new user completed DKG Knowledge Asset UAL verification')]
-    }, { writeDkg: false });
-    if (options.dm) {
-      const accessLink = await this.groupAccessLink(challenge.chat);
-      const accessText = accessLink ? `\n\nReturn to the community: ${accessLink}` : '';
-      const ualEducation = challenge.mode === 'ual' ? `\n\n${this.ualChallengeEducationText()}` : '';
-      const memoryEducation = challenge.mode === 'memory-card' ? '\n\nTRACaBot memory helps communities and agents reuse safety signals instead of starting from zero each time.' : '';
-      await this.send(replyChatId, `✅ You’re in.${memoryEducation}${ualEducation}${accessText}`, { disable_web_page_preview: true });
-    }
-    const successText = `✅ Memory-verified: ${userMention(message.from)}\n\nYou are now protected by TRACaBot shared memory against repeat scams and impersonators.`;
-    if (await this.challengeGroupSendAllowed(chatId)) {
-      if (options.dm) await this.sendEphemeral(chatId, successText, { parse_mode: 'HTML' }, this.config.successMessageTtlSeconds || 45);
-      else await this.sendEphemeral(chatId, successText, { reply_to_message_id: message.message_id, parse_mode: 'HTML' }, this.config.successMessageTtlSeconds || 45);
-    }
-    return true;
-  }
 
   async handleCallbackQuery(query = {}) {
     const parsed = parseCallbackData(query.data || '');
@@ -6199,8 +7004,32 @@ export class TelegramShieldBot {
       await this.answerCallback(query.id, 'TRACaBot memory is reusable safety context agents can carry across communities.', true);
       return true;
     }
+    if (parsed.action === 'ja') {
+      const [token, revRaw, selectedRaw] = parsed.parts;
+      const key = this.joinChallengeTokens.get(token);
+      const challenge = key ? this.joinChallenges.get(key) : null;
+      if (!challenge || challenge.mode !== 'memory-card') {
+        await this.answerCallback(query.id, 'Challenge expired. Ask an admin to restart verification.');
+        return true;
+      }
+      if (String(from.id || '') !== String(challenge.user?.id || '')) {
+        await this.answerCallback(query.id, 'This challenge belongs to another user.');
+        return true;
+      }
+      if (Number(revRaw) !== Number(challenge.revision || 0)) {
+        await this.answerCallback(query.id, 'Buttons refreshed. Please use the latest message.');
+        return true;
+      }
+      const selectedIndex = selectedRaw === '' ? 0 : Number(selectedRaw);
+      const optionCount = challenge.memoryCard?.options?.length || 0;
+      if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= optionCount) {
+        await this.answerCallback(query.id, 'Invalid selection.');
+        return true;
+      }
+      return this.handleMemoryCardAnswer(query, challenge, selectedIndex, { dm: true, sourceChatId: chatId });
+    }
     if (parsed.action === 'join-answer') {
-      const [challengeChatId, userId, cardId, selectedRaw] = parsed.parts;
+      const [challengeChatId, userId, cardId, selectedRaw, revRaw] = parsed.parts;
       if (String(from.id || '') !== String(userId || '')) {
         await this.answerCallback(query.id, 'This challenge belongs to another user.');
         return true;
@@ -6210,12 +7039,25 @@ export class TelegramShieldBot {
         await this.answerCallback(query.id, 'Challenge expired. Ask an admin to restart verification.');
         return true;
       }
-      return this.handleMemoryCardAnswer(query, challenge, Number(selectedRaw), { dm: true, sourceChatId: chatId });
+      if (revRaw !== undefined && revRaw !== '' && Number(revRaw) !== Number(challenge.revision || 0)) {
+        await this.answerCallback(query.id, 'Buttons refreshed. Please use the latest message.');
+        return true;
+      }
+      const selectedIndex = selectedRaw === '' ? 0 : Number(selectedRaw);
+      return this.handleMemoryCardAnswer(query, challenge, selectedIndex, { dm: true, sourceChatId: chatId });
     }
     const requester = parsed.parts[0] || '';
     const eventId = parsed.parts[1] || '';
     const callbackMessage = { chat: message.chat, from, message_id: message.message_id, text: '' };
-    const trusted = await this.isTrustedModerator(callbackMessage).catch(() => false);
+    const adminWideAction = parsed.action.startsWith('review-') || parsed.action.startsWith('warn-');
+    const settingAction = ['settings', 'challenge-set', 'conversation-set', 'review-notice-set', 'review-notice-interval', 'policy-profile'].includes(parsed.action);
+    // Admin callbacks in a group must use current Telegram rights, not the
+    // 10-minute admin cache, so a demoted moderator cannot confirm a review or
+    // change group settings after losing the role. Campaign policy has its own
+    // live check below.
+    const trusted = await this.isTrustedModerator(callbackMessage, {
+      requireLiveLookup: (adminWideAction || settingAction) && Number(chatId) < 0
+    }).catch(() => false);
     if (parsed.action === 'close') {
       if (requester && String(from.id || from.username || '') !== String(requester) && !trusted) {
         await this.answerCallback(query.id, 'Open your own panel to close it.');
@@ -6250,7 +7092,6 @@ export class TelegramShieldBot {
       await this.answerCallback(query.id, result.ok ? 'Appeal resolved' : text, !result.ok);
       return true;
     }
-    const adminWideAction = parsed.action.startsWith('review-') || parsed.action.startsWith('warn-');
     if (requester && String(from.id || from.username || '') !== String(requester) && !(trusted && adminWideAction)) {
       await this.answerCallback(query.id, 'Open your own panel to use these buttons.');
       return true;
@@ -6378,7 +7219,7 @@ export class TelegramShieldBot {
         return true;
       }
       if (parsed.action === 'campaign-policy-set') {
-        const policyId = parsed.parts[1];
+        const policyId = parsed.parts[1] === 'auto_scam' ? 'autonomous_scam_campaigns' : parsed.parts[1];
         const value = parsed.parts[2];
         if (!CAMPAIGN_POLICIES.some((policy) => policy.id === policyId) || !['on', 'off'].includes(value)) {
           await this.answerCallback(query.id, 'Unknown campaign policy or setting');
@@ -6389,7 +7230,8 @@ export class TelegramShieldBot {
           evidence: [`chat admin set campaign policy ${policyId} ${value}`]
         }, { writeDkg: false });
       }
-      await this.editInteractiveMessage(chatId, message.message_id, this.campaignSettingsText(chatId), this.campaignSettingsKeyboard(requester, chatId));
+      const swmSummary = await this.cachedSwmBanSummary();
+      await this.editInteractiveMessage(chatId, message.message_id, this.campaignSettingsText(chatId, swmSummary), this.campaignSettingsKeyboard(requester, chatId));
       return true;
     }
 
@@ -6680,6 +7522,7 @@ export class TelegramShieldBot {
       this.store.incrementMetric?.(finalDecision === 'confirm' ? 'reviews_confirmed' : 'reviews_rejected');
       let enforcement;
       let reviewed;
+      let restored = false;
       try {
         const enforcementKey = `review:v2:${chatId}:${reviewBatchId}:confirm`;
         enforcement = finalDecision === 'confirm'
@@ -6702,7 +7545,8 @@ export class TelegramShieldBot {
           idempotencyKey: decisionKey
         }));
         if (finalDecision === 'confirm' && enforcement.banned) {
-          await this.record('ban_executed', { ...callbackMessage, from: target }, {
+          const banContext = target?.id ? this.buildBanContext(chatId, target.id, Date.now()) : null;
+          const banEvent = await this.record('ban_executed', { ...callbackMessage, from: target }, {
             target,
             target_key: targetKey(target),
             moderator: from,
@@ -6714,11 +7558,18 @@ export class TelegramShieldBot {
             review_batch_event_ids: reviewBatchEventIds,
             review_batch_cutoff: reviewBatchCutoff,
             reason,
+            ...(banContext && banContext.observed_message_count > 0 ? { ban_context: banContext } : {}),
             deleted_message_count: enforcement.deleted,
             delete_attempt_count: enforcement.attempted,
             delete_failure_count: enforcement.failed,
             evidence: [`admin confirmed review ${event.id}; user banned and ${enforcement.deleted}/${enforcement.attempted} known messages deleted`]
           }, { idempotencyKey: `${decisionKey}:ban` });
+          if (this.banContextSharingAllowed(eventChatKey(event) || chatId) && !this.config.testMode) {
+            await this.enqueueCommunityEvidenceRecord(botBanEvidenceRecord(banEvent, { config: this.config }));
+          }
+        } else if (finalDecision === 'reject') {
+          const restoreChatId = eventChatKey(event) || chatId;
+          restored = await this.maybeRestoreFalselyRestrictedMember(restoreChatId, target, from).catch(() => false);
         }
         this.store.completeEffect?.(decisionKey, { decision: finalDecision, reviewed: reviewed.length });
       } catch (error) {
@@ -6731,7 +7582,9 @@ export class TelegramShieldBot {
         ? enforcement.banned
           ? `\nBanned ${userMention(target)} and deleted ${enforcement.deleted}/${enforcement.attempted} known messages.`
           : `\nEnforcement not applied: ${escapeHtml(enforcement.reason.replaceAll('_', ' '))}.`
-        : '';
+        : restored
+          ? `\nRestored chat permissions for ${userMention(target)}.`
+          : '';
       await this.editInteractiveMessage(chatId, message.message_id, `${finalDecision === 'confirm' ? '🚫 Confirmed scam.' : '✅ Rejected flag as false positive.'}${enforcementLine}${cleared}\n\nSaving evidence to TRACaBot context memory.`, [[button('↩️ Back to queue', callbackData('review-list', requester)), button('✖️ Close', callbackData('close', requester))]], { parse_mode: 'HTML' });
       return true;
     }
@@ -6772,7 +7625,7 @@ export class TelegramShieldBot {
         source: 'prior-community warning ban button',
         idempotencyKey: `warning-ban:${chatId}:${event.id}`
       });
-      await this.editInteractiveMessage(chatId, message.message_id, `${formatBanReply(target, '')}\nDeleted ${enforcement.deleted}/${enforcement.attempted} known messages.\n\nEvidence is being saved to TRACaBot context memory.`, [[button('↩️ Back to queue', callbackData('review-list', requester)), button('✖️ Close', callbackData('close', requester))]], { parse_mode: 'HTML' });
+      await this.editInteractiveMessage(chatId, message.message_id, `${escapeHtml(formatBanReply(target, ''))}\nDeleted ${enforcement.deleted}/${enforcement.attempted} known messages.\n\nEvidence is being saved to TRACaBot context memory.`, [[button('↩️ Back to queue', callbackData('review-list', requester)), button('✖️ Close', callbackData('close', requester))]], { parse_mode: 'HTML' });
       return true;
     }
     return false;
@@ -6785,8 +7638,15 @@ export class TelegramShieldBot {
       await this.handleNewMembers(message);
       return;
     }
+    // A forward is untrusted data, not a command. Route it before the no-text
+    // early return, private command dispatch, join-challenge text matching, and
+    // all natural-language/report flows.
+    if (this.isForwardedReportCandidate(message)) {
+      await this.handleForwardedReport(message);
+      return;
+    }
     const fullMessageText = messageText(message);
-    if (!fullMessageText && !(message.forward_from || message.forward_sender_name || message.forward_from_chat)) return;
+    if (!fullMessageText) return;
     if (message.chat?.type === 'private' && /^\/start\s+verify_/i.test(message.text)) {
       await this.sendJoinChallengeDmIntro(message);
       return;
@@ -6801,6 +7661,7 @@ export class TelegramShieldBot {
       await this.handleCommand(message);
       return;
     }
+    if (await this.handleGroupReportMention(message)) return;
     if (this.isDmReportMention(message)) {
       if (await this.rejectNonOwnerPrivateReport(message)) return;
       await this.handleDmReport(message, evidenceText(message));
@@ -6821,13 +7682,26 @@ export class TelegramShieldBot {
         await this.sendEphemeral(message.chat.id, 'I cannot identify that user from a display name alone. Reply to one of their messages and ask “is this a scam?” so I can check the actual Telegram account.', { reply_to_message_id: message.message_id });
         return;
       }
-      const target = this.targetFromMention(message) || explicitNamedTarget || sangmataTargetFromText(targetMessage.text || '') || actorFromMessage(targetMessage);
-      const targetEvidenceText = [fullMessageText, messageText(targetMessage)].filter(Boolean).join('\n');
-      const risk = await this.assess({ ...message, from: target, text: targetEvidenceText }, target, targetEvidenceText);
+      const sangmataTarget = targetMessage !== message ? verifiedSangmataTarget(targetMessage) : null;
+      const target = this.targetFromMention(message) || explicitNamedTarget || sangmataTarget || actorFromMessage(targetMessage);
+      // Only words the target wrote (or a verified SangMata record about them) are
+      // evidence about the target; the asker's own text never is.
+      const repliedAuthor = targetMessage !== message ? actorFromMessage(targetMessage) : null;
+      const targetAuthoredText = (sangmataTarget && target === sangmataTarget)
+        || (repliedAuthor && actorKey(repliedAuthor) && actorKey(repliedAuthor) === actorKey(target))
+        ? messageText(targetMessage)
+        : '';
+      const targetEvidenceText = targetAuthoredText;
+      const risk = await this.assess({ ...message, from: target, text: targetEvidenceText }, target, targetEvidenceText, {
+        authoredByTarget: Boolean(targetAuthoredText) && !(sangmataTarget && target === sangmataTarget)
+      });
       const event = await this.record('risk_query', { ...message, from: target }, risk);
-      await this.recordConversationArtifact({ ...message, from: target }, { risk, text: `${message.text}\n${targetMessage.text || ''}`, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id] });
-      const finding = this.canPublishFindingFromRisk(risk) ? await this.publishHighConfidenceFinding({ ...message, from: target }, risk) : null;
-      await this.maybeRecordCampaign({ ...message, from: target }, risk);
+      await this.recordConversationArtifact(message, { risk, text: `${message.text}\n${targetMessage.text || ''}`, artifactKind: 'safety_question', conversationRole: 'questioner', sourceEventIds: [event.id], target });
+      const mayPublishFinding = Boolean(targetAuthoredText)
+        && this.canPublishFindingFromRisk(risk)
+        && await this.isTrustedModerator(message, { requireLiveLookup: true }).catch(() => false);
+      const finding = mayPublishFinding ? await this.publishHighConfidenceFinding({ ...message, from: target, text: targetAuthoredText }, risk) : null;
+      if (targetAuthoredText) await this.maybeRecordCampaign({ ...message, from: target, text: targetAuthoredText }, risk);
       const conversational = await this.conversationReply(message, target, risk, event, true);
       if (conversational) await this.send(message.chat.id, conversational, { reply_to_message_id: message.message_id });
       return;
@@ -6852,16 +7726,36 @@ export class TelegramShieldBot {
         return;
       }
     }
-    if (message.chat?.type === 'private') return;
+    if (message.chat?.type === 'private') {
+      const privateActor = actorFromMessage(message);
+      if (this.chatConversationalEnabled(message.chat.id)) {
+        if (this.isConfiguredAdmin(privateActor) || this.isBotOwner(privateActor)) {
+          await this.handleNaturalLanguageRequest(message, { directPrivateAdmin: true });
+        } else if (privateActor?.id && this.controlGroupCandidates().length > 0) {
+          const liveAdminGroups = await this.controlGroupsForAdmin(privateActor.id).catch(() => []);
+          if (liveAdminGroups.length > 0) {
+            await this.handleNaturalLanguageRequest(message, { directPrivateAdmin: true, liveAdminGroups });
+          }
+        }
+      }
+      return;
+    }
     const user = actorFromMessage(message);
     const policy = this.chatPolicy(message.chat?.id);
-    const risk = await this.assess({ ...message, text: fullMessageText }, user, fullMessageText);
-    const passiveLowRisk = !this.isDirectlyAddressed(message) && risk.confidence < policy.warnThreshold;
-    if (risk.confidence < policy.actionThreshold) {
-      await this.record('risk_check', message, risk);
+    if (await this.enforceBannedWordMatch(message, user, fullMessageText, policy)) return;
+    const risk = await this.assess({ ...message, text: fullMessageText }, user, fullMessageText, { authoredByTarget: true });
+    let autonomous = null;
+    if (this.isAutonomousEnforcementEnabled(message.chat?.id)) {
+      autonomous = await this.executeAutonomousEnforcement(message, user, risk, { findingProvenance: 'target_authored', policy });
+      if (autonomous.handled) return;
+    }
+    const effectiveRisk = autonomous?.risk || risk;
+    const passiveLowRisk = !this.isDirectlyAddressed(message) && effectiveRisk.confidence < policy.warnThreshold;
+    if (effectiveRisk.confidence < policy.actionThreshold) {
+      await this.record('risk_check', message, effectiveRisk);
 
       // Phase 3: Consult artefact curator (via skill) — now graph-aware (DKG Context Graph prior admin history)
-      const svc = (() => { try { return TracabotSkillService.fromEnv(); } catch { return null; } })();
+      const svc = this.skillServiceOrNull();
       let curatorDecision = null;
       if (!passiveLowRisk && svc) {
         curatorDecision = await svc.decideArtefactAction({
@@ -6873,7 +7767,7 @@ export class TelegramShieldBot {
       }
 
       if (!passiveLowRisk) await this.recordConversationArtifact(message, {
-        risk,
+        risk: effectiveRisk,
         text: message.text,
         artifactKind: 'tactic_candidate',
         conversationRole: 'observer'
@@ -6882,520 +7776,37 @@ export class TelegramShieldBot {
       // If the (now graph-aware) curator recommends admin review for this low-confidence artefact, queue it
       if (curatorDecision && curatorDecision.recommendation === 'queue_for_admin_review') {
         await this.record('risk_review_needed', message, {
-          ...risk,
+          ...effectiveRisk,
           artifact_kind: 'tactic_candidate',
           curator_recommendation: curatorDecision.recommendation,
           curator_reasoning: curatorDecision.reasoning,
           graph_history: curatorDecision.graph_history || null,
           recommended_action: 'admin_review',
-          evidence: [...(risk.evidence || []), 'artefact curator (graph-aware) recommended admin review']
+          evidence: [...(effectiveRisk.evidence || []), 'artefact curator (graph-aware) recommended admin review']
         }, { writeDkg: false });
       }
 
-      await this.recordBenignConversationFlow(message, risk);
+      await this.recordBenignConversationFlow(message, effectiveRisk);
       if (passiveLowRisk) return;
     }
-    if (risk.confidence >= policy.warnThreshold) {
-      await this.record('scam_detection', message, risk);
-      await this.recordChannelObservation(message, risk);
-      await this.maybeRecordCampaign(message, risk);
+    if (effectiveRisk.warning_context === true) {
+      if (effectiveRisk.confidence >= policy.actionThreshold) {
+        await this.record('risk_check', message, effectiveRisk);
+      }
+      return;
     }
-      if (risk.confidence >= policy.restrictThreshold) {
-        if (await this.maybeAutoBanConfirmedActor(message, user, risk)) return;
-        await this.applyRiskAction(message, risk);
+    if (!autonomous?.recordedScamDetection && effectiveRisk.confidence >= policy.warnThreshold) {
+      await this.record('scam_detection', message, effectiveRisk);
+      await this.recordChannelObservation(message, effectiveRisk);
+      await this.maybeRecordCampaign(message, effectiveRisk);
+    }
+      if (effectiveRisk.confidence >= policy.restrictThreshold) {
+        if (await this.maybeAutoBanConfirmedActor(message, user, effectiveRisk)) return;
+        await this.applyRiskAction(message, effectiveRisk, { findingProvenance: 'target_authored' });
       return;
     }
   }
 
-  membershipEpisodeKey(chatId = '', userId = '') {
-    return `${chatId}:${userId}`;
-  }
-
-  membershipNotification({ messageId = '', eventDate = '', updateId = '' } = {}) {
-    const eventMs = Number(eventDate);
-    const update = Number(updateId);
-    return {
-      message_id: messageId ? String(messageId) : '',
-      event_ms: Number.isFinite(eventMs) && eventMs > 0 ? eventMs * 1000 : 0,
-      update_id: Number.isFinite(update) && update > 0 ? update : 0
-    };
-  }
-
-  membershipBoundary(open, seen, notification = {}) {
-    const boundaries = [open, ...seen, notification].filter(Boolean).map((item) => item.payload || item);
-    return {
-      event_ms: Math.max(0, ...boundaries.map((item) => Number(item.last_event_ms || item.event_ms || 0))),
-      update_id: Math.max(0, ...boundaries.map((item) => Number(item.last_update_id || item.update_id || 0))),
-      message_id: String(boundaries.map((item) => item.last_message_id || item.message_id || '').filter(Boolean).sort().at(-1) || '')
-    };
-  }
-
-  isReplayJoin(closed = null, notification = {}) {
-    if (!closed) return false;
-    const boundaryEventMs = Number(closed.payload?.boundary_event_ms || 0);
-    const notificationEventMs = Number(notification.event_ms || 0);
-    // Closure boundaries are strict. Same-second notifications remain ambiguous
-    // even if they carry a newer update/message identity; missing comparable
-    // event time also fails closed.
-    if (!boundaryEventMs || !notificationEventMs) return true;
-    return notificationEventMs <= boundaryEventMs;
-  }
-
-  openMembershipEpisode(chatId = '', userId = '', notification = {}) {
-    const key = this.membershipEpisodeKey(chatId, userId);
-    const notice = this.membershipNotification(notification);
-    let open = null;
-    let closed = null;
-    const seen = [];
-    const history = this.store.all()
-      .filter((event) => ['membership_episode_opened', 'membership_episode_closed', 'membership_episode_seen'].includes(event.event_type)
-        && event.payload?.membership_key === key)
-      .sort((a, b) => Date.parse(a.timestamp || '') - Date.parse(b.timestamp || ''));
-    for (const event of history) {
-      if (event.event_type === 'membership_episode_opened') {
-        open = event;
-        closed = null;
-      } else if (event.event_type === 'membership_episode_closed') {
-        if (open && event.payload?.episode_id === open.payload?.episode_id) {
-          closed = event;
-          open = null;
-        }
-      } else if (open && event.payload?.episode_id === open.payload?.episode_id) {
-        seen.push(event);
-      }
-    }
-    if (open && Date.now() - Date.parse(open.timestamp || '') <= MEMBERSHIP_EPISODE_DEDUPE_MS) {
-      if (notice.event_ms || notice.update_id || notice.message_id) {
-        this.store.append({
-          id: `membership-seen:${open.payload.episode_id}:${notice.event_ms || 0}:${notice.update_id || 0}:${notice.message_id || ''}`,
-          event_type: 'membership_episode_seen',
-          timestamp: new Date().toISOString(),
-          local_only: true,
-          chat: { id: chatId },
-          user: { id: userId },
-          payload: { membership_key: key, episode_id: open.payload.episode_id, ...notice }
-        });
-      }
-      return { episodeId: open.payload.episode_id, replay: false };
-    }
-    if (open) {
-      this.closeMembershipEpisode(chatId, userId);
-      closed = this.store.all().filter((event) => event.event_type === 'membership_episode_closed'
-        && event.payload?.membership_key === key).at(-1) || null;
-    }
-    if (this.isReplayJoin(closed, notice)) {
-      return { episodeId: closed?.payload?.episode_id || '', replay: true };
-    }
-    const episodeId = `episode-${randomUUID()}`;
-    this.store.append({
-      id: `membership-open:${episodeId}`,
-      event_type: 'membership_episode_opened',
-      timestamp: new Date().toISOString(),
-      local_only: true,
-      chat: { id: chatId },
-      user: { id: userId },
-      payload: {
-        membership_key: key,
-        episode_id: episodeId,
-        last_event_ms: notice.event_ms,
-        last_update_id: notice.update_id,
-        last_message_id: notice.message_id,
-        evidence: ['Membership episode opened for a genuine join; service-message and chat_member notifications share this episode.']
-      }
-    });
-    return { episodeId, replay: false };
-  }
-
-  closeMembershipEpisode(chatId = '', userId = '', notification = {}) {
-    const key = this.membershipEpisodeKey(chatId, userId);
-    const notice = this.membershipNotification(notification);
-    let open = null;
-    const seen = [];
-    const history = this.store.all()
-      .filter((event) => ['membership_episode_opened', 'membership_episode_closed', 'membership_episode_seen'].includes(event.event_type)
-        && event.payload?.membership_key === key)
-      .sort((a, b) => Date.parse(a.timestamp || '') - Date.parse(b.timestamp || ''));
-    for (const event of history) {
-      if (event.event_type === 'membership_episode_opened') {
-        open = event;
-      } else if (event.event_type === 'membership_episode_closed') {
-        if (open && event.payload?.episode_id === open.payload?.episode_id) open = null;
-      } else if (open && event.payload?.episode_id === open.payload?.episode_id) {
-        seen.push(event);
-      }
-    }
-    if (!open) return null;
-    const episodeId = open.payload.episode_id;
-    const boundary = this.membershipBoundary(open, seen, notice);
-    this.store.append({
-      id: `membership-close:${episodeId}`,
-      event_type: 'membership_episode_closed',
-      timestamp: new Date().toISOString(),
-      local_only: true,
-      chat: { id: chatId },
-      user: { id: userId },
-      payload: {
-        membership_key: key,
-        episode_id: episodeId,
-        boundary_event_ms: boundary.event_ms,
-        boundary_update_id: boundary.update_id,
-        boundary_message_id: boundary.message_id,
-        evidence: ['Membership episode closed on departure; a later genuine join gets a new episode. Older notifications are replayed, not reopened.']
-      }
-    });
-    return episodeId;
-  }
-
-  localProtectionLineage(event = {}, all = this.store.all()) {
-    const roots = new Set();
-    const seen = new Set();
-    const visit = (item, depth = 0) => {
-      if (!item || depth > 6) return;
-      const itemId = String(item.id || '');
-      if (itemId && seen.has(itemId)) return;
-      if (itemId) seen.add(itemId);
-      const resolved = itemId ? resolveReviewTarget(all, itemId) : { ok: false };
-      const finding = resolved.ok ? resolved.finding : item;
-      const candidates = new Set([String(finding.id || '')]);
-      for (const payload of [item.payload || {}, finding.payload || {}]) {
-        for (const value of [payload.target_event_id, payload.source_event_id]) {
-          if (value) candidates.add(String(value));
-        }
-        for (const value of [...(payload.evidence_root_ids || []), ...(payload.related_event_ids || [])]) {
-          if (value) candidates.add(String(value));
-        }
-      }
-      for (const candidate of candidates) {
-        if (!candidate) continue;
-        roots.add(candidate);
-        if (candidate !== itemId && candidate !== String(finding.id || '')) {
-          const next = all.find((entry) => String(entry.id || '') === candidate);
-          if (next) visit(next, depth + 1);
-        }
-      }
-    };
-    visit(event);
-    return [...roots].slice(0, 50);
-  }
-
-  localProtectionEvidence(target = {}, chatId = '') {
-    const targetId = String(target.id || '');
-    if (!targetId) return { evidence: [], complete: true };
-    const all = this.store.all();
-    const exact = (event = {}) => {
-      const subject = event.payload?.reviewed_target || event.payload?.target || {};
-      const key = String(event.payload?.reviewed_target_key || event.payload?.target_key || '');
-      return String(subject.id || '') === targetId || key === `id:${targetId}`;
-    };
-    const referenced = (event = {}) => {
-      const id = String(event.payload?.target_event_id || '');
-      return id ? all.find((item) => item.id === id) || null : null;
-    };
-    const created = (event = {}) => String(event.payload?.occurred_at || event.timestamp || '');
-    const rows = all
-      .filter((event) => exact(event))
-      .filter((event) => !chatId || sameChat(eventChatKey(event), chatId))
-      .filter((event) => ['review_upheld', 'review_overturned'].includes(event.event_type));
-    return {
-      complete: rows.length < 200,
-      evidence: rows.slice(-200).map((event) => {
-        const parent = referenced(event);
-        const resolvedParent = parent ? resolveReviewTarget(all, parent.id) : { ok: false };
-        const reviewedKey = String(event.payload?.reviewed_target_key || '');
-        const targetChat = String(event.payload?.target_chat_id || '');
-        const targetChatMatches = Boolean(targetChat) && resolvedParent.ok && sameChat(targetChat, resolvedParent.targetChatId);
-        const approved = event.event_type === 'review_upheld'
-          && event.payload?.local_approval === true
-          && resolvedParent.ok
-          && resolvedParent.subjectKey === reviewedKey
-          && targetChatMatches
-          && ['telegram_admin_review', 'authorized_skill_review'].includes(String(event.payload?.approval_source || ''));
-        const lineageRoots = this.localProtectionLineage(event, all);
-        const underlyingId = resolvedParent.ok ? String(resolvedParent.finding.id || '') : String(event.payload?.target_event_id || '');
-        return {
-          eventId: event.id,
-          eventType: event.event_type,
-          claimLevel: event.event_type === 'review_overturned' ? 'retracted' : 'confirmed_scam',
-          confidence: Number(event.payload?.confidence || 0),
-          created: created(event),
-          adminVerified: event.event_type === 'review_upheld',
-          exactActorMatch: true,
-          trustLayer: 'local',
-          source: 'local_admin_review',
-          communityId: String(event.payload?.community_id || event.chat?.id || ''),
-          targetEventId: underlyingId,
-          sourceEventId: underlyingId,
-          evidenceRootIds: lineageRoots,
-          publisherApprovalVerified: false,
-          localApproval: approved,
-          approvalSource: String(event.payload?.approval_source || ''),
-          retracted: event.event_type === 'review_overturned'
-        };
-      })
-    };
-  }
-
-  localProtectionDecision(target = {}, chatId = '') {
-    const local = this.localProtectionEvidence(target, chatId);
-    return evaluateJoinProtection({
-      target,
-      evidence: local.evidence,
-      chatId,
-      policy: {
-        autoRemove: true,
-        allowedChatIds: [],
-        maxAgeDays: this.config.joinEvidenceMaxAgeDays || 180,
-        minRoots: this.config.joinMinConfirmedRoots || 1,
-        trustedLayers: ['local'],
-        trustedSources: [],
-        evidenceComplete: local.complete
-      }
-    });
-  }
-
-  localProtectionOverride(target = {}, chatId = '') {
-    const targetId = String(target.id || '');
-    if (!targetId || !chatId) return null;
-    const all = this.store.all();
-    const exact = (event = {}) => {
-      const subject = event.payload?.reviewed_target || event.payload?.target || event.user || {};
-      return String(subject.id || '') === targetId || event.payload?.reviewed_target_key === `id:${targetId}`;
-    };
-    const rows = all
-      .filter((event) => exact(event) && sameChat(eventChatKey(event), chatId))
-      // Both private appeal overturn and native admin unban are group-scoped
-      // local corrections. They never revoke a creator global attestation.
-      .filter((event) => event.event_type === 'appeal_resolved'
-        || (event.event_type === 'review_overturned' && ['telegram_private_appeal_overturn', 'native_chat_member_unban', 'telegram_admin_auto_ban_override'].includes(String(event.payload?.correction_source || '')))
-        || event.event_type === 'review_upheld')
-      .sort((a, b) => Date.parse(a.timestamp || '') - Date.parse(b.timestamp || ''));
-    const overturns = rows.filter((event) => event.event_type === 'review_overturned'
-      || (event.event_type === 'appeal_resolved' && event.payload?.decision === 'overturn'));
-    const overturn = overturns.at(-1);
-    if (!overturn) return null;
-    const correction = rows.filter((event) => event.event_type === 'review_overturned').at(-1);
-    const bannedEvent = all.find((event) => event.id === overturn.payload?.ban_event_id);
-    const lineageSource = correction || bannedEvent || overturn;
-    const overturnRoots = new Set(this.localProtectionLineage(lineageSource, all));
-    const overturnTime = Date.parse(overturn.timestamp || '');
-    if (!Number.isFinite(overturnTime)) return overturn;
-    const local = this.localProtectionEvidence(target, chatId);
-    const approvedIds = new Set(local.evidence
-      .filter((item) => item.eventType === 'review_upheld' && item.localApproval === true)
-      .map((item) => item.eventId));
-    // Reuse the production evidence decision for freshness, retraction, expiry,
-    // and root counting instead of a divergent ad hoc filter.
-    const localDecision = this.localProtectionDecision(target, chatId);
-    const activeIds = new Set(localDecision.action === 'remove' ? (localDecision.roots || []) : []);
-    const independent = rows.some((event) => {
-      if (event.event_type !== 'review_upheld' || !approvedIds.has(event.id) || !activeIds.has(event.id)) return false;
-      const created = Date.parse(event.timestamp || '');
-      if (!Number.isFinite(created) || created <= overturnTime) return false;
-      const roots = this.localProtectionLineage(event, all);
-      // Unknown or overlapping lineage cannot clear a local correction.
-      if (!roots.length || !overturnRoots.size) return false;
-      return !roots.some((root) => overturnRoots.has(root));
-    });
-    return independent ? null : overturn;
-  }
-
-  async checkJoinProtection(chat = {}, member = {}, episodeKey = '') {
-    if (!member?.id || member.is_bot === true || String(member.id) === String(await this.getBotId().catch(() => ''))) {
-      return { action: 'allow', reason: 'protected_bot' };
-    }
-    let targetIsAdmin = false;
-    let adminLookupOk = true;
-    try {
-      targetIsAdmin = await this.isTelegramChatAdmin(chat.id, member.id, { throwOnFailure: true });
-    } catch {
-      adminLookupOk = false;
-    }
-    const targetIsOwner = this.config.botOwnerIds?.has?.(String(member.id)) === true;
-    const episode = String(episodeKey || `${chat.id}:${member.id}:${this.currentUpdateId || Date.now()}`);
-    const localOverride = this.localProtectionOverride(member, chat.id);
-    if (localOverride) {
-      const decision = {
-        policyVersion: PROTECTION_POLICY_VERSION,
-        action: 'allow',
-        reason: 'local_overturn',
-        autoRemove: this.config.joinAutoRemove === true,
-        exactIdentity: true,
-        evidenceCount: 0,
-        confirmedEvidenceCount: 0,
-        activeConfirmedEvidenceCount: 0,
-        evidenceRef: `appeal:${localOverride.id}`
-      };
-      await this.record('join_protection_check', { chat, from: member }, {
-        target: member,
-        target_key: targetKey(member),
-        decision: decision.action,
-        reason: decision.reason,
-        summary: 'A local admin overturned this ban for this chat; automatic removal is suppressed.',
-        protection_policy_version: decision.policyVersion,
-        graph_ok: true,
-        admin_lookup_ok: adminLookupOk,
-        evidence_complete: true,
-        membership_episode: episode,
-        auto_remove: this.config.joinAutoRemove === true,
-        appeal_overturn_event_id: localOverride.id,
-        evidence: [`Local admin override ${localOverride.id}; creator global record is unchanged.`]
-      }, { writeDkg: false, idempotencyKey: `join-protection:${chat.id}:${member.id}:${episode}:local-overturn:${localOverride.id}` });
-      return decision;
-    }
-    const local = this.localProtectionEvidence(member, chat.id);
-    const remote = typeof this.dkg?.queryProtectionEvidence === 'function'
-      ? await this.dkg.queryProtectionEvidence({ userId: member.id })
-      : { ok: false, error: 'protection_query_unavailable', evidence: [], complete: false };
-    let creator = { ok: true, configured: false, status: 'disabled', evidence: [], complete: true, error: '' };
-    if (this.config.creatorCuratorUrl) {
-      creator = await fetchCreatorAttestation({
-        baseUrl: this.config.creatorCuratorUrl,
-        userId: member.id,
-        publicKey: this.config.creatorCuratorPublicKey,
-        token: this.config.creatorCuratorReadToken || this.config.creatorCuratorToken,
-        issuer: this.config.creatorCuratorIssuer,
-        minConfidence: this.config.creatorCuratorMinConfidence,
-        minRoots: this.config.creatorCuratorMinRoots,
-        maxAgeDays: this.config.creatorCuratorMaxAgeDays,
-        timeoutMs: this.config.creatorCuratorTimeoutMs,
-        fetchImpl: this.creatorCuratorFetch || globalThis.fetch
-      });
-    }
-    const evidence = [...local.evidence, ...(remote.evidence || []), ...(creator.evidence || [])];
-    const evidenceComplete = local.complete !== false && remote.complete !== false && creator.complete !== false;
-    const decision = evaluateJoinProtection({
-      target: member,
-      evidence,
-      chatId: chat.id,
-      policy: {
-        autoRemove: this.config.joinAutoRemove === true,
-        allowedChatIds: this.config.joinAutoRemoveChats || [],
-        maxAgeDays: this.config.joinEvidenceMaxAgeDays || 180,
-        minRoots: this.config.joinMinConfirmedRoots || 1,
-        creatorMinConfidence: this.config.creatorCuratorMinConfidence || 90,
-        trustedLayers: this.config.joinTrustedLayers || ['local'],
-        trustedSources: this.config.joinTrustedSources || [],
-        evidenceComplete,
-        targetIsAdmin,
-        targetIsOwner
-      }
-    });
-    const graphOk = Boolean(remote.ok) && adminLookupOk && creator.ok !== false;
-    const eventType = graphOk ? 'join_protection_check' : 'join_protection_degraded';
-    const protectionReady = graphOk && evidenceComplete && decision.action === 'remove' && adminLookupOk && !targetIsAdmin && !targetIsOwner;
-    const pausedBeforeRecord = protectionReady && this.joinAutoRemovalPaused(chat.id);
-    const auditDecision = pausedBeforeRecord
-      ? { ...decision, action: 'flag', reason: 'join_auto_removal_paused' }
-      : decision;
-    await this.record(eventType, { chat, from: member }, {
-      target: member,
-      target_key: targetKey(member),
-      decision: auditDecision.action,
-      reason: auditDecision.reason,
-      summary: protectionSummary(auditDecision),
-      protection_policy_version: auditDecision.policyVersion,
-      graph_ok: Boolean(remote.ok),
-      creator_ok: creator.ok !== false,
-      creator_status: creator.status || 'disabled',
-      creator_configured: creator.configured === true,
-      admin_lookup_ok: adminLookupOk,
-      evidence_complete: evidenceComplete,
-      membership_episode: episode,
-      graph_error: remote.error ? String(remote.error).slice(0, 200) : '',
-      creator_error: creator.error ? String(creator.error).slice(0, 200) : '',
-      auto_remove: this.config.joinAutoRemove === true,
-      trusted_layers: auditDecision.trustedLayers,
-      evidence_ref: auditDecision.evidenceRef,
-      evidence_roots: (auditDecision.roots || []).slice(0, 5),
-      evidence_count: auditDecision.evidenceCount,
-      confirmed_evidence_count: auditDecision.confirmedEvidenceCount,
-      active_confirmed_evidence_count: auditDecision.activeConfirmedEvidenceCount || 0,
-      evidence: [protectionSummary(auditDecision)]
-    }, { writeDkg: false, idempotencyKey: `join-protection:${chat.id}:${member.id}:${episode}:${auditDecision.evidenceRef || auditDecision.reason}` });
-
-    if (!protectionReady) {
-      return decision;
-    }
-    if (pausedBeforeRecord) {
-      return auditDecision;
-    }
-    if (this.joinAutoRemovalPaused(chat.id)) {
-      await this.record('join_protection_suppressed', { chat, from: member }, {
-        target: member,
-        target_key: targetKey(member),
-        reason: 'join_auto_removal_paused',
-        membership_episode: episode,
-        evidence_ref: decision.evidenceRef,
-        evidence: ['A group admin paused future automatic join removals; evidence capture and sharing continue, but no destructive action ran.']
-      }, { writeDkg: false, idempotencyKey: `join-protection-paused:${chat.id}:${member.id}:${episode}:${decision.evidenceRef}` });
-      return { ...auditDecision, action: 'flag', reason: 'join_auto_removal_paused' };
-    }
-
-    let result;
-    try {
-      result = await this.enforceConfirmedScam(chat.id, member, [], `join-protection:${chat.id}:${member.id}:${episode}:${decision.evidenceRef}`, { joinProtection: true });
-    } catch (error) {
-      result = { banned: false, reason: error instanceof Error ? error.message : String(error) };
-    }
-    if (result?.banned) {
-      await this.record('ban_executed', { chat, from: member }, {
-        target: member,
-        target_key: targetKey(member),
-        confidence: 100,
-        local_confidence: 100,
-        admin_verified: false,
-        source: 'silent_join_protection',
-        enforcement_action: 'ban',
-        enforcement_observed_from: 'tracabot_join_protection',
-        consent_to_share: false,
-        reason_provided: false,
-        membership_episode: episode,
-        evidence_root_ids: decision.roots || [],
-        evidence: [
-          protectionSummary(decision),
-          'Removed silently under explicit join auto-removal policy from exact stable-identity confirmed evidence'
-        ]
-      }, { writeDkg: false, idempotencyKey: `join-protection-ban:${chat.id}:${member.id}:${episode}:${decision.evidenceRef}` });
-      return { ...decision, enforced: true };
-    }
-    await this.record('join_protection_suppressed', { chat, from: member }, {
-      target: member,
-      target_key: targetKey(member),
-      reason: String(result?.reason || 'ban_not_carried_out').slice(0, 200),
-      membership_episode: episode,
-      evidence_ref: decision.evidenceRef,
-      evidence: ['Join protection matched confirmed exact-identity evidence but no removal was carried out; protection failed closed.']
-    }, { writeDkg: false, idempotencyKey: `join-protection-suppressed:${chat.id}:${member.id}:${episode}:${decision.evidenceRef}` });
-    return { ...decision, action: 'flag', reason: result?.reason === 'join_auto_removal_paused' ? 'join_auto_removal_paused' : 'removal_not_carried_out' };
-  }
-
-  async handleNewMembers(message) {
-    const policy = this.chatPolicy(message.chat?.id);
-    for (const member of message.new_chat_members) {
-      const botId = await this.getBotId().catch(() => null);
-      if (member.is_bot === true || (botId && String(member.id) === String(botId))) continue;
-      const joinMessage = { ...message, from: member, text: `new member joined @${member.username || member.id}` };
-      this.rememberUser(message.chat, member, joinMessage.text);
-      const membership = this.openMembershipEpisode(message.chat.id, member.id, {
-        messageId: message.message_id,
-        eventDate: message.date,
-        updateId: this.currentUpdateId
-      });
-      if (membership.replay) continue;
-      const membershipEpisode = membership.episodeId;
-      const protection = await this.checkJoinProtection(message.chat, member, membershipEpisode);
-      if (protection.action === 'remove' && protection.enforced) continue;
-      if (protection.reason === 'local_overturn') continue;
-      const risk = await this.assess(joinMessage, member, joinMessage.text);
-      if (risk.confidence >= policy.restrictThreshold) {
-        await this.applyRiskAction(joinMessage, risk);
-      } else if (this.chatJoinChallengeEnabled(message.chat.id)) {
-        await this.startJoinChallenge(message, member);
-      } else {
-        await this.applyRiskAction(joinMessage, risk);
-      }
-    }
-  }
 
   async handleMyChatMemberUpdate(chatMemberUpdate = {}) {
     const chat = chatMemberUpdate.chat || {};
@@ -7471,16 +7882,14 @@ export class TelegramShieldBot {
     if (newStatus === 'kicked' && oldStatus !== 'kicked') {
       await this.handleNativeAdminBan(chatMemberUpdate, member, oldStatus, newStatus);
       this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      this.clearJoinChallengeEntry(key);
       this.solvedJoinChallenges.delete(key);
       return;
     }
     if (oldStatus === 'kicked' && newStatus !== 'kicked') {
       await this.handleNativeAdminUnban(chatMemberUpdate, member);
       this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      this.clearJoinChallengeEntry(key);
       this.solvedJoinChallenges.delete(key);
       return;
     }
@@ -7488,15 +7897,13 @@ export class TelegramShieldBot {
       || (newStatus === 'restricted' && chatMemberUpdate.new_chat_member?.is_member === false);
     if (departed) {
       this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      this.clearJoinChallengeEntry(key);
       this.solvedJoinChallenges.delete(key);
       return;
     }
     const joined = ['left', 'kicked'].includes(oldStatus) && ['member', 'restricted'].includes(newStatus);
     if (joined) {
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
+      this.clearJoinChallengeEntry(key);
       await this.handleNewMembers({
         chat: chatMemberUpdate.chat,
         from: chatMemberUpdate.from || member,
@@ -7505,7 +7912,7 @@ export class TelegramShieldBot {
       });
       return;
     }
-    const fingerprint = matchKnownCampaignFingerprint(member, this.knownCampaignPatterns());
+    const fingerprint = matchKnownCampaignFingerprint(member, this.knownCampaignPatterns(chatMemberUpdate.chat?.id));
     const priorIdentity = fingerprint ? this.priorIdentityForTarget(chatMemberUpdate.chat, member) : null;
     if (fingerprint && priorIdentity) {
       const oldName = priorIdentity.label;
@@ -7543,8 +7950,40 @@ export class TelegramShieldBot {
   scheduleEvidencePromotion() {
     if (this.config.autoPromoteEvidence === false || this.config.dkgWrites === false) return null;
     return Promise.resolve()
-      .then(() => promoteEligibleEvidence({ store: this.store, dkg: this.dkg, config: this.config }))
+      .then(() => promoteEligibleEvidence({
+        store: this.store,
+        dkg: this.dkg,
+        config: this.config,
+        consentFor: (chatId) => this.banContextSharingAllowed(chatId)
+      }))
       .catch((error) => console.error(`evidence promotion failed: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  enqueueCommunityEvidenceRecord(record, report = null) {
+    try {
+      const result = enqueueCommunityEvidence({ store: this.store, record, report: report || undefined, config: this.config });
+      if (result.enqueued) this.kickCommunityEvidenceProjection();
+      return result;
+    } catch (error) {
+      console.error(`community evidence enqueue failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { enqueued: false, reason: 'enqueue_failed' };
+    }
+  }
+
+  forwardedCorrectionDisposition(result = {}) {
+    if (result?.enqueued === true) {
+      return 'A sanitized report-scoped withdrawal revision was queued; it has not necessarily been delivered to a graph.';
+    }
+    const reason = String(result?.reason || '');
+    if (reason === 'already_queued') return 'A matching sanitized report-scoped withdrawal revision was already queued; no duplicate was added.';
+    if (reason === 'no_sent_projection') return 'No sent sanitized report-scoped revision exists, so no withdrawal was needed.';
+    if (reason === 'legacy_report_policy') return 'This report predates the report-scoped publication policy, so it stays local-only and no public withdrawal was queued.';
+    if (reason === 'graph_projection_disabled' || reason === 'projection_graph_not_configured') {
+      return 'Public report-scoped projection is disabled or not configured, so no withdrawal was queued.';
+    }
+    if (reason === 'report_reference_missing') return 'The stored report reference could not be re-read, so no public withdrawal was queued.';
+    if (reason === 'enqueue_failed') return 'The local projection queue could not be updated, so no public withdrawal was queued.';
+    return 'No public withdrawal was queued; the local decision is unchanged.';
   }
 
   async handleNativeAdminBan(chatMemberUpdate, member, oldStatus, newStatus) {
@@ -7555,9 +7994,15 @@ export class TelegramShieldBot {
     const actionAtMs = flag > 0 ? flag * 1000 : Date.now();
     const occurredAt = new Date(actionAtMs).toISOString();
     const banContext = this.buildBanContext(chatMemberUpdate.chat?.id, member.id, actionAtMs);
+    const indicatorCount = (banContext.indicators?.domains?.length || 0)
+      + (banContext.indicators?.wallets?.length || 0)
+      + (banContext.indicators?.patterns?.length || 0);
+    const historyLine = banContext.history?.prior_bans
+      ? `; ${banContext.history.prior_bans} prior recorded ban(s) across ${banContext.history.chats} chat(s)`
+      : '';
     const contextLine = banContext.observed_message_count > 0
-      ? `Recent observed pre-ban context: ${banContext.observed_message_count} message(s), category ${banContext.category}; causal link unverified`
-      : 'No messages from this target were observed by the bot before the ban; ban context unavailable';
+      ? `Recent observed pre-ban context: ${banContext.observed_message_count} message(s) from ${banContext.chats_observed || 1} chat(s), ${indicatorCount} indicator(s), category ${banContext.category}; causal link unverified${historyLine}`
+      : `No messages from this target were observed by the bot before the ban; ban context unavailable${historyLine}`;
     const event = await this.record('ban_executed', {
       chat: chatMemberUpdate.chat,
       from: member,
@@ -7569,7 +8014,7 @@ export class TelegramShieldBot {
       reason_provided: false,
       admin_verified: true,
       enforcement_verified: true,
-      consent_to_share: this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false,
+      consent_to_share: this.banContextSharingAllowed(chatMemberUpdate.chat?.id),
       enforcement_action: 'ban',
       enforcement_observed_from: 'telegram_chat_member',
       enforcement_source: 'telegram_chat_member',
@@ -7608,7 +8053,9 @@ export class TelegramShieldBot {
       writeDkg: false,
       idempotencyKey: `native-admin-ban:${chatMemberUpdate.chat?.id || ''}:${member.id}:${flag || ''}:${this.currentUpdateId ?? ''}:${oldStatus}:${newStatus}:${actor.id || actor.username || ''}`
     });
+    await this.enqueueCommunityEvidenceRecord(banEvidenceRecord(event, { config: this.config }));
     this.scheduleEvidencePromotion();
+    this.communityCheckCache.clear();
     return event;
   }
 
@@ -7645,7 +8092,7 @@ export class TelegramShieldBot {
       reviewed_target_key: targetKey(member),
       ...(sourceDenied
         ? { consent_to_share: false, privacy_opt_out: true }
-        : { consent_to_share: this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false }),
+        : { consent_to_share: this.banContextSharingAllowed(chatMemberUpdate.chat?.id) }),
       performed_by: { id: actor.id, username: actor.username || '', is_bot: actor.is_bot === true },
       performed_by_key: actorKey(actor),
       occurred_at: occurredAt,
@@ -7655,50 +8102,32 @@ export class TelegramShieldBot {
         'The original enforcement record is retained; the shared claim is marked retracted'
       ]
     }, {
-      writeDkg: !sourceDenied && this.config.autoPromoteEvidence !== false && this.config.dkgWrites !== false,
+      writeDkg: !sourceDenied && this.banContextSharingAllowed(chatMemberUpdate.chat?.id),
       idempotencyKey: `native-admin-unban:${chatMemberUpdate.chat?.id || ''}:${member.id}:${ban.id}`
     });
+    const isNativeBan = ban.payload?.source === 'native_chat_member_admin_ban'
+      || ban.payload?.enforcement_observed_from === 'telegram_chat_member';
+    const withdrawal = isNativeBan
+      ? banWithdrawalRecord({ banEvent: ban, unbanEvent: event, config: this.config })
+      : botBanWithdrawalRecord({ banEvent: ban, unbanEvent: event, config: this.config });
+    await this.enqueueCommunityEvidenceRecord(withdrawal);
+    this.communityCheckCache.clear();
     this.closeMembershipEpisode(chatMemberUpdate.chat?.id, member.id, { eventDate: chatMemberUpdate.date, updateId: this.currentUpdateId });
     this.scheduleEvidencePromotion();
     return event;
   }
 
-  async expireJoinChallenges() {
-    const now = Date.now();
-    for (const [key, challenge] of this.joinChallenges.entries()) {
-      if (now < challenge.expiresAt) continue;
-      this.joinChallenges.delete(key);
-      this.clearJoinChallengeTimer(key);
-      const message = { chat: challenge.chat, from: challenge.user, text: 'join challenge expired' };
-      if (await this.hasRestrictRights(challenge.chat.id)) {
-        if (this.config.joinChallengeAction === 'ban') await this.ban(challenge.chat.id, challenge.user.id).catch(() => null);
-        else if (this.config.joinChallengeAction === 'kick') await this.ban(challenge.chat.id, challenge.user.id).then(() => this.unbanMember(challenge.chat.id, challenge.user.id, { onlyIfBanned: true })).catch(() => null);
-      }
-      const event = await this.record('join_challenge_expired', message, {
-        target: challenge.user,
-        target_key: targetKey(challenge.user),
-        alias_keys: challengeAliasSignals(challenge.user),
-        action: this.config.joinChallengeAction || 'kick',
-        attempts: challenge.attempts,
-        evidence: ['new user did not complete DKG Knowledge Asset UAL verification before timeout']
-      }, { writeDkg: false });
-      await this.maybeRecordJoinChallengeRepeatFailure(message, event);
-      await this.deleteJoinChallengePrompt(challenge);
-      if (await this.challengeGroupSendAllowed(challenge.chat.id)) {
-        await this.sendEphemeral(challenge.chat.id, `${userMention(challenge.user)} did not complete DKG verification in time.`, { parse_mode: 'HTML', autoDelete: true }, this.config.successMessageTtlSeconds || 45).catch(() => null);
-      }
-    }
-  }
 
   async proactiveScan() {
     if (Date.now() < this.nextProactiveScanAt) return;
-    this.nextProactiveScanAt = Date.now() + this.config.proactiveScanMinutes * 60 * 1000;
+    this.nextProactiveScanAt = Date.now() + this.effectiveProactiveScanMinutes() * 60 * 1000;
     flushFederationQueue({ store: this.store, config: this.config }).catch((error) => {
       console.error(`federation submission flush failed: ${error instanceof Error ? error.message : String(error)}`);
     });
 
-    const svc = (() => { try { return TracabotSkillService.fromEnv(); } catch { return null; } })();
+    const svc = this.skillServiceOrNull();
 
+    this.pruneObservedUsers();
     for (const entry of this.observedUsers.values()) {
       if (this.targetResolutionForObservation(entry)) continue;
       const message = {
@@ -7706,11 +8135,12 @@ export class TelegramShieldBot {
         from: entry.user,
         text: entry.context || `proactive scan @${entry.user.username || entry.user.id}`
       };
-      const risk = await this.assess(message, entry.user, message.text);
+      const authoredByTarget = Boolean(entry.context);
+      const risk = await this.assess(message, entry.user, message.text, { authoredByTarget });
       const policy = this.chatPolicy(entry.chat?.id);
 
       if (risk.confidence >= policy.actionThreshold) {
-        await this.applyRiskAction(message, risk);
+        await this.applyRiskAction(message, risk, { findingProvenance: authoredByTarget ? 'target_authored' : '' });
         continue;
       }
 
@@ -7743,7 +8173,12 @@ export class TelegramShieldBot {
       }
     }
     if (this.config.autoPromoteEvidence === true) {
-      await promoteEligibleEvidence({ store: this.store, dkg: this.dkg, config: this.config })
+      await promoteEligibleEvidence({
+        store: this.store,
+        dkg: this.dkg,
+        config: this.config,
+        consentFor: (chatId) => this.banContextSharingAllowed(chatId)
+      })
         .catch((error) => console.error(`evidence promotion failed: ${error instanceof Error ? error.message : String(error)}`));
     }
   }
@@ -7754,7 +8189,7 @@ export class TelegramShieldBot {
       updates = await this.call('getUpdates', {
         offset: this.offset,
         timeout: 25,
-        allowed_updates: ['message', 'channel_post', 'callback_query', 'chat_member', 'my_chat_member']
+        allowed_updates: ['message', 'edited_message', 'channel_post', 'edited_channel_post', 'callback_query', 'chat_member', 'my_chat_member']
       }, { signal });
       this.notePollingSuccess();
     } catch (error) {
@@ -7768,28 +8203,54 @@ export class TelegramShieldBot {
         this.offset = Math.max(this.offset, update.update_id + 1);
         continue;
       }
-      if (claim === 'processing') break;
+      if (claim === 'processing') {
+        // A crashed handler can leave the lease claimed. Do not hot-loop on
+        // the same update or run per-poll background work until it is stale.
+        await abortableSleep(this.pollingProcessingWaitMs, signal);
+        return;
+      }
       this.currentUpdateId = update.update_id;
+      let handlerFinished = false;
       try {
         if (update.callback_query) await this.handleCallbackQuery(update.callback_query);
         else if (update.message) await this.handleMessage(update.message);
+        else if (update.edited_message) await this.handleMessage(update.edited_message);
         else if (update.channel_post) await this.handleMessage(update.channel_post);
+        else if (update.edited_channel_post) await this.handleMessage(update.edited_channel_post);
         else if (update.chat_member) await this.handleChatMemberUpdate(update.chat_member);
         else if (update.my_chat_member) await this.handleMyChatMemberUpdate(update.my_chat_member);
+        handlerFinished = true;
         const nextOffset = update.update_id + 1;
         this.store.completeUpdate?.(this.botKey, update.update_id, nextOffset);
         this.offset = nextOffset;
         this.store.incrementMetric?.('telegram_updates_completed');
+        if (this.pendingRestart) break;
       } catch (error) {
-        this.store.failUpdate?.(this.botKey, update.update_id, error instanceof Error ? error.message : String(error));
+        const message = error instanceof Error ? error.message : String(error);
+        const attempts = this.store.updateAttempts?.(this.botKey, update.update_id) || 1;
+        const shouldDeadLetter = !handlerFinished
+          && typeof this.store.deadLetterUpdate === 'function'
+          && !error?.telegramRetryAfterMs
+          && (isPermanentTelegramClientError(error) || attempts >= this.maxUpdateHandlerAttempts);
+        if (shouldDeadLetter) {
+          const nextOffset = update.update_id + 1;
+          this.store.deadLetterUpdate(this.botKey, update.update_id, nextOffset, message);
+          this.offset = nextOffset;
+          this.store.incrementMetric?.('telegram_updates_dead_lettered');
+          console.error(`Dead-lettering Telegram update ${update.update_id} after ${attempts} attempt(s): ${message}`);
+          continue;
+        }
+        this.store.failUpdate?.(this.botKey, update.update_id, message);
         this.store.incrementMetric?.('telegram_updates_failed');
         throw error;
       } finally {
         this.currentUpdateId = null;
       }
     }
-    if (signal?.aborted) return;
+    if (signal?.aborted || this.pendingRestart) return;
     this.proactiveScan().catch((error) => console.error(`proactive scan failed: ${error instanceof Error ? error.message : String(error)}`));
+    const curation = this.maybeCurateForwardedReports();
+    curation?.catch?.((error) => console.error(`forwarded curation failed: ${error instanceof Error ? error.message : String(error)}`));
     this.expireJoinChallenges().catch((error) => console.error(`join challenge expiry failed: ${error instanceof Error ? error.message : String(error)}`));
     this.maybePostDailySafeTip().catch((error) => console.error(`daily safe tip failed: ${error instanceof Error ? error.message : String(error)}`));
   }
@@ -7800,13 +8261,16 @@ export class TelegramShieldBot {
     this.store.incrementMetric?.('telegram_poll_recoveries');
     this.pollingFailureCount = 0;
     this.lastPollingErrorLogAt = 0;
+    this.pendingRestart = null;
+    this.startedAtMs = Date.now();
   }
 
   notePollingFailure(error) {
     this.pollingFailureCount += 1;
     const kind = pollingFailureKind(error);
     const exponential = Math.min(POLLING_BACKOFF_MAX_MS, POLLING_BACKOFF_BASE_MS * (2 ** Math.min(this.pollingFailureCount - 1, 10)));
-    const delayMs = Math.min(POLLING_BACKOFF_MAX_MS, Math.round(exponential * (0.75 + Math.random() * 0.5)));
+    const backoffMs = Math.min(POLLING_BACKOFF_MAX_MS, Math.round(exponential * (0.75 + Math.random() * 0.5)));
+    const delayMs = Math.max(Number(error?.telegramRetryAfterMs) || 0, backoffMs);
     const now = Date.now();
     const shouldLog = this.pollingFailureCount === 1 || now - this.lastPollingErrorLogAt >= POLLING_ERROR_LOG_INTERVAL_MS;
     if (shouldLog) {
@@ -7822,16 +8286,17 @@ export class TelegramShieldBot {
 
   async maybePostDailySafeTip() {
     // Phase 4: rare (~once per 24h per chat max), low-volume educational posts when conversation mode is on
-    if (!this.config.dailySafeTipIntervalHours || this.config.dailySafeTipIntervalHours <= 0) return;
-    const interval = this.config.dailySafeTipIntervalHours * 60 * 60 * 1000;
     if (!this.lastSafeTipAt) this.lastSafeTipAt = new Map();
     for (const chatId of this.seenChats.keys()) {
       if (!this.lastSafeTipAt.has(chatId)) this.lastSafeTipAt.set(chatId, 0);
     }
 
     for (const [chatIdStr, last] of this.lastSafeTipAt) {
-      if (Date.now() - last < interval) continue;
       const chatId = Number(chatIdStr);
+      const hours = this.chatDailySafeTipIntervalHours(chatId);
+      if (!hours || hours <= 0) continue;
+      const interval = hours * 60 * 60 * 1000;
+      if (Date.now() - last < interval) continue;
       if (!this.chatConversationalEnabled(chatId)) continue;
       const capabilities = await this.automaticNotificationCapabilities(chatId);
       if (this.isObserverMode(capabilities)) continue;
@@ -7859,8 +8324,8 @@ export class TelegramShieldBot {
   async generateSafeTip() {
     // Prefer the safe-tips skill for consistency (external agents + bot use the same generator)
     try {
-      const svc = TracabotSkillService.fromEnv();
-      const tip = await svc.generateSafeTip().catch(() => null);
+      const svc = this.skillServiceOrNull();
+      const tip = svc ? await svc.generateSafeTip().catch(() => null) : null;
       if (tip && tip.length > 10 && tip.length < 180) return tip;
     } catch {}
 
@@ -7890,15 +8355,68 @@ export class TelegramShieldBot {
       this.offset = this.store.initializePollingOffset?.(this.botKey, this.offset) ?? this.offset;
       return;
     }
-    const updates = await this.call('getUpdates', { offset: -1, limit: 1, timeout: 0, allowed_updates: ['message', 'channel_post', 'callback_query', 'chat_member', 'my_chat_member'] }, { signal });
+    const updates = await this.call('getUpdates', { offset: -1, limit: 1, timeout: 0, allowed_updates: ['message', 'edited_message', 'channel_post', 'edited_channel_post', 'callback_query', 'chat_member', 'my_chat_member'] }, { signal });
     if (updates.length) this.offset = updates[0].update_id + 1;
     this.offset = this.store.initializePollingOffset?.(this.botKey, this.offset) ?? this.offset;
+  }
+
+  async requestGracefulRestart({ actor = {}, chat = {}, reason = '' } = {}) {
+    const chatId = String(chat?.id || '');
+    const event = await this.record('bot_restart_requested', {
+      chat: chat?.id ? chat : { id: chatId, type: 'private' },
+      from: actor
+    }, {
+      moderator: actor,
+      target_chat_id: chatId,
+      reason: boundedText(reason || 'owner requested restart via AI co-admin', 300),
+      source: 'ai_admin_agent',
+      local_only: true,
+      evidence: ['Configured bot owner confirmed graceful restart via AI co-admin']
+    }, { writeDkg: false });
+    this.pendingRestart = {
+      eventId: event.id,
+      chatId,
+      requestedBy: actor,
+      reason: String(reason || '').slice(0, 300),
+      requestedAt: Date.now()
+    };
+    return {
+      ok: true,
+      eventId: event.id,
+      summaryText: '🔄 Restarting TRACaBot cleanly now. Active updates will finish committing before exit; I will be back online in a few seconds.'
+    };
+  }
+
+  async acknowledgePendingRestart() {
+    const requested = [...eventsByTypes(this.store, ['bot_restart_requested'])].at(-1);
+    if (!requested?.id) return false;
+    const ageMs = Date.now() - Date.parse(requested.timestamp || '');
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > 180_000) return false;
+    const targetChatId = String(requested.payload?.target_chat_id || requested.chat?.id || '');
+    if (!targetChatId) return false;
+    const alreadyDone = eventsByTypes(this.store, ['bot_restart_completed']).some((event) => (
+      String(event.payload?.restart_event_id || '') === String(requested.id)
+    ));
+    if (alreadyDone) return false;
+    await this.record('bot_restart_completed', {
+      chat: { id: targetChatId, type: Number(targetChatId) > 0 ? 'private' : 'supergroup' },
+      from: requested.payload?.moderator || {}
+    }, {
+      restart_event_id: requested.id,
+      target_chat_id: targetChatId,
+      local_only: true,
+      evidence: ['TRACaBot booted cleanly after graceful restart request']
+    }, { writeDkg: false, idempotencyKey: `restart-complete:${requested.id}` });
+    await this.send(targetChatId, '✅ TRACaBot restarted cleanly and is back online.').catch(() => null);
+    return true;
   }
 
   async run({ signal } = {}) {
     if (!this.config.telegramToken) throw new Error('TELEGRAM_BOT_TOKEN is required');
     if (signal?.aborted) return;
     await this.getBotProfile().catch(() => null);
+    await this.acknowledgePendingRestart().catch(() => null);
+    this.kickForwardedCuration(true)?.catch?.((error) => console.error(`forwarded curation startup cycle failed: ${error instanceof Error ? error.message : String(error)}`));
     if (signal?.aborted) return;
     try {
       await this.dkg.ensureContextGraph();
@@ -7930,17 +8448,80 @@ export class TelegramShieldBot {
       if (signal?.aborted) return;
       console.error(`dropPendingUpdates failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    while (!signal?.aborted) {
+    while (!signal?.aborted && !this.pendingRestart) {
       try {
         await this.pollOnce({ signal });
       } catch (error) {
-        if (signal?.aborted) break;
+        if (signal?.aborted || this.pendingRestart) break;
         const delayMs = error?.telegramPollingFailure
           ? this.notePollingFailure(error)
-          : 3000;
+          : (Number(error?.telegramRetryAfterMs) || 3000);
         if (!error?.telegramPollingFailure) console.error(error instanceof Error ? error.message : String(error));
         await abortableSleep(delayMs, signal);
       }
     }
   }
+
+  async shutdown() {
+    for (const timer of this.joinChallengeTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.joinChallengeTimers.clear();
+    this.joinChallengeTokens.clear();
+    this.joinChallenges.clear();
+    this.store?.close?.();
+  }
 }
+
+attachTransportMethods(TelegramShieldBot, {
+  canonicalJson,
+  normalizeBotUsername,
+  inlineKeyboard,
+  eventChatKey,
+  sameChat,
+  telegram,
+  targetKey,
+  adminIdentityValues,
+  ADMIN_CACHE_TTL_MS,
+  POLLING_RESPONSE_MARGIN_MS,
+  TelegramOutcomeUnknownError,
+  eventsByTypes
+});
+
+attachAutonomousMethods(TelegramShieldBot, {
+  messageText,
+  sameChat,
+  targetKey,
+  eventsByTypes
+});
+
+attachControlsAppealsMethods(TelegramShieldBot, {
+  boundedText,
+  callbackData,
+  inlineKeyboard,
+  sameChat,
+  button,
+  shortId,
+  ageLabel,
+  eventsByTypes
+});
+
+attachJoinGuardMethods(TelegramShieldBot, {
+  callbackData,
+  inlineKeyboard,
+  button,
+  urlButton,
+  targetKey,
+  verifyStartPayload,
+  parseVerifyStartPayload,
+  escapeHtml,
+  normalizeChallengeAnswer,
+  challengeAliasSignals,
+  userMention,
+  eventChatKey,
+  sameChat,
+  SOLVED_JOIN_CHALLENGE_TTL_MS,
+  DKG_UAL_RE,
+  MEMBERSHIP_EPISODE_DEDUPE_MS,
+  eventsByTypes
+});

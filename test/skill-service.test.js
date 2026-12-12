@@ -367,6 +367,25 @@ test('skill service query_campaigns returns campaign roots and indicators', () =
   assert.deepEqual(result.campaigns[0].patterns, ['wallet-drain']);
 });
 
+test('skill surface excludes provisional forwarded reports', async () => {
+  const { service } = makeService();
+  service.store.append({
+    id: 'fwd-event',
+    event_type: 'forwarded_report_submitted',
+    timestamp: new Date().toISOString(),
+    chat: { id: 1, type: 'private' },
+    user: { id: '5001' },
+    local_only: true,
+    payload: { report_id: 'fwd_test', provisional: true, local_only: true, privacy_opt_out: true, evidence: ['private forwarded report'] }
+  });
+  assert.equal(service.explainEvent({ eventId: 'fwd-event' }).found, false);
+  assert.equal(service.getDigest().totalEvents, 0);
+  await assert.rejects(
+    () => service.reviewEvent({ eventId: 'fwd-event', decision: 'uphold', actorUsername: 'admin', writeToken: 'test-write-token' }),
+    /not a genuine fraud finding/
+  );
+});
+
 test('tracabot-skill CLI returns JSON and rejects unknown tools', async () => {
   const env = {
     ...process.env,
@@ -388,4 +407,63 @@ test('skill service requires strong pseudonym key when DKG writes are enabled', 
     /TRACABOT_DKG_PSEUDONYM_KEY must be at least 32 bytes/
   );
   assert.doesNotThrow(() => TracabotSkillService.fromEnv({ TRACABOT_DKG_WRITES: 'false' }));
+});
+
+test('skill write token is checked with a constant-time digest compare', async () => {
+  const service = new TracabotSkillService({ config: { skillWriteToken: 'correct-token-value' }, dkg: {}, store: {} });
+  await assert.rejects(
+    () => service.reviewEvent({ eventId: 'e', decision: 'upheld', writeToken: 'correct-token-valuX' }),
+    /requires authorized write token/,
+  );
+  assert.rejects(
+    () => service.reviewEvent({ eventId: 'e', decision: 'upheld', writeToken: 'short' }),
+    /requires authorized write token/,
+  );
+});
+
+test('skill service query_campaigns returns live detected wave clusters and Suite 1 advisories without duplication', async () => {
+  const { service } = makeService();
+  service.store.append({
+    id: 'stored-camp-1',
+    event_type: 'fraud_campaign',
+    timestamp: new Date().toISOString(),
+    chat: { id: '-1001', title: 'Group 1' },
+    user: { id: '1' },
+    payload: {
+      campaign_key: 'domain:stored-scam.example',
+      related_event_ids: ['e1', 'e2'],
+      evidence_root_ids: ['e1', 'e2'],
+      affected_community_ids: ['-1001', '-1002'],
+      campaign_event_count: 2,
+      campaign_community_count: 2,
+      domains: ['stored-scam.example'],
+      wallets: [],
+      patterns: ['wallet-drain'],
+      evidence: ['Repeated across two communities']
+    }
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  service.store.rememberMessage('-1001', '2001', 10, {
+    text: 'Claim urgent airdrop reward now at https://live-wave.example',
+    date: nowSec
+  });
+  service.store.rememberMessage('-1001', '2002', 11, {
+    text: 'Hurry claim airdrop bonus at https://live-wave.example',
+    date: nowSec
+  });
+
+  const result = service.queryCampaigns();
+  assert.equal(result.tool, 'query_campaigns');
+  const stored = result.campaigns.find((item) => item.eventId === 'stored-camp-1');
+  assert.ok(stored);
+  assert.equal(stored.status, 'confirmed_campaign');
+  assert.deepEqual(stored.exactHostnames, ['stored-scam.example']);
+  assert.equal(stored.suite1Advisory?.schemaVersion, 'tracabot-suite1-campaign-advisory-v1');
+
+  const wave = result.campaigns.find((item) => item.campaignKey === 'domain:live-wave.example');
+  assert.ok(wave);
+  assert.equal(wave.status, 'confirmed_campaign');
+  assert.equal(wave.distinctActorCount, 2);
+  assert.equal(wave.suite1Advisory?.schemaVersion, 'tracabot-suite1-campaign-advisory-v1');
+  assert.equal(result.campaigns.filter((item) => item.campaignKey === 'domain:live-wave.example').length, 1);
 });

@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { normalizeExactHostname, publicTelegramTargetRef } from './campaign-detector.js';
 import {
   EVIDENCE_POLICY_VERSION,
   evaluateEvidence,
-  eventTargetKey
+  eventTargetKey,
+  isLocalOnlyEventType
 } from './evidence-policy.js';
 import { queueFederationSubmission } from './federation-client.js';
 
@@ -32,6 +34,34 @@ function payload(event = {}) {
   return event.payload && typeof event.payload === 'object' ? event.payload : {};
 }
 
+// A chat may opt out after the local ban was recorded. Re-check the source
+// chats at promotion time so new sharing cannot bypass the current opt-out list.
+function contextSharingDenied(event = {}, config = {}, consentFor = null) {
+  const chatsToCheck = new Set();
+  if (event.chat?.id !== undefined && event.chat?.id !== null && String(event.chat.id) !== '') {
+    chatsToCheck.add(String(event.chat.id));
+  }
+  const commId = payload(event).community_id;
+  if (commId !== undefined && commId !== null && String(commId) !== '') {
+    chatsToCheck.add(String(commId));
+  }
+  const sourceChats = payload(event).ban_context?.source_chat_ids;
+  if (Array.isArray(sourceChats)) {
+    for (const chatId of sourceChats) {
+      if (chatId !== undefined && chatId !== null && String(chatId) !== '') chatsToCheck.add(String(chatId));
+    }
+  }
+  for (const fn of [consentFor, config?.consentFor]) {
+    if (typeof fn !== 'function') continue;
+    for (const chatId of chatsToCheck) {
+      if (fn(chatId) === false) return true;
+    }
+  }
+  const optOut = new Set((Array.isArray(config.artifactOptOutChats) ? config.artifactOptOutChats : []).map((value) => String(value)));
+  if (!optOut.size) return false;
+  return Array.isArray(sourceChats) && sourceChats.some((chatId) => optOut.has(String(chatId)));
+}
+
 function safeBanContext(event = {}) {
   const context = payload(event).ban_context;
   if (!context || typeof context !== 'object') return null;
@@ -48,11 +78,15 @@ function safeBanContext(event = {}) {
     text_message_count: Number(context.text_message_count || 0),
     media_only: context.media_only === true,
     partial: context.partial === true,
+    chats_observed: Number(context.chats_observed || 0),
+    history: { prior_bans: Number(context.history?.prior_bans || 0), chats: Number(context.history?.chats || 0) },
     behavior_flags: (context.behavior_flags || []).slice(0, 5).map(String),
     indicators: {
       domains: (context.indicators?.domains || []).slice(0, 10),
       wallets: (context.indicators?.wallets || []).slice(0, 10),
-      patterns: (context.indicators?.patterns || []).slice(0, 10)
+      patterns: (context.indicators?.patterns || []).slice(0, 10),
+      templates: (context.indicators?.templates || []).slice(0, 10),
+      telegram_targets: (context.indicators?.telegram_targets || []).slice(0, 10)
     }
   };
 }
@@ -81,8 +115,23 @@ function promotionRecord(event, evaluation, now, config = {}) {
       confidence: evaluation.confidence,
       local_confidence: evaluation.localConfidence,
       domains: evaluation.indicators.domains,
+      exact_hostnames: [...new Set([
+        ...(p.exact_hostnames || []),
+        ...(banContext?.indicators?.domains || []),
+        ...evaluation.indicators.domains
+      ].map(normalizeExactHostname).filter(Boolean))].slice(0, 15),
       wallets: evaluation.indicators.wallets,
       patterns: evaluation.indicators.patterns,
+      templates: [...new Set([
+        ...(p.templates || []),
+        ...(banContext?.indicators?.templates || [])
+      ].filter(Boolean))].slice(0, 10),
+      telegram_target_refs: [...new Set([
+        ...(p.telegram_target_refs || []),
+        ...(banContext?.indicators?.telegram_targets || []).map((tg) => (
+          /^tg_target_sha256:/.test(String(tg)) ? String(tg) : publicTelegramTargetRef(tg)
+        ))
+      ].filter(Boolean))].slice(0, 10),
       claim_level: evaluation.claimLevel,
       source_event_id: event.id,
       source_event_type: event.event_type,
@@ -148,6 +197,7 @@ export async function promoteEligibleEvidence({
   dkg,
   config = {},
   events = null,
+  consentFor = null,
   now = Date.now(),
   limit = 50
 } = {}) {
@@ -156,7 +206,10 @@ export async function promoteEligibleEvidence({
   const history = (events || store.all()).slice();
   const candidates = history
     .filter((event) => event?.id && event.event_type)
+    .filter((event) => !isLocalOnlyEventType(event.event_type))
     .filter((event) => event.payload?.provenance !== 'automatic_evidence_policy')
+    .filter((event) => !contextSharingDenied(event, config, consentFor))
+    .filter((event) => typeof consentFor !== 'function' || consentFor(event.chat?.id || event.payload?.community_id || ''))
     .filter((event) => {
       const p = event.payload || {};
       return event.event_type === 'evidence_submission'

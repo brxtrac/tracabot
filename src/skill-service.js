@@ -1,12 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { analyzeMessage } from './scam-analyzer.js';
 import { DkgClient } from './dkg-client.js';
 import { EventStore } from './store.js';
 import { loadConfig, validateDkgPseudonymKey } from './config.js';
 import { combineRisk } from './risk-engine.js';
 import { LlmClient } from './llm-client.js';
-import { EVIDENCE_POLICY_VERSION, evaluateEvidence, sharingDeniedInLineage } from './evidence-policy.js';
+import { EVIDENCE_POLICY_VERSION, evaluateEvidence, isLocalOnlyEventType, sharingDeniedInLineage } from './evidence-policy.js';
 import { resolveReviewTarget } from './review-target.js';
+import {
+  buildSuite1CampaignAdvisory,
+  detectCampaignClusters,
+  normalizeExactHostname
+} from './campaign-detector.js';
 
 function actorAliases(user = {}) {
   return [user.username, user.first_name, [user.first_name, user.last_name].filter(Boolean).join(' ')].filter(Boolean);
@@ -53,9 +58,15 @@ function commitReceiptId({ artifactKind = '', quality = 0, risk = {}, sourceEven
   return `commit:${randomUUID().slice(0, 8)}:${Buffer.from(basis).toString('base64url').slice(0, 16)}`;
 }
 
+function tokenDigest(value) {
+  return createHash('sha256').update(String(value)).digest();
+}
+
 function writeTokenValid(input = {}, config = {}, env = process.env) {
   const expected = env.TRACABOT_SKILL_WRITE_TOKEN || config.skillWriteToken || '';
-  return Boolean(expected && input.writeToken && String(input.writeToken) === String(expected));
+  if (!expected || !input.writeToken) return false;
+  // Constant-time compare of fixed-length digests, like public-server.js authenticate().
+  return timingSafeEqual(tokenDigest(input.writeToken), tokenDigest(expected));
 }
 
 function canWriteFromSkill(input = {}, config = {}) {
@@ -111,7 +122,7 @@ export class TracabotSkillService {
     const target = targetFromInput(input);
     const text = String(input.text || input.messageText || input.context || '').slice(0, 4096);
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
-    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
+    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...(this.config.adminUsernames || []), ...[...this.config.adminIds].filter((id) => !/^\d+$/.test(id))] }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
     return {
       tool: 'scan_target',
@@ -147,6 +158,7 @@ export class TracabotSkillService {
       || String(item.chat?.id || '') === String(chatId)
       || String(item.payload?.target_chat_id || '') === String(chatId);
     const event = this.store.all().find((item) => inScope(item)
+      && !isLocalOnlyEventType(item.event_type)
       && (item.id === eventId || item.payload?.target_event_id === eventId || item.payload?.report_event_id === eventId));
     if (!event) return { tool: 'explain_event', found: false, eventId };
     return {
@@ -166,7 +178,8 @@ export class TracabotSkillService {
   }
 
   getDigest() {
-    const events = this.store.all().filter((event) => Date.now() - Date.parse(event.timestamp || '') <= 24 * 60 * 60 * 1000);
+    const events = this.store.all().filter((event) => !isLocalOnlyEventType(event.event_type))
+      .filter((event) => Date.now() - Date.parse(event.timestamp || '') <= 24 * 60 * 60 * 1000);
     const count = (types) => events.filter((event) => types.includes(event.event_type)).length;
     return {
       tool: 'get_digest',
@@ -203,14 +216,24 @@ export class TracabotSkillService {
   }
 
   queryCampaigns() {
+    const allEvents = this.store.all();
+    const waveWindowMs = Number(this.config?.campaignWaveWindowHours || 24) * 60 * 60 * 1000;
+    const clusters = detectCampaignClusters({
+      events: allEvents,
+      observedMessages: typeof this.store.recentObservedMessages === 'function'
+        ? this.store.recentObservedMessages({ since: Date.now() - waveWindowMs, limit: 400 })
+        : [],
+      waveWindowMs,
+      minWaveActors: Number(this.config?.campaignMinWaveActors || 2),
+      safeDomains: this.config?.campaignSafeDomains,
+      ownBotUsername: this.config?.botUsername || this.config?.telegramBotUsername || ''
+    });
     const buckets = new Map();
-    for (const event of this.store.all()) {
+    for (const event of allEvents) {
       if (event.event_type !== 'fraud_campaign') continue;
       buckets.set(event.payload?.campaign_key || event.id, event);
     }
-    return {
-      tool: 'query_campaigns',
-      campaigns: [...buckets.values()].slice(-20).map((event) => ({
+    const storedCampaigns = [...buckets.values()].slice(-20).map((event) => ({
         eventId: event.id,
         key: event.payload?.campaign_key || '',
         relatedEventIds: event.payload?.related_event_ids || [],
@@ -222,7 +245,75 @@ export class TracabotSkillService {
         wallets: event.payload?.wallets || [],
         patterns: event.payload?.patterns || [],
         evidence: event.payload?.evidence || []
-      }))
+      }));
+    const clusterByKey = new Map();
+    for (const cluster of clusters) {
+      clusterByKey.set(cluster.campaignKey, cluster);
+      clusterByKey.set(cluster.publicCampaignKey, cluster);
+    }
+    const enrichedStored = storedCampaigns.map((item) => {
+      const cluster = clusterByKey.get(item.key);
+      const exactHostnames = cluster?.exactHostnames || (item.domains || []).map(normalizeExactHostname).filter(Boolean);
+      const indicatorType = cluster?.indicatorType || (exactHostnames.length ? 'domain' : item.wallets?.length ? 'wallet' : 'other');
+      const distinctCommunityCount = cluster?.distinctCommunityCount || item.communityCount || 0;
+      const status = cluster?.status || (distinctCommunityCount >= 2 ? 'confirmed_campaign' : 'suspected_campaign');
+      const advisorySource = cluster || {
+        campaignKey: item.key,
+        status,
+        confidence: item.confidence ?? (distinctCommunityCount >= 2 ? 85 : 65),
+        scamType: 'coordinated_campaign',
+        indicatorType,
+        exactHostnames,
+        wallets: item.wallets || [],
+        patterns: item.patterns || [],
+        distinctCommunityCount,
+        independentRootCount: item.eventCount || 0,
+        evidenceRootIds: item.evidenceRootIds || []
+      };
+      return {
+        ...item,
+        campaignKey: cluster?.publicCampaignKey || item.key,
+        status,
+        indicatorType,
+        exactHostnames,
+        distinctActorCount: cluster?.distinctActorCount || 0,
+        distinctCommunityCount,
+        confidence: cluster?.confidence ?? item.confidence ?? 0,
+        suite1Advisory: buildSuite1CampaignAdvisory(advisorySource, { config: this.config })
+      };
+    });
+    const seenKeys = new Set();
+    for (const item of enrichedStored) {
+      if (item.key) seenKeys.add(item.key);
+      if (item.campaignKey) seenKeys.add(item.campaignKey);
+      const matched = clusterByKey.get(item.key) || clusterByKey.get(item.campaignKey);
+      if (matched?.campaignKey) seenKeys.add(matched.campaignKey);
+      if (matched?.publicCampaignKey) seenKeys.add(matched.publicCampaignKey);
+    }
+    const derivedCampaigns = clusters
+      .filter((cluster) => !seenKeys.has(cluster.campaignKey) && !seenKeys.has(cluster.publicCampaignKey))
+      .slice(0, 20)
+      .map((cluster) => ({
+        key: cluster.publicCampaignKey,
+        campaignKey: cluster.publicCampaignKey,
+        eventCount: cluster.independentRootCount,
+        communityCount: cluster.distinctCommunityCount,
+        distinctCommunityCount: cluster.distinctCommunityCount,
+        distinctActorCount: cluster.distinctActorCount,
+        status: cluster.status,
+        indicatorType: cluster.indicatorType,
+        exactHostnames: cluster.exactHostnames,
+        domains: cluster.exactHostnames,
+        wallets: cluster.wallets,
+        patterns: cluster.patterns,
+        confidence: cluster.confidence,
+        reasons: cluster.reasons,
+        lastSeenAt: cluster.lastSeenAt,
+        suite1Advisory: buildSuite1CampaignAdvisory(cluster, { config: this.config })
+      }));
+    return {
+      tool: 'query_campaigns',
+      campaigns: [...enrichedStored, ...derivedCampaigns].slice(0, 20)
     };
   }
 
@@ -304,12 +395,15 @@ export class TracabotSkillService {
     const hasAdminSignal = Boolean(input.adminVerified);
 
     // Local fast-path history (always available)
-    const priorReviews = this.store.all().filter(e =>
-      ['review_upheld', 'review_overturned', 'risk_review_needed', 'proactive_cross_group_warning'].includes(e.event_type) &&
-      (String(e.user?.id || '') === String(input.telegramUserId || '') ||
-       String(e.payload?.target?.id || '') === String(input.telegramUserId || '') ||
-       String(e.payload?.target_key || '').includes(String(input.telegramUserId || '')))
-    );
+    const targetUserId = String(input.telegramUserId || '').trim();
+    const priorReviews = targetUserId
+      ? this.store.all().filter(e =>
+          ['review_upheld', 'review_overturned', 'risk_review_needed', 'proactive_cross_group_warning'].includes(e.event_type) &&
+          (String(e.user?.id || '') === targetUserId ||
+           String(e.payload?.target?.id || '') === targetUserId ||
+           String(e.payload?.target_key || '').includes(targetUserId))
+        )
+      : [];
     let hasPriorAdminDecision = priorReviews.some(e => ['review_upheld', 'review_overturned', 'proactive_cross_group_warning'].includes(e.event_type));
 
     // Real Context Graph lookup (the key improvement for intelligent curation)
@@ -376,7 +470,7 @@ export class TracabotSkillService {
     const target = targetFromInput(input);
     const text = String(input.text || input.messageText || input.context || '').slice(0, 4096);
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
-    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
+    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...(this.config.adminUsernames || []), ...[...this.config.adminIds].filter((id) => !/^\d+$/.test(id))] }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
     const unsafe = Boolean(risk.is_scam || risk.confidence >= 60 || ['phishing', 'impersonation', 'giveaway', 'investment_scam'].includes(risk.scam_type));
     if (!unsafe) return { tool: 'monitor_chat_event', monitored: false, risk, writesDkg: false };
@@ -417,8 +511,18 @@ export class TracabotSkillService {
     const target = targetFromInput(input);
     const text = String(input.text || input.messageText || input.context || '').slice(0, 4096);
     const dkgIntel = await this.dkg.queryRiskIndicators({ username: target.username, userId: target.id, aliases: actorAliases(target), text });
-    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...this.config.adminIds].filter((id) => !/^\d+$/.test(id)) }, globalIntel: dkgIntel });
+    const local = this.analyzer({ text, user: { ...target, adminUsernames: [...(this.config.adminUsernames || []), ...[...this.config.adminIds].filter((id) => !/^\d+$/.test(id))] }, globalIntel: dkgIntel });
     const risk = combineRisk({ analysis: local, dkgIntel, threshold: this.config.actionThreshold });
+    if (this.config.skillAllowUnauthenticatedWrites === false && !canWriteFromSkill(input, this.config)) {
+      return {
+        tool: 'sort_conversation_artifact',
+        risk,
+        artifactQuality: artifactQuality({ risk, text, adminVerified: false }),
+        writesDkg: false,
+        writeBlocked: true,
+        dkg: null
+      };
+    }
     const adminVerified = writeTokenValid(input, this.config) && Boolean(input.adminVerified || input.verifiedByAdmin);
     const quality = artifactQuality({ risk, text, adminVerified });
     const writeDkg = adminVerified || quality >= 70 || (input.shareLowConfidence === true && quality >= 40);

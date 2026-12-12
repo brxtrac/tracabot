@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DkgClient as BaseDkgClient, extractDomains, extractPatterns, extractWallets, pseudonym } from '../src/dkg-client.js';
+import { PUBLIC_EVIDENCE_PATTERNS } from '../src/evidence-policy.js';
 
 const TEST_PSEUDONYM_KEY = 'test-pseudonym-key-at-least-32-bytes';
 
@@ -191,7 +192,7 @@ test('public campaign query returns only sanitized shared-memory fields', async 
       confidence: '99', claimLevel: 'confirmed_scam', scamType: 'phishing' }
   ];
   let query = '';
-  dkg.queryBindings = async (sparql) => { query = sparql; return rows; };
+  dkg.queryBindings = async (sparql) => { query += sparql; return rows; };
   const records = await dkg.queryPublicCampaigns({ limit: 10 });
   assert.equal(records.length, 1);
   assert.match(records[0].publicId, /^evt_/);
@@ -202,6 +203,105 @@ test('public campaign query returns only sanitized shared-memory fields', async 
   assert.equal(records[0].evidenceCount, 4);
   assert.match(query, /fraud_campaign/);
   assert.doesNotMatch(JSON.stringify(records), /telegramUserId|username|messageText/);
+});
+
+test('public campaign query is not cut off by multi-valued indicators', async () => {
+  // Minimal engine stub: OPTIONAL joins on multi-valued indicators produce a
+  // cartesian product per campaign, and every query honours its LIMIT.
+  const graph = 'did:dkg:context-graph:tracabot/_shared_memory';
+  const range = (prefix) => Array.from({ length: 20 }, (_, index) => `${prefix}${index}`);
+  const campaigns = [
+    { s: 'https://tracabot.org/ontology#event/campaign-big', created: '2026-11-02T10:00:00.000Z',
+      domains: range('scam-').map((name) => `${name}.example`), wallets: Array.from({ length: 20 }, (_, index) => `0x${String(index + 1).padStart(40, '0')}`), patterns: PUBLIC_EVIDENCE_PATTERNS.slice(0, 20) },
+    { s: 'https://tracabot.org/ontology#event/campaign-small', created: '2026-11-01T10:00:00.000Z',
+      domains: ['small.example'], wallets: [], patterns: [] }
+  ];
+  const queries = [];
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  dkg.queryBindings = async (sparql) => {
+    queries.push(sparql);
+    const limit = Number(sparql.match(/LIMIT (\d+)/)[1]);
+    const base = (campaign) => ({ g: graph, s: campaign.s, confidence: '95', scamType: 'phishing', created: campaign.created, claimLevel: 'high_confidence_flag' });
+    const rows = [];
+    if (/VALUES \(\?g \?s\)|VALUES \?s/.test(sparql)) {
+      for (const campaign of campaigns.filter((item) => sparql.includes(`<${item.s}>`))) {
+        for (const domain of campaign.domains) rows.push({ g: graph, s: campaign.s, domain });
+        for (const wallet of campaign.wallets) rows.push({ g: graph, s: campaign.s, wallet });
+        for (const pattern of campaign.patterns) rows.push({ g: graph, s: campaign.s, pattern });
+      }
+    } else {
+      for (const campaign of campaigns) {
+        const joins = (key, values) => (sparql.includes(`OPTIONAL { ?s <https://tracabot.org/ontology#${key}>`) && values.length ? values : [undefined]);
+        for (const domain of joins('scamDomain', campaign.domains)) {
+          for (const wallet of joins('wallet', campaign.wallets)) {
+            for (const pattern of joins('scamPattern', campaign.patterns)) rows.push({ ...base(campaign), domain, wallet, pattern });
+          }
+        }
+      }
+    }
+    return rows.slice(0, limit);
+  };
+  const records = await dkg.queryPublicCampaigns({ limit: 10 });
+  assert.equal(records.length, 2, 'the small campaign must not be pushed out by the big one');
+  const big = records.find((record) => record.indicators.domains.includes('scam-0.example'));
+  assert.equal(big.indicators.domains.length, 20);
+  assert.equal(big.indicators.wallets.length, 20);
+  assert.equal(big.indicators.patterns.length, Math.min(20, PUBLIC_EVIDENCE_PATTERNS.length));
+  assert.ok(records.some((record) => record.indicators.domains.includes('small.example')));
+  assert.equal(queries.length, 2);
+  assert.doesNotMatch(queries[0], /scamDomain|wallet>|scamPattern/);
+});
+
+test('public campaign query never interpolates an unsafe subject IRI', async () => {
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  const queries = [];
+  dkg.queryBindings = async (sparql) => {
+    queries.push(sparql);
+    return [{ g: 'did:dkg:context-graph:tracabot/_shared_memory', s: 'https://tracabot.org/ontology#event/x> } } DROP ALL #', confidence: '99' }];
+  };
+  const records = await dkg.queryPublicCampaigns({ limit: 5 });
+  assert.equal(records.length, 0);
+  assert.equal(queries.length, 1, 'no indicator query is built from an unsafe subject');
+});
+
+test('public campaign indicators come only from the campaign graph itself', async () => {
+  const own = 'did:dkg:context-graph:tracabot/_shared_memory';
+  const foreign = 'did:dkg:context-graph:tracabot/other-publisher';
+  const subject = 'https://tracabot.org/ontology#event/campaign-own';
+  const queries = [];
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  dkg.queryBindings = async (sparql) => {
+    queries.push(sparql);
+    if (/VALUES \(\?g \?s\)|VALUES \?s/.test(sparql)) {
+      // An engine that ignored the graph binding would also return the foreign row.
+      return [
+        { g: own, s: subject, domain: 'own-indicator.example' },
+        { g: foreign, s: subject, domain: 'planted-by-other.example' },
+        { g: foreign, s: subject, wallet: '0x00000000000000000000000000000000000000aa' }
+      ];
+    }
+    return [{ g: own, s: subject, confidence: '95', scamType: 'phishing', created: '2026-11-02T10:00:00.000Z', claimLevel: 'high_confidence_flag' }];
+  };
+  const records = await dkg.queryPublicCampaigns({ limit: 5 });
+  assert.equal(records.length, 1);
+  assert.deepEqual(records[0].indicators.domains, ['own-indicator.example']);
+  assert.deepEqual(records[0].indicators.wallets, []);
+  assert.match(queries[1], /VALUES \(\?g \?s\) \{ \(<did:dkg:context-graph:tracabot\/_shared_memory> <https:\/\/tracabot\.org\/ontology#event\/campaign-own>\) \}/);
+});
+
+test('public campaign query rejects subject or graph IRIs with control bytes', async () => {
+  for (const [s, g] of [
+    ['https://tracabot.org/ontology#event/a\u0001b', 'did:dkg:context-graph:tracabot/_shared_memory'],
+    ['https://tracabot.org/ontology#event/a\u007fb', 'did:dkg:context-graph:tracabot/_shared_memory'],
+    ['https://tracabot.org/ontology#event/ok', 'did:dkg:context-graph:tracabot/_shared_memory\u0000x']
+  ]) {
+    const dkg = new DkgClient({ contextGraph: 'tracabot' });
+    const queries = [];
+    dkg.queryBindings = async (sparql) => { queries.push(sparql); return [{ g, s, confidence: '99' }]; };
+    const records = await dkg.queryPublicCampaigns({ limit: 5 });
+    assert.equal(records.length, 0);
+    assert.equal(queries.length, 1, 'no indicator query is built from an IRI with control bytes');
+  }
 });
 
 function makeAdapterClient({ publishError = null } = {}) {
@@ -320,9 +420,11 @@ test('extracts gambling promotion patterns from emoji-obfuscated offers', () => 
   assert.deepEqual(extractPatterns(text), ['gambling-promotion']);
 });
 
-test('extracts gambling promotion patterns from fullwidth campaign text', () => {
-  const text = 'ＢＣ ＧＡＭＥ bonus for new players. Claim the bonus and get in now.';
-  assert.deepEqual(extractPatterns(text), ['gambling-promotion']);
+test('extracts gambling promotion patterns from fullwidth campaign text without hardcoded brand names', () => {
+  const genericText = 'ＣＡＳＩＮＯ bonus for new players. Claim the bonus and get in now.';
+  assert.deepEqual(extractPatterns(genericText), ['gambling-promotion']);
+  const brandOnlyText = 'ＢＣ ＧＡＭＥ bonus for new players. Claim the bonus and get in now.';
+  assert.deepEqual(extractPatterns(brandOnlyText), []);
 });
 
 test('does not extract gambling promotion patterns from ordinary discussion', () => {
@@ -872,6 +974,10 @@ test('shared enforcement triples never expose raw admin, target, or community id
         text_message_count: 1,
         media_only: false,
         partial: false,
+        chats_observed: 2,
+        messages_by_chat: [{ chat_id: '-1009876543210', count: 1 }],
+        source_chat_ids: ['-1009876543210', '-1001111111111'],
+        history: { prior_bans: 3, prior_findings: 1, chats: 2, last_prior_ban_at: '2026-01-01T00:00:00.000Z' },
         indicators: { domains: ['https://api_token:secret@evil.example/claim?token=abc123'], wallets: ['https://api_token:secret@evil.example/claim?token=abc123'], patterns: ['wallet-drain'] },
         messages: [{ message_id: 33, text: 'raw private context text https://api_token:secret@evil.example/claim?token=abc123', caption: '' }]
       },
@@ -886,6 +992,7 @@ test('shared enforcement triples never expose raw admin, target, or community id
   const serialized = JSON.stringify(result.triples);
   assert.doesNotMatch(serialized, /424242|secret_admin|8388593201|banned_user|-1009876543210|Private Community|private-community-42/);
   assert.doesNotMatch(serialized, /raw private context text/);
+  assert.doesNotMatch(serialized, /messages_by_chat|last_prior_ban_at|prior_findings|source_chat_ids|-1001111111111/);
   assert.doesNotMatch(JSON.stringify(adapterClient.calls), /raw private context text|api_token|secret|abc123|token=/);
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#targetIdentity') && triple.object.startsWith('"hmac:v1:')));
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#communityToken') && triple.object.startsWith('"hmac:v1:')));
@@ -893,6 +1000,8 @@ test('shared enforcement triples never expose raw admin, target, or community id
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextCausalLink') && triple.object === '"unverified"'));
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextDomain') && triple.object === '"evil.example"'));
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextBehaviorFlag') && triple.object === '"threat"'));
+  assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextChatsObserved') && triple.object === '"2"'));
+  assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#banContextPriorBans') && triple.object === '"3"'));
   assert.ok(result.triples.some((triple) => triple.predicate.endsWith('#reasonProvided') && triple.object === '"false"'));
   assert.equal(result.triples.some((triple) => /#(?:banContextMessage|banContextText|messageText|performed_by|performedBy|moderatorUsername|moderatorTelegramUserId|targetUsername|targetTelegramUserId|communityId|telegramChatId)$/.test(triple.predicate)), false);
 });
@@ -1477,4 +1586,360 @@ test('stats count only production events from the configured DKG graph', async (
   assert.equal(stats.highConfidence, 1);
   assert.deepEqual(stats.byEventType, { ban_executed: 1 });
   assert.equal(stats.sources[0].eventId, 'real-ban');
+});
+
+test('verifies the public projection target and bound curator writer from daemon metadata', async () => {
+  const config = {
+    contextGraph: 'tracabot',
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    graphProjectionAuthToken: 't'.repeat(32)
+  };
+  const row = { id: config.graphProjectionGraph, accessPolicy: 'public', subscribed: true, curator: config.graphProjectionIssuer };
+  const make = (graphRow, identity = config.graphProjectionIssuer, nodeAdminGet = false) => new DkgClient(config, {
+    projectionAdapterClient: {
+      async getAgentIdentity() { return { ok: true, identity: { agentDid: identity } }; },
+      async get() { if (nodeAdminGet) return {}; throw new Error('403 node-admin required'); },
+      async listContextGraphs() { return { contextGraphs: [graphRow] }; }
+    }
+  });
+  const ok = await make(row).verifyProjectionGraph();
+  assert.equal(ok.ok, true);
+  assert.equal(ok.accessPolicy, 'public');
+  assert.equal(ok.curatorOnlyWrites, false);
+  const privateGraph = await make({ ...row, accessPolicy: 'private' }).verifyProjectionGraph();
+  assert.equal(privateGraph.ok, false);
+  assert.equal(privateGraph.error, 'projection_graph_not_public');
+  const missing = await make({ ...row, id: '0x2222222222222222222222222222222222222222/tracabot' }).verifyProjectionGraph();
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, 'projection_graph_not_found');
+  const curatorMismatch = await make({ ...row, curator: 'did:dkg:agent:0x2222222222222222222222222222222222222222' }).verifyProjectionGraph();
+  assert.equal(curatorMismatch.ok, false);
+  assert.equal(curatorMismatch.error, 'projection_graph_curator_mismatch');
+  const writerMismatch = await make(row, 'did:dkg:agent:0x2222222222222222222222222222222222222222').verifyProjectionGraph();
+  assert.equal(writerMismatch.ok, false);
+  assert.equal(writerMismatch.error, 'projection_writer_identity_mismatch');
+  const adminCapable = await make(row, config.graphProjectionIssuer, true).verifyProjectionGraph();
+  assert.equal(adminCapable.ok, false);
+  assert.equal(adminCapable.error, 'projection_token_is_node_operator_token');
+  const nodeToken = await new DkgClient({ ...config, dkgAuthToken: config.graphProjectionAuthToken }, {
+    projectionAdapterClient: { async getAgentIdentity() { return { ok: true, identity: { agentDid: config.graphProjectionIssuer } }; }, async listContextGraphs() { return { contextGraphs: [row] }; } }
+  }).verifyProjectionGraph();
+  assert.equal(nodeToken.error, 'projection_token_is_node_operator_token');
+});
+
+test('community evidence writes target only the configured public projection graph', async () => {
+  const calls = [];
+  const legacy = {
+    async createContextGraph() { calls.push('legacy-create'); },
+    async createKnowledgeAsset(graph) { calls.push(`legacy:${graph}`); return {}; }
+  };
+  const projection = {
+    async getAgentIdentity() { return { ok: true, identity: { agentDid: 'did:dkg:agent:0x1111111111111111111111111111111111111111' } }; },
+    async listContextGraphs() { return { contextGraphs: [{ id: '0x1111111111111111111111111111111111111111/tracabot', accessPolicy: 'public', subscribed: true, curator: 'did:dkg:agent:0x1111111111111111111111111111111111111111' }] }; },
+    async createKnowledgeAsset(graph, name, options) {
+      calls.push(`projection:${graph}`);
+      return { graph: `did:dkg:context-graph:${graph}/_shared_memory`, triplesWritten: options.quads.length };
+    }
+  };
+  const dkg = new DkgClient({
+    contextGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    dkgPseudonymKey: 'p'.repeat(32),
+    dkgWrites: true,
+    dkgPublishVerified: false,
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    graphProjectionAuthToken: 't'.repeat(32),
+    telegramTimeoutMs: 30000
+  }, { adapterClient: legacy, projectionAdapterClient: projection });
+  const event = {
+    id: 'community-evidence-claim_aaaaaaaaaaaaaaaaaaaaaaaa-r1',
+    event_type: 'community_evidence',
+    timestamp: '2026-11-15T00:00:00.000Z',
+    agentDid: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    payload: { claim_id: `claim_${'a'.repeat(24)}`, claim_revision: 1, publication_status: 'shared_memory' }
+  };
+  const result = await dkg.writeEvent(event, { graph: '0x1111111111111111111111111111111111111111/tracabot' });
+  assert.equal(result.graph, 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory');
+  assert.deepEqual(calls, ['projection:0x1111111111111111111111111111111111111111/tracabot']);
+  await assert.rejects(() => dkg.writeEvent(event, { graph: 'tracabot' }), /public projection graph/);
+});
+
+test('projection reads are scoped to the explicit public SWM target', async () => {
+  let seen = null;
+  const projection = {
+    async query(sparql, options) {
+      seen = { sparql, options };
+      return { result: { bindings: [{ s: 'https://tracabot.org/ontology#event/x' }] } };
+    }
+  };
+  const dkg = new DkgClient({
+    contextGraph: 'tracabot',
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    graphProjectionAuthToken: 't'.repeat(32),
+    dkgReads: true
+  }, { projectionAdapterClient: projection });
+  const rows = await dkg.queryProjectionBindingsStrict('SELECT * WHERE { ?s ?p ?o }');
+  assert.equal(rows.length, 1);
+  assert.equal(seen.options.contextGraphId, '0x1111111111111111111111111111111111111111/tracabot');
+  assert.equal(seen.options.view, 'shared-working-memory');
+  assert.equal(seen.options.includeSharedMemory, true);
+});
+
+test('same-graph public SWM records are upgraded to curator-attributed only by the promoted shape', async () => {
+  const config = {
+    contextGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjection: true,
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    graphProjectionAuthToken: 't'.repeat(32),
+    dkgPseudonymKey: TEST_PSEUDONYM_KEY
+  };
+  const dkg = new DkgClient(config, {});
+  dkg.verifyProjectionGraph = async () => ({ ok: true });
+  const row = {
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
+    s: 'https://tracabot.org/ontology#event/community-evidence-1',
+    eventType: 'community_evidence',
+    claimId: `claim_${'a'.repeat(24)}`,
+    claimRevision: '1',
+    claimState: 'active',
+    authorityClass: 'curator_promotion',
+    curatorIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    creator: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777'),
+    observedAction: 'report_submitted'
+  };
+  dkg.queryBindingsStrict = async () => [row];
+  dkg.queryProjectionBindingsStrict = async () => [row];
+  const result = await dkg.queryProtectionEvidence({ userId: '777' });
+  assert.equal(result.evidence.length, 1);
+  assert.equal(result.evidence[0].curatorAttributed, true);
+  assert.equal(result.evidence[0].publisherApprovalVerified, false);
+  assert.equal(result.complete, true);
+});
+
+test('projection graph reads authenticate only the configured curator and promoted shape', async () => {
+  const config = {
+    contextGraph: 'tracabot',
+    graphProjection: true,
+    graphProjectionGraph: '0x1111111111111111111111111111111111111111/tracabot',
+    graphProjectionIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    graphProjectionAuthToken: 't'.repeat(32),
+    dkgPseudonymKey: TEST_PSEUDONYM_KEY
+  };
+  const dkg = new DkgClient(config, {});
+  dkg.verifyProjectionGraph = async () => ({ ok: true });
+  dkg.queryBindingsStrict = async () => [];
+  dkg.queryProjectionBindingsStrict = async () => [{
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
+    s: 'https://tracabot.org/ontology#event/community-evidence-1',
+    eventType: 'community_evidence',
+    claimId: `claim_${'a'.repeat(24)}`,
+    claimRevision: '1',
+    claimState: 'active',
+    authorityClass: 'curator_promotion',
+    curatorIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    creator: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777'),
+    observedAction: 'report_submitted'
+  }, {
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
+    s: 'https://tracabot.org/ontology#event/community-evidence-test',
+    eventType: 'community_evidence',
+    claimId: `claim_${'b'.repeat(24)}`,
+    authorityClass: 'curator_promotion',
+    curatorIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    creator: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777'),
+    testMode: 'true'
+  }, {
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
+    s: 'https://tracabot.org/ontology#event/community-evidence-other',
+    eventType: 'community_evidence',
+    claimId: `claim_${'c'.repeat(24)}`,
+    authorityClass: 'curator_promotion',
+    curatorIssuer: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    creator: 'did:dkg:agent:0x2222222222222222222222222222222222222222',
+    targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777')
+  }, {
+    g: 'did:dkg:context-graph:0x1111111111111111111111111111111111111111/tracabot/_shared_memory',
+    s: 'https://tracabot.org/ontology#event/legacy-ban',
+    eventType: 'ban_executed',
+    creator: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    targetIdentity: pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '777'),
+    confidence: '90'
+  }];
+  const result = await dkg.queryProtectionEvidence({ userId: '777' });
+  assert.equal(result.ok, true);
+  assert.equal(result.evidence.length, 1);
+  assert.equal(result.evidence[0].issuerAuthenticated, true);
+  assert.equal(result.evidence[0].curatorAttributed, true);
+  assert.equal(result.evidence[0].authorityClass, 'curator_promotion');
+  assert.equal(result.evidence[0].publisherApprovalVerified, false);
+});
+
+test('a message stuffed with 500 domains costs one bounded DKG query per indicator kind', async () => {
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  const queries = [];
+  dkg.queryBindings = async (sparql) => {
+    queries.push(sparql);
+    return [];
+  };
+  const text = Array.from({ length: 500 }, (_, i) => `d${i}.io`).join(' ');
+  const intel = await dkg.queryRiskIndicators({ username: 'spammer', text });
+  const domainQueries = queries.filter((q) => q.includes('scamDomain'));
+  assert.equal(domainQueries.length, 1, 'domains are looked up in one VALUES query');
+  assert.ok((domainQueries[0].match(/"d\d+\.io"/g) || []).length <= 10, 'at most 10 domains per message');
+  assert.ok(intel.domains.length <= 10);
+  assert.ok(queries.length <= 6, `total DKG queries per message stay bounded (${queries.length})`);
+});
+
+test('VALUES-bound indicator results keep the matched indicator on each evidence row', async () => {
+  const dkg = new DkgClient({ contextGraph: 'tracabot' });
+  dkg.queryBindings = async (sparql) => (sparql.includes('<https://tracabot.org/ontology#wallet>') || sparql.includes('wallet> ?indicator')
+    ? [{ g: 'did:dkg:context-graph:tracabot/_verifiable_memory', s: 'https://tracabot.org/ontology#event/w1', indicator: '"0x1111111111111111111111111111111111111111"', eventType: '"fraud_finding"', confidence: '"95"', localConfidence: '"80"', chatId: '"-1001"' }]
+    : []);
+  const intel = await dkg.queryRiskIndicators({ text: 'send to 0x1111111111111111111111111111111111111111' });
+  assert.equal(intel.evidence.some((item) => item.wallet === '0x1111111111111111111111111111111111111111'), true);
+});
+
+test('a write with no graph and no operation ID is stored as unconfirmed and never treated as shared', async () => {
+  const { isPublicEvidence } = await import('../src/evidence-policy.js');
+  const dkg = new DkgClient({ contextGraph: 'tracabot', dkgPseudonymKey: 'test-key-at-least-32-bytes-long-enough', dkgPublishVerified: false });
+  const adapter = makeAdapterClient();
+  adapter.createKnowledgeAsset = async (contextGraphId, name, opts) => ({ assertionUri: `urn:local:${name}`, triplesWritten: opts.quads.length });
+  dkg.client = async () => adapter;
+  const result = await dkg.writeEvent({ id: 'no-receipt', event_type: 'fraud_finding', payload: { confidence: 95, local_confidence: 90 } });
+  assert.equal(result.graph, '');
+  assert.equal(result.ual, '');
+  assert.equal(result.share_status, 'unconfirmed');
+  assert.equal(isPublicEvidence({ event_type: 'fraud_finding', dkg: result }), false);
+
+  const withReceipt = new DkgClient({ contextGraph: 'tracabot', dkgPseudonymKey: 'test-key-at-least-32-bytes-long-enough', dkgPublishVerified: false });
+  withReceipt.client = async () => makeAdapterClient();
+  const confirmed = await withReceipt.writeEvent({ id: 'with-receipt', event_type: 'fraud_finding', payload: { confidence: 95, local_confidence: 90 } });
+  assert.equal(confirmed.share_status, 'confirmed');
+  assert.equal(isPublicEvidence({ event_type: 'fraud_finding', dkg: confirmed }), true);
+});
+
+test('eventTriples writes hashed templates and tg refs without exposing raw t.me invites, and SWM queries all ban-history indicators', async () => {
+  const adapterClient = makeAdapterClient();
+  const dkg = new DkgClient({ contextGraph: 'tracabot', dkgPublishVerified: false }, { adapterClient });
+  const tplFp = 'tpl_sha256:' + 'a'.repeat(24);
+  const { publicTelegramTargetRef } = await import('../src/campaign-detector.js');
+  const tgHash = publicTelegramTargetRef('t.me/+SecretInviteXYZ');
+
+  const written = await dkg.writeEvent({
+    id: 'ban-swm-1',
+    event_type: 'ban_executed',
+    timestamp: '2026-06-01T00:00:00.000Z',
+    chat: { id: -1001, title: 'Group' },
+    user: { id: '501', first_name: 'NovaBet VIP' },
+    payload: {
+      admin_verified: true,
+      confidence: 0,
+      claim_level: 'admin_enforcement',
+      exact_hostnames: ['evil-swm.example'],
+      telegram_targets: ['t.me/+SecretInviteXYZ'],
+      template_fingerprint: tplFp,
+      ban_context: {
+        category: 'spam',
+        severity: 'medium',
+        confidence: 60,
+        observed_message_count: 1,
+        text_message_count: 1,
+        indicators: {
+          domains: ['evil-swm.example'],
+          wallets: [],
+          patterns: ['gambling-promotion'],
+          templates: [tplFp],
+          telegram_targets: [tgHash]
+        }
+      },
+      evidence: ['native admin ban']
+    }
+  });
+  const tripleStr = JSON.stringify(written.triples);
+  assert.doesNotMatch(tripleStr, /SecretInviteXYZ|NovaBet/);
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#exactHostname') && t.object === '"evil-swm.example"'));
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#templateFingerprint') && t.object === JSON.stringify(tplFp)));
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#telegramTargetRef') && t.object === JSON.stringify(tgHash)));
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#banContextTemplate') && t.object === JSON.stringify(tplFp)));
+  assert.ok(written.triples.some((t) => t.predicate.endsWith('#banContextTelegramTarget') && t.object === JSON.stringify(tgHash)));
+
+  const aliasToken = pseudonym(TEST_PSEUDONYM_KEY, 'telegram-alias', 'novabetvip');
+  const actorToken = pseudonym(TEST_PSEUDONYM_KEY, 'telegram-user', '501');
+  const calls = [];
+  dkg.queryBindings = async (sparql, opts) => {
+    calls.push({ sparql, opts });
+    if (opts.view !== 'shared-working-memory') return [];
+    return [
+      {
+        g: 'did:dkg:context-graph:tracabot/_shared_memory/10',
+        s: 'https://tracabot.org/ontology#event/ban-swm-1',
+        indicator: JSON.stringify(aliasToken),
+        kind: 'alias_token',
+        eventType: 'ban_executed',
+        claimLevel: 'admin_enforcement',
+        confidence: '0',
+        adminVerified: 'true',
+        actorIdentity: actorToken
+      },
+      {
+        g: 'did:dkg:context-graph:tracabot/_shared_memory/10',
+        s: 'https://tracabot.org/ontology#event/ban-swm-1',
+        indicator: JSON.stringify(tplFp),
+        kind: 'template',
+        eventType: 'ban_executed',
+        claimLevel: 'admin_enforcement',
+        confidence: '0',
+        adminVerified: 'true',
+        actorIdentity: actorToken
+      },
+      {
+        g: 'did:dkg:context-graph:tracabot/_shared_memory/11',
+        s: 'https://tracabot.org/ontology#event/ban-swm-retracted',
+        indicator: JSON.stringify(aliasToken),
+        kind: 'alias_token',
+        eventType: 'ban_executed',
+        claimLevel: 'admin_enforcement',
+        claimState: 'retracted',
+        confidence: '0',
+        actorIdentity: 'hmac:v1:' + '9'.repeat(64)
+      }
+    ];
+  };
+  const queried = await dkg.queryCampaignIndicators({
+    domains: ['evil-swm.example'],
+    templates: [tplFp],
+    telegramTargets: ['t.me/+SecretInviteXYZ'],
+    aliases: ['NovaBet VIP']
+  });
+  assert.equal(queried.ok, true);
+  assert.equal(queried.campaigns.length, 1);
+  assert.equal(queried.campaigns[0].actorId, actorToken);
+  assert.deepEqual(queried.campaigns[0].matchedAliases, ['novabetvip']);
+  assert.deepEqual(queried.campaigns[0].templates, [tplFp]);
+  assert.match(calls[0].sparql, /banContextDomain|banContextTemplate|banContextTelegramTarget/);
+  assert.match(calls[0].sparql, /actorAliasToken/);
+
+  // HMAC aliasToken query inside queryCampaignModerationRoots
+  const modRoots = await dkg.queryCampaignModerationRoots({ fingerprints: ['NovaBet VIP'] });
+  assert.equal(modRoots.events.length, 0); // queryCampaignModerationRoots mock didn't return aliasToken; verify SPARQL includes HMAC aliasToken
+  assert.ok(calls.some((c) => c.sparql.includes('aliasToken')));
+
+  // SWM summary counts & fail-open behavior
+  dkg.queryBindings = async () => [
+    { g: 'did:dkg:context-graph:tracabot/_shared_memory/1', s: 'https://tracabot.org/ontology#event/b1', eventType: 'ban_executed', actorIdentity: 'hmac:v1:' + '1'.repeat(64), actorAliasToken: 'hmac:v1:' + 'a'.repeat(64) },
+    { g: 'did:dkg:context-graph:tracabot/_shared_memory/2', s: 'https://tracabot.org/ontology#event/b2', eventType: 'ban_executed', actorIdentity: 'hmac:v1:' + '2'.repeat(64), targetAliasToken: 'hmac:v1:' + 'a'.repeat(64) },
+    { g: 'did:dkg:context-graph:tracabot/_shared_memory/3', s: 'https://tracabot.org/ontology#event/u1', eventType: 'review_upheld', actorIdentity: 'hmac:v1:' + '3'.repeat(64) }
+  ];
+  const summary = await dkg.querySwmBanCampaignSummary({ maxAgeMs: 0 });
+  assert.equal(summary.ok, true);
+  assert.equal(summary.banCount, 2);
+  assert.equal(summary.upheldCount, 1);
+  assert.equal(summary.distinctBannedActors, 3);
+  assert.equal(summary.repeatedAliasClusters, 1);
 });

@@ -59,6 +59,32 @@ test('persists polling offsets and completed update claims', () => {
   assert.equal(store.claimUpdate('bot', update), 'completed');
 });
 
+test('does not persist raw Telegram update bodies, redacts old rows, and prunes stale update state', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'tracabot-')), 'events.sqlite');
+  const store = new EventStore(path);
+  const update = {
+    update_id: 11,
+    message: { chat: { id: 9001, type: 'private' }, from: { id: 5001 }, text: 'PRIVATE_UPDATE_MARKER' }
+  };
+  assert.equal(store.claimUpdate('bot', update), 'claimed');
+  const row = store.db.prepare('SELECT body FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get('bot', 11);
+  assert.equal(row.body, '{}');
+  assert.equal(JSON.stringify(store.db.prepare('SELECT * FROM telegram_updates').all()).includes('PRIVATE_UPDATE_MARKER'), false);
+
+  store.completeUpdate('bot', 11, 12);
+  assert.equal(store.pruneTelegramUpdates({ now: Date.now() + 8 * 24 * 60 * 60 * 1000 }), 1);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM telegram_updates').get().n, 0);
+
+  store.db.prepare("INSERT INTO telegram_updates (bot_key, update_id, status, attempts, body, updated_at) VALUES ('bot', 12, 'completed', 1, ?, ?)")
+    .run(JSON.stringify(update), new Date().toISOString());
+  store.db.exec('PRAGMA user_version = 2');
+  store.db.close();
+  const reopened = new EventStore(path);
+  const redacted = reopened.db.prepare('SELECT body FROM telegram_updates WHERE bot_key = ? AND update_id = 12').get('bot');
+  assert.equal(redacted.body, '{}');
+  assert.equal(reopened.db.prepare('PRAGMA user_version').get().user_version, 3);
+});
+
 test('deduplicates completed operational effects', () => {
   const store = new EventStore(join(mkdtempSync(join(tmpdir(), 'tracabot-')), 'events.sqlite'));
   assert.deepEqual(store.beginEffect('ban:1', 'ban', { userId: 1 }), { completed: false, inProgress: false });
@@ -117,7 +143,7 @@ test('migrates pre-dedupe SQLite event schema', () => {
   legacy.exec(`CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, event_type TEXT, timestamp TEXT, body TEXT NOT NULL);`);
   legacy.close();
   const store = new EventStore(path);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 3);
   assert.ok(store.db.prepare('PRAGMA table_info(events)').all().some((column) => column.name === 'dedupe_key'));
   assert.equal(store.append({ id: 'migrated', timestamp: new Date().toISOString() }, { dedupeKey: 'once' }).inserted, true);
 });
@@ -166,7 +192,7 @@ test('bounds persisted observed messages by age and per-user count', () => {
   assert.deepEqual(store.knownMessageIds('-100', '77'), Array.from({ length: 100 }, (_, index) => index + 2));
 });
 
-test('stores bounded message text for same-chat same-user pre-ban context only', () => {
+test('stores bounded message text for same-user pre-ban context across chats', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'tracabot-')), 'events.sqlite');
   const store = new EventStore(path);
   store.rememberMessage('-100', '77', 11, { text: 'first', caption: '', hasMedia: false, date: 1000 });
@@ -176,13 +202,29 @@ test('stores bounded message text for same-chat same-user pre-ban context only',
 
   const rows = store.recentMessages('-100', '77', { before: 1001, since: 900, limit: 8 });
   assert.deepEqual(rows.map((row) => row.message_id), [12, 11]);
+  assert.equal(rows[0].chat_id, '-100');
   assert.equal(rows[0].caption, 'photo caption');
   assert.equal(rows[0].has_media, true);
   assert.deepEqual(store.recentMessages('-100', '77', { before: 1000, since: 900, limit: 8 }).map((row) => row.message_id), [11]);
   assert.deepEqual(store.recentMessages('-100', '77', { before: 1001, since: 1001, limit: 8 }).map((row) => row.message_id), [12]);
 
+  const crossChat = store.recentMessagesAcrossChats('77', { before: 1001, since: 900, limit: 8 });
+  assert.deepEqual(crossChat.map((row) => row.message_id), [14, 12, 11]);
+  assert.deepEqual(crossChat.map((row) => row.chat_id), ['-200', '-100', '-100']);
+  assert.deepEqual(store.recentMessagesAcrossChats('77', { before: 1001, since: 900, limit: 8, excludeChatIds: ['-200'] }).map((row) => row.message_id), [12, 11]);
+
   const reopened = new EventStore(path);
   assert.equal(reopened.recentMessages('-100', '77', { before: 1001, since: 900, limit: 8 })[0].caption, 'photo caption');
+});
+
+test('observed-message context excludes expired rows before pruning runs', () => {
+  const store = new EventStore(join(mkdtempSync(join(tmpdir(), 'tracabot-')), 'events.sqlite'));
+  store.rememberMessage('-100', '77', 21, { text: 'expired text', date: 1000 });
+  store.rememberMessage('-100', '77', 22, { text: 'retained text', date: 1001 });
+  store.db.prepare('UPDATE observed_messages SET observed_at = ? WHERE message_id = ?')
+    .run(new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(), 21);
+  assert.deepEqual(store.recentMessages('-100', '77', { before: 1002, since: 900, limit: 8 }).map((row) => row.message_id), [22]);
+  assert.deepEqual(store.recentMessagesAcrossChats('77', { before: 1002, since: 900, limit: 8 }).map((row) => row.message_id), [22]);
 });
 
 test('activity cleanup expires cached text and old raw ban-context text without restart', () => {
@@ -215,4 +257,126 @@ test('activity cleanup expires cached text and old raw ban-context text without 
   assert.equal(event.payload.ban_context.category, 'spam');
   assert.equal(store.db.prepare('SELECT text, caption FROM observed_messages WHERE message_id = 2').get(), undefined);
   assert.equal(store.pruneBanContextText(), 0);
+});
+
+test('deadLetterUpdate marks poison-pill update dead_letter, advances offset, and prevents replay', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-dead-letter-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const update = { update_id: 94452290, message: { text: '/ban@tracethembot' } };
+    assert.equal(store.claimUpdate('bot', update), 'claimed');
+    assert.equal(store.updateAttempts('bot', 94452290), 1);
+    store.failUpdate('bot', 94452290, 'temporary error');
+    assert.equal(store.claimUpdate('bot', update), 'claimed');
+    assert.equal(store.updateAttempts('bot', 94452290), 2);
+    store.deadLetterUpdate('bot', 94452290, 94452291, 'Telegram banChatMember failed: Bad Request: user is an administrator of the chat');
+    assert.equal(store.pollingOffset('bot'), 94452291);
+    const row = store.db.prepare('SELECT status, attempts, error FROM telegram_updates WHERE bot_key = ? AND update_id = ?').get('bot', 94452290);
+    assert.equal(row.status, 'dead_letter');
+    assert.equal(row.attempts, 2);
+    assert.match(row.error, /Bad Request/);
+    assert.equal(store.claimUpdate('bot', update), 'completed');
+  } finally {
+    store.close();
+  }
+});
+
+test('stats(days) excludes events older than the cutoff from every count', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-stats-cutoff-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const days = 7;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const inside = (offsetDays) => new Date(now - offsetDays * dayMs).toISOString();
+    const outside = (offsetDays) => new Date(now - offsetDays * dayMs).toISOString();
+
+    const seeded = [
+      // In-window: giveaway x2 (one high confidence), impersonation x1 (high confidence),
+      // ban_executed/impersonation (high confidence), and a high-confidence risk_check with no scam_type.
+      { id: 'in-1', event_type: 'scam_detection', timestamp: inside(1), payload: { scam_type: 'giveaway', confidence: 95 } },
+      { id: 'in-2', event_type: 'scam_detection', timestamp: inside(2), payload: { scam_type: 'giveaway', confidence: 84 } },
+      { id: 'in-3', event_type: 'scam_detection', timestamp: inside(3), payload: { scam_type: 'impersonation', confidence: 90 } },
+      { id: 'in-4', event_type: 'ban_executed', timestamp: inside(4), payload: { scam_type: 'impersonation', confidence: 99 } },
+      { id: 'in-5', event_type: 'risk_check', timestamp: inside(5), payload: { confidence: 100 } },
+      // Older than the cutoff: must not contribute to any count.
+      { id: 'out-1', event_type: 'scam_detection', timestamp: outside(days + 2), payload: { scam_type: 'giveaway', confidence: 100 } },
+      { id: 'out-2', event_type: 'ban_executed', timestamp: outside(days + 3), payload: { scam_type: 'impersonation', confidence: 100 } },
+      { id: 'out-3', event_type: 'risk_check', timestamp: outside(days + 5), payload: { confidence: 100 } }
+    ];
+    for (const event of seeded) store.append(event);
+
+    const stats = store.stats(days);
+    assert.equal(stats.total, 5);
+    // byType falls back to event_type when payload.scam_type is absent, so the
+    // in-window risk_check event counts as risk_check, not unknown.
+    assert.deepEqual(stats.byType, { giveaway: 2, impersonation: 2, risk_check: 1 });
+    assert.deepEqual(stats.byEventType, { scam_detection: 3, ban_executed: 1, risk_check: 1 });
+    // High confidence requires payload.confidence >= 85 (store.stats predicate).
+    assert.equal(stats.highConfidence, 4);
+
+    // A wider window admits the older events, proving the exclusions above are cutoff-bounded.
+    const wider = store.stats(days + 7);
+    assert.equal(wider.total, 8);
+    assert.deepEqual(wider.byType, { giveaway: 3, impersonation: 3, risk_check: 2 });
+    assert.deepEqual(wider.byEventType, { scam_detection: 4, ban_executed: 2, risk_check: 2 });
+    assert.equal(wider.highConfidence, 7);
+  } finally {
+    store.close();
+  }
+});
+
+test('eventsByTypes matches byTypes with order asc, filters since/limit, and dedupes repeated type names', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-events-by-types-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const seeded = [
+      { id: 'a-1', event_type: 'a', timestamp: '2026-02-01T00:00:00.000Z', payload: {} },
+      { id: 'b-1', event_type: 'b', timestamp: '2026-02-02T00:00:00.000Z', payload: {} },
+      { id: 'c-1', event_type: 'c', timestamp: '2026-02-03T00:00:00.000Z', payload: {} },
+      { id: 'a-2', event_type: 'a', timestamp: '2026-02-04T00:00:00.000Z', payload: {} },
+      { id: 'b-2', event_type: 'b', timestamp: '2026-02-05T00:00:00.000Z', payload: {} }
+    ];
+    for (const event of seeded) store.append(event);
+
+    const expectAsc = (...ids) => ids.map((id) => seeded.find((event) => event.id === id));
+
+    // Parity with byTypes without options.
+    assert.deepEqual(store.eventsByTypes(['a', 'b']), store.byTypes(['a', 'b'], { order: 'asc' }));
+    assert.deepEqual(store.eventsByTypes(['a', 'b']).map((event) => event.id), ['a-1', 'b-1', 'a-2', 'b-2']);
+    assert.deepEqual(store.eventsByTypes(['a', 'b']), expectAsc('a-1', 'b-1', 'a-2', 'b-2'));
+
+    // Parity with options: since filter.
+    const since = '2026-02-02T00:00:00.000Z';
+    assert.deepEqual(
+      store.eventsByTypes(['a', 'b', 'c'], { since }),
+      store.byTypes(['a', 'b', 'c'], { since, order: 'asc' })
+    );
+    assert.deepEqual(store.eventsByTypes(['a', 'b', 'c'], { since }).map((event) => event.id), ['b-1', 'c-1', 'a-2', 'b-2']);
+
+    // Parity with options: limit.
+    assert.deepEqual(
+      store.eventsByTypes(['a', 'b'], { limit: 2 }),
+      store.byTypes(['a', 'b'], { limit: 2, order: 'asc' })
+    );
+    assert.deepEqual(store.eventsByTypes(['a', 'b'], { limit: 2 }).map((event) => event.id), ['a-1', 'b-1']);
+
+    // Repeated type names dedupe to a single IN-clause entry; identical to the deduped call
+    // and free of duplicated events.
+    const repeated = store.eventsByTypes(['a', 'a', 'b']);
+    const deduped = store.eventsByTypes(['a', 'b']);
+    assert.deepEqual(repeated, deduped);
+    assert.deepEqual(repeated.map((event) => event.id), ['a-1', 'b-1', 'a-2', 'b-2']);
+    assert.equal(new Set(repeated.map((event) => event.id)).size, repeated.length);
+    assert.deepEqual(
+      store.eventsByTypes(['a', 'a', 'b'], { since, limit: 3 }),
+      store.eventsByTypes(['a', 'b'], { since, limit: 3 })
+    );
+    assert.deepEqual(
+      store.eventsByTypes(['a', 'a', 'b'], { since, limit: 3 }),
+      store.byTypes(['a', 'b'], { since, limit: 3, order: 'asc' })
+    );
+  } finally {
+    store.close();
+  }
 });

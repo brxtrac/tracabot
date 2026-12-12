@@ -25,6 +25,16 @@ test('loadConfig defaults to public tracabot graph and disables VM publish', () 
   assert.equal(config.legacyStorePath, './data/tracabot-events.jsonl');
 });
 
+test('loadConfig bounds native ban context capture defaults', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.banContextMaxMessages, 20);
+  assert.equal(defaults.banContextMaxAgeMinutes, 1440);
+  assert.equal(loadConfig({ TRACABOT_BAN_CONTEXT_MAX_MESSAGES: '50' }).banContextMaxMessages, 50);
+  assert.equal(loadConfig({ TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES: '10080' }).banContextMaxAgeMinutes, 10080);
+  assert.throws(() => loadConfig({ TRACABOT_BAN_CONTEXT_MAX_MESSAGES: '51' }), /TRACABOT_BAN_CONTEXT_MAX_MESSAGES/);
+  assert.throws(() => loadConfig({ TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES: '10081' }), /TRACABOT_BAN_CONTEXT_MAX_AGE_MINUTES/);
+});
+
 test('loadConfig supports explicit SQLite and legacy migration paths', () => {
   const config = loadConfig({ TRACABOT_DB_PATH: '/tmp/tracabot.sqlite', TRACABOT_LEGACY_STORE_PATH: '/tmp/tracabot.jsonl' });
   assert.equal(config.databasePath, '/tmp/tracabot.sqlite');
@@ -50,10 +60,15 @@ test('loadConfig parses community scope settings', () => {
   assert.equal(config.policyId, 'strict-v1');
 });
 
-test('loadConfig parses bot owner ids for global trust roots', () => {
-  const config = loadConfig({ TRACABOT_BOT_OWNER_IDS: '1234,@brx' });
+test('loadConfig grants owner/admin authority to numeric IDs only', () => {
+  const config = loadConfig({ TRACABOT_BOT_OWNER_IDS: '1234,@brx', TRACABOT_ADMINS: '42,@alice' });
   assert.equal(config.botOwnerIds.has('1234'), true);
-  assert.equal(config.botOwnerIds.has('brx'), true);
+  assert.equal(config.botOwnerIds.has('brx'), false);
+  assert.equal(config.adminIds.has('42'), true);
+  assert.equal(config.adminIds.has('alice'), false);
+  // Usernames survive only as protected names for impersonation detection.
+  assert.equal(config.adminUsernames.has('alice'), true);
+  assert.equal(config.adminUsernames.has('brx'), true);
 });
 
 test('loadConfig exposes optional Telegram bot username', () => {
@@ -308,9 +323,9 @@ test('loadConfig parses creator-curator and appeal limits', () => {
     TRACABOT_CREATOR_CURATOR_READ_TOKEN: 'creator-read-token-123456'
   };
   assert.throws(() => loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'http://creator.example' }), /HTTPS outside exact loopback/);
-  assert.throws(() => loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'https://user:pass@creator.example' }), /credentials/);
+  assert.throws(() => loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'https://[REDACTED_USER]:[REDACTED_PASS]@creator.example' }), /credentials/);
   assert.throws(() => loadConfig({ TRACABOT_CREATOR_SUBMIT_URL: 'http://creator.example/api' }), /HTTPS outside exact loopback/);
-  assert.throws(() => loadConfig({ TRACABOT_CREATOR_SUBMIT_URL: 'https://user:pass@creator.example/api' }), /credentials/);
+  assert.throws(() => loadConfig({ TRACABOT_CREATOR_SUBMIT_URL: 'https://[REDACTED_USER]:[REDACTED_PASS]@creator.example/api' }), /credentials/);
   assert.equal(loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'http://127.0.0.1:8787' }).creatorCuratorUrl, 'http://127.0.0.1:8787');
   assert.equal(loadConfig({ ...secureOptions, TRACABOT_CREATOR_CURATOR_URL: 'http://[::1]:8787' }).creatorCuratorUrl, 'http://[::1]:8787');
   assert.equal(loadConfig({ TRACABOT_CREATOR_SUBMIT_URL: 'http://127.0.0.1:8787/api/public/evidence' }).creatorSubmitUrl, 'http://127.0.0.1:8787/api/public/evidence');
@@ -337,4 +352,133 @@ test('loadConfig parses pending review notification policy', () => {
   assert.throws(() => loadConfig({ TRACABOT_PENDING_REVIEW_NOTIFICATIONS: 'maybe' }), /Invalid boolean/);
   assert.throws(() => loadConfig({ TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS: '0' }), /TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS/);
   assert.throws(() => loadConfig({ TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS: '169' }), /TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS/);
+});
+
+test('loadConfig defaults graph projection off and requires explicit chat consent values', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.graphProjection, false);
+  assert.equal(defaults.graphProjectionBatch, 5);
+  assert.equal(defaults.graphProjectionGraph, '');
+  assert.equal(defaults.graphProjectionIssuer, '');
+  assert.equal(defaults.graphProjectionAuthToken, '');
+  assert.deepEqual(defaults.shareConsentChats, []);
+  assert.deepEqual(defaults.hostedGroupAllowlist, []);
+  assert.throws(() => loadConfig({ TRACABOT_GRAPH_PROJECTION: 'true' }), /TRACABOT_GRAPH_PROJECTION_GRAPH/);
+  const configured = loadConfig({
+    TRACABOT_GRAPH_PROJECTION: 'true',
+    TRACABOT_GRAPH_PROJECTION_BATCH: '8',
+    TRACABOT_GRAPH_PROJECTION_GRAPH: '0x1111111111111111111111111111111111111111/tracabot',
+    TRACABOT_GRAPH_PROJECTION_ISSUER: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN: 't'.repeat(32),
+    TRACABOT_SHARE_CONSENT_CHATS: '-100123, -100456',
+    TRACABOT_HOSTED_GROUP_ALLOWLIST: '-100789'
+  });
+  assert.equal(configured.graphProjection, true);
+  assert.equal(configured.graphProjectionBatch, 8);
+  assert.equal(configured.graphProjectionGraph, '0x1111111111111111111111111111111111111111/tracabot');
+  assert.equal(configured.graphProjectionIssuer, 'did:dkg:agent:0x1111111111111111111111111111111111111111');
+  assert.deepEqual(configured.shareConsentChats, ['-100123', '-100456']);
+  assert.deepEqual(configured.hostedGroupAllowlist, ['-100789']);
+  assert.throws(() => loadConfig({ TRACABOT_GRAPH_PROJECTION_BATCH: '0' }), /TRACABOT_GRAPH_PROJECTION_BATCH/);
+  assert.throws(() => loadConfig({ TRACABOT_SHARE_CONSENT_CHATS: '-100123, not-a-chat' }), /TRACABOT_SHARE_CONSENT_CHATS/);
+  assert.equal(loadConfig({
+    TRACABOT_CONTEXT_GRAPH: '0x1111111111111111111111111111111111111111/tracabot',
+    TRACABOT_GRAPH_PROJECTION_GRAPH: '0x1111111111111111111111111111111111111111/tracabot'
+  }).graphProjectionGraph, '0x1111111111111111111111111111111111111111/tracabot');
+  assert.throws(() => loadConfig({ TRACABOT_GRAPH_PROJECTION_ISSUER: 'did:dkg:agent:nope' }), /TRACABOT_GRAPH_PROJECTION_ISSUER/);
+  assert.throws(() => loadConfig({ TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN: 'short' }), /TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN/);
+  assert.throws(() => loadConfig({
+    TRACABOT_GRAPH_PROJECTION: 'true',
+    TRACABOT_GRAPH_PROJECTION_GRAPH: '0x1111111111111111111111111111111111111111/tracabot',
+    TRACABOT_GRAPH_PROJECTION_ISSUER: 'did:dkg:agent:0x1111111111111111111111111111111111111111',
+    TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN: 'n'.repeat(32),
+    DKG_AUTH_TOKEN: 'n'.repeat(32)
+  }), /node-operator token/);
+});
+
+test('public campaign read limit and cache window are configurable and bounded', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.publicReadRateLimitPerHour, 600);
+  assert.equal(defaults.publicCampaignCacheMs, 30000);
+  const custom = loadConfig({ TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR: '60', TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS: '60000' });
+  assert.equal(custom.publicReadRateLimitPerHour, 60);
+  assert.equal(custom.publicCampaignCacheMs, 60000);
+  assert.throws(() => loadConfig({ TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR: '0.5' }), /TRACABOT_PUBLIC_READ_RATE_LIMIT_PER_HOUR/);
+  assert.throws(() => loadConfig({ TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS: '10' }), /TRACABOT_PUBLIC_CAMPAIGN_CACHE_MS/);
+});
+
+test('loadConfig defaults autonomous campaign enforcement off and parses valid overrides', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.autonomousCampaignAutoBan, false);
+  assert.deepEqual(defaults.autonomousAutoBanChats, []);
+  assert.equal(defaults.autonomousAutoDelete, true);
+  assert.equal(defaults.campaignMinWaveActors, 2);
+  assert.equal(defaults.campaignWaveWindowHours, 24);
+  assert.equal(defaults.campaignAutoBanMinConfidence, 85);
+  assert.deepEqual(defaults.campaignSafeDomains, []);
+
+  const configured = loadConfig({
+    TRACABOT_AUTONOMOUS_CAMPAIGN_AUTO_BAN: 'true',
+    TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS: '-100111, -100222',
+    TRACABOT_AUTONOMOUS_AUTO_DELETE: 'false',
+    TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS: '3',
+    TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS: '48',
+    TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE: '90',
+    TRACABOT_CAMPAIGN_SAFE_DOMAINS: 'safe.example, another.example'
+  });
+  assert.equal(configured.autonomousCampaignAutoBan, true);
+  assert.deepEqual(configured.autonomousAutoBanChats, ['-100111', '-100222']);
+  assert.equal(configured.autonomousAutoDelete, false);
+  assert.equal(configured.campaignMinWaveActors, 3);
+  assert.equal(configured.campaignWaveWindowHours, 48);
+  assert.equal(configured.campaignAutoBanMinConfidence, 90);
+  assert.deepEqual(configured.campaignSafeDomains, ['safe.example', 'another.example']);
+
+  assert.throws(() => loadConfig({ TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS: 'bad-chat-id' }), /TRACABOT_AUTONOMOUS_AUTO_BAN_CHATS/);
+  assert.throws(() => loadConfig({ TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS: '1' }), /TRACABOT_CAMPAIGN_MIN_WAVE_ACTORS/);
+  assert.throws(() => loadConfig({ TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS: '0' }), /TRACABOT_CAMPAIGN_WAVE_WINDOW_HOURS/);
+  assert.throws(() => loadConfig({ TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE: '65' }), /TRACABOT_CAMPAIGN_AUTO_BAN_MIN_CONFIDENCE/);
+});
+
+test('loadConfig parses LLM reasoning and scam-reasoning controls', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.llmReasoningEffort, '');
+  assert.equal(defaults.llmScamReasoning, false);
+  assert.equal(defaults.llmScamReasoningMinConfidence, 85);
+  assert.equal(defaults.llmScamReasoningRateLimitPerMin, 10);
+
+  const configured = loadConfig({
+    TRACABOT_LLM_REASONING_EFFORT: ' High ',
+    TRACABOT_LLM_SCAM_REASONING: 'true',
+    TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE: '90',
+    TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN: '25'
+  });
+  assert.equal(configured.llmReasoningEffort, 'high');
+  assert.equal(configured.llmScamReasoning, true);
+  assert.equal(configured.llmScamReasoningMinConfidence, 90);
+  assert.equal(configured.llmScamReasoningRateLimitPerMin, 25);
+
+  assert.equal(loadConfig({ TRACABOT_LLM_REASONING_EFFORT: 'low' }).llmReasoningEffort, 'low');
+  assert.equal(loadConfig({ TRACABOT_LLM_REASONING_EFFORT: 'medium' }).llmReasoningEffort, 'medium');
+  assert.throws(() => loadConfig({ TRACABOT_LLM_REASONING_EFFORT: 'extreme' }), /TRACABOT_LLM_REASONING_EFFORT must be low, medium, or high/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING: 'maybe' }), /Invalid boolean/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE: '69' }), /TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE must be a number from 70 to 100/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE: '101' }), /TRACABOT_LLM_SCAM_REASONING_MIN_CONFIDENCE must be a number from 70 to 100/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN: '0' }), /TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN must be an integer from 1 to 60/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN: '61' }), /TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN must be an integer from 1 to 60/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN: '2.5' }), /TRACABOT_LLM_SCAM_REASONING_RATE_LIMIT_PER_MIN must be an integer from 1 to 60/);
+});
+
+test('loadConfig accepts TRACABOT_LLM_MAX_TOKENS up to 4096 and validates bounds', () => {
+  assert.equal(loadConfig({}).llmMaxTokens, 220);
+  assert.equal(loadConfig({ TRACABOT_LLM_MAX_TOKENS: '4096' }).llmMaxTokens, 4096);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_MAX_TOKENS: '31' }), /TRACABOT_LLM_MAX_TOKENS must be a number from 32 to 4096/);
+  assert.throws(() => loadConfig({ TRACABOT_LLM_MAX_TOKENS: '4097' }), /TRACABOT_LLM_MAX_TOKENS must be a number from 32 to 4096/);
+});
+
+test('loadConfig falls back to OPENCODE_GO_API_KEY for OpenCode providers', () => {
+  assert.equal(loadConfig({ TRACABOT_LLM_PROVIDER: 'opencode-go', OPENCODE_GO_API_KEY: 'oc-key' }).llmApiKey, 'oc-key');
+  assert.equal(loadConfig({ TRACABOT_LLM_PROVIDER: 'opencode', OPENCODE_GO_API_KEY: 'oc-key' }).llmApiKey, 'oc-key');
+  assert.equal(loadConfig({ TRACABOT_LLM_PROVIDER: 'http', OPENCODE_GO_API_KEY: 'oc-key' }).llmApiKey, '');
+  assert.equal(loadConfig({ TRACABOT_LLM_PROVIDER: 'opencode-go', TRACABOT_LLM_API_KEY: 'explicit', OPENCODE_GO_API_KEY: 'oc-key' }).llmApiKey, 'explicit');
 });

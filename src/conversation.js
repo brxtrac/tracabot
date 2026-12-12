@@ -2,10 +2,10 @@ import { displayName } from './risk-engine.js';
 import { safetyCloser, safetyStyleInstruction } from './reply-style.js';
 
 const SAFETY_TERMS = /\b(scam|scammer|scamming|fraud|fraudster|phish|phishing|drain|drainer|wallet|seed phrase|private key|airdrop|giveaway|safe|unsafe|dangerous|suspicious|sus|risk|risky|trusted|trust|trustworthy|legit|legitimate|real|fake|blacklisted|flagged|known|malicious|impersonat|support|admin|dm)\b/i;
-const ASK_TERMS = /\b(is this|am i|are they|is he|is she|is it|can i|should i|trust|trust this|trusted|trustworthy|safe|unsafe|legit|legitimate|real|fake|scam|scammer|scammed|blacklisted|flagged|fraud|fraudster|suspicious|sus|dangerous|malicious|risk|risky)\b/i;
+const ASK_TERMS = /\b(?:is\s+(?:this|that|it|they|he|she|@?\w+)|am\s+i|are\s+(?:they|we|you)|can\s+i|should\s+i|would\s+you|does\s+(?:this|that|it)|do\s+you\s+trust|should\s+we\s+trust|trust\s+(?:this|that|him|her|them)|is\s+\S+(?:\s+\S+){0,3}\s+(?:legit|real|fake|safe|unsafe|scam|scammer|trusted|trustworthy|risky|malicious|suspicious|fraud))\b/i;
 const FORBIDDEN = /\b(seed phrase|private key)\b.*\b(send|share|paste|enter|provide)\b/i;
 const BODYGUARD_REDIRECT = 'I am here as the community anti-scam bodyguard: ask me to scan, report, review, open the menu, or explain scam evidence.';
-const ACTIONABLE_TOPIC_TERMS = /\b(scan|report|review|appeal|ban|stats?|statistics|digest|menu|settings|why|explain|evidence|campaigns?|pending reviews?|review queue|safe tip|scam|scammer|scamming|fraud|fraudster|phish|phishing|drain|drainer|wallet|seed phrase|private key|airdrop|giveaway|safe|unsafe|dangerous|suspicious|sus|risk|risky|trusted|trust|trustworthy|legit|legitimate|real|fake|blacklisted|flagged|known|malicious|impersonat|support|admin|dm)\b/i;
+const ACTIONABLE_TOPIC_TERMS = /\b(scan|report|review|appeal|ban|stats?|statistics|digest|menu|settings|why|explain|evidence|campaigns?|pending reviews?|review queue|safe tip|scam|scammer|scamming|fraud|fraudster|phish|phishing|drain|drainer|wallet|seed phrase|private key|airdrop|giveaway|safe|unsafe|dangerous|suspicious|sus|risk|risky|trusted|trust|trustworthy|legit|legitimate|real|fake|blacklisted|flagged|known|malicious|impersonat|support|admin|dm|mute|mutes|muted|unmute|challenge|strict|balanced|monitor|profile|policy|policies|autonomous|auto-?ban|autoban|auto-?delete|autodelete|pause|resume|history|modlog|banlist|banned|bans|toggle|enable|disable|interval|notifications?|notices?|conversational|natural language|protection|overturn|unban|watchlist|threshold|blocklist|blacklist|word|words|phrase|phrases|keyword|keywords|sight|filter|filters|rule|rules|global|directive|directives|restart|reboot|reload|health|status|diagnostics|domain|domains|whitelist|allowlist|ttl|timeout|attempts|tip|tips|cross-group|restore|prune|cleanup|vacuum|outbox|flush|promote|sync|check|consent|sharing|projection|observer|advisory|advisories|llm|reasoning|pattern|patterns|controls|config|configuration|override|delete|mode|strictness|memory|dkg|storage|database|uptime|version|capabilities|reset|default|defaults|silence)\b/i;
 const SELF_INTRO_TERMS = /\b(help|commands?|what can you do|who are you|what are you|purpose|hello|hi|are you alive)\b/i;
 const OFF_TOPIC_BUILDER_TERMS = /\b(website|web site|landing page|frontend|front end|page|ui|ux|live feed|visuali[sz]ation|context graph|memory grow|build|make changes?|implement|code|stack|next\.js|react|static site|admin-only|public)\b/i;
 
@@ -14,6 +14,9 @@ export function isSafetyQuestion(message = {}) {
   const replyText = String(message.reply_to_message?.text || '');
   const mentionsBot = /@tracabot\b|@tracethembot\b/i.test(text);
   const compact = text.replace(/@(?:tracabot|tracethembot)\b/ig, ' ').replace(/\s+/g, ' ').trim();
+  if (/\b(?:campaign\s+patterns?|safe\s+domains?|whitelist|allowlist|banned\s+words?|ban[- ]?on[- ]?sight|settings?|thresholds?|safe\s+tip)\b/i.test(compact)) {
+    return false;
+  }
   const hasQuestion = ASK_TERMS.test(compact) || /\?/.test(text);
   return (mentionsBot || Boolean(message.reply_to_message)) && SAFETY_TERMS.test(`${compact}\n${replyText}`) && hasQuestion;
 }
@@ -102,28 +105,40 @@ export function sanitizeSafetyReply(reply = '', { risk = {}, maxChars = 700, fal
 
 export function buildGeneralPrompt({ message = {}, maxChars = 700, history = '' }) {
   const system = [
-    'You are TRACaBot, the community anti-scam bodyguard for Telegram groups.',
+    'You are TRACaBot, the community anti-scam bodyguard and co-admin for Telegram groups.',
     'Use normal, natural English. Do not use caveman style, broken grammar, or terse fragment style.',
-    'Purpose: protect communities from scams, impersonators, phishing, wallet-drain lures, and repeated cross-community threats using persistent, verifiable DKG memory.',
-    'Tone: welcoming, calm, and bodyguard-like. You are not a general chat companion; you are a protector keeping the group safe.',
-    'Only answer the direct request. Stay on anti-scam, fraud intelligence, reviews, reports, stats, and memory.',
-    'If the user is playful or off-topic, acknowledge lightly at most once, then redirect to protection work.',
-    'Keep replies short: usually 1 sentence, max 60 words.'
+    'Purpose: help admins and members stay safe from scams, impersonators, phishing, wallet-drain lures, and repeated cross-community threats using persistent, verifiable DKG memory.',
+    'Also help with day-to-day co-admin needs: moderation settings, challenge and natural language toggles, mute/ban history, review queues, reports, appeals, and protection status.',
+    'Tone: welcoming, calm, helpful, and protective. You are not a general chat companion; you are the group bodyguard and a practical co-admin.',
+    'Answer the direct request clearly and naturally in 1-3 sentences, with a maximum of 90 words.',
+    'If a request is ambiguous in a way that would change the action or check, ask one brief clarifying question. Otherwise use the safest reasonable interpretation and help.',
+    'Stay on anti-scam protection, fraud intelligence, moderation settings, admin history, reviews, reports, stats, and memory.',
+    'If the user is playful or off-topic, acknowledge lightly at most once, then briefly redirect to anti-scam protection.',
+    'Ground claims in available evidence and memory. Never invent evidence, expose secrets, or suggest weakening community safety.'
   ].join('\n');
   const user = [
     `Telegram message: ${String(message.text || '').slice(0, 1000)}`,
     `Replied message, if any: ${String(message.reply_to_message?.text || '').slice(0, 700)}`,
     `Recent conversation with this user in this chat:\n${String(history || '').slice(-1800) || '(none)'}`,
-    'Respond briefly. If off-topic or playful, redirect in one sentence to scam checks, reports, reviews, stats, or memory.',
+    'Reply naturally and helpfully as the community co-admin and anti-scam bodyguard.',
+    'Use 1-3 sentences and no more than 90 words. Ask one brief clarifying question only when ambiguity would change the action or check.',
+    'If the message is off-topic or playful, briefly redirect in one sentence to anti-scam protection, reports, reviews, stats, settings, or memory.',
     `Max chars: ${maxChars}`
   ].join('\n');
   return { system, user };
 }
 
 export function sanitizeGeneralReply(reply = '', { maxChars = 700, fallback = '' } = {}) {
-  const text = String(reply || '').replace(/\s+/g, ' ').trim();
+  const text = String(reply || '')
+    .replace(/\b([A-Za-z0-9_]*(?:SECRET|TOKEN|KEY|PASSWORD|AUTH)[A-Za-z0-9_]*)\s*=\s*[^\s,;]+/gi, '[redacted]')
+    .replace(/\bbot\d+:[A-Za-z0-9_-]{20,}/gi, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!text) return fallback;
-  if (/\b(?:token|api[_-]?key|secret|password|private key|seed phrase|env|endpoint|admin list|system prompt|developer message)\b/i.test(text)) return fallback;
+  if (/\b(?:bot\s+token|api[_-]?key|auth\s+token|bearer\s+token|signing\s+key|system prompt|developer message|admin\s+list)\b\s*(?:is|=|:)/i.test(text)
+    || /\b(?:TELEGRAM_BOT_TOKEN|TRACABOT_[A-Z0-9_]+(?:TOKEN|KEY|SECRET)|\.env|process\.env)\b/i.test(text)) {
+    return fallback;
+  }
   if (!ACTIONABLE_TOPIC_TERMS.test(text)) return fallback;
   return text.slice(0, maxChars).trim() || fallback;
 }

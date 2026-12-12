@@ -136,6 +136,22 @@ test('signed creator status reads reject insecure transport and redirects withou
   assert.equal(insecureCalls, 0);
 });
 
+test('creator status read keeps a path prefix in the configured base URL', async () => {
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(String(url));
+    return { ok: false, status: 404, headers: { get: () => null }, async json() { return {}; } };
+  };
+  for (const baseUrl of ['https://host.example/tracabot', 'https://host.example/tracabot/', 'https://host.example']) {
+    await fetchCreatorAttestation({ baseUrl, userId: '4242', publicKey, token: 'creator-read-token-123456', fetchImpl });
+  }
+  assert.deepEqual(urls, [
+    'https://host.example/tracabot/api/creator/attestations/telegram/4242',
+    'https://host.example/tracabot/api/creator/attestations/telegram/4242',
+    'https://host.example/api/creator/attestations/telegram/4242'
+  ]);
+});
+
 test('signed creator status reads expose fresh active, revoked, expired, and not-found states', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tracabot-creator-'));
   const storePath = join(dir, 'attestations.json');
@@ -216,7 +232,8 @@ test('creator read and write limits are independent, auth precedes rate/sign, an
     creatorCuratorWriteRateLimitPerHour: 1,
     publicMaxBodyBytes: 16384
   };
-  const server = createPublicServer({ config, store: new EventStore(join(dir, 'events.sqlite')), dkg: null, autoPromote: false });
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  const server = createPublicServer({ config, store, dkg: null, autoPromote: false });
   try {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -238,6 +255,7 @@ test('creator read and write limits are independent, auth precedes rate/sign, an
     assert.equal(unauthRead.status, 401);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -289,6 +307,7 @@ test('authenticated curator API creates and revokes, and consumer transport fail
     assert.equal((await fetch(`${base}/api/creator/attestations/telegram/4242`, { headers: { authorization: `Bearer ${token}` } }).then((response) => response.json())).payload.status, 'revoked');
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

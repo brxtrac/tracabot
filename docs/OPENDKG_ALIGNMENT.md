@@ -3,12 +3,17 @@
 Status: **published as a new independent project repository** at
 `OpenDKG/tracabot` on 2026-11-07. The original repository and history remain at
 `brxtrac/tracabot`. Nothing in this document transfers ownership, creates a
-shared graph, commits funds, or changes TRACaBot's license or operating
-authority. Broader governance, funding, and shared-graph decisions remain open.
+shared graph, commits funds, or changes TRACaBot's operating authority. The
+current source is licensed under GPL-3.0-or-later following the owner's
+approval; prior MIT releases and contributions remain recorded in
+[`NOTICE`](../NOTICE). The repository remains private, and the license change
+does not by itself authorize public source release. Broader governance,
+funding, and shared-graph decisions remain open.
 
 ## Current position
 
-TRACaBot is an independent, MIT-licensed project. Its original repository
+TRACaBot is an independent project currently licensed under GPL-3.0-or-later.
+Its original repository
 remains at `brxtrac/tracabot`; the reviewed merged history is published as a
 new repository at `OpenDKG/tracabot`. The OpenDKG umbrella is a collaboration
 layer for independent projects, not a merger of source repositories. This
@@ -28,10 +33,11 @@ decision.
 
 - **Authorization basis:** `@brxtrac`, an OpenDKG founder and organization
   administrator, supplied the integration instruction to add this existing
-  project as a new OpenDKG repository while retaining its MIT license. The
-  authorization is limited to this existing MIT project and its history. It is
-  not a claim of unanimous founder approval, a new legal agreement, or authority
-  to relicense third-party material.
+  project as a new OpenDKG repository; at publication the project retained its
+  then-current MIT license. The owner has approved GPL-3.0-or-later for the
+  current source. The authorization is limited to this project and its history.
+  It is not a claim of unanimous founder approval, a new legal agreement, or
+  authority to relicense third-party material.
 - **New repository, not a transfer:** [`brxtrac/tracabot`](https://github.com/brxtrac/tracabot)
   remains in place. `OpenDKG/tracabot` is a new repository containing the
   reviewed source history. No ownership of the original repository, copyright,
@@ -42,23 +48,28 @@ decision.
   `main` at `30cad6a6bcc262ef89eac608cbd3631318a642ff`. The exact final reviewed
   source commit is recorded in the SHA-bound review artifact rather than this
   file, avoiding a self-reference.
-- **License unchanged:** `LICENSE` is byte-for-byte unchanged: MIT License,
-  Copyright (c) 2026 brxtrac. SHA-256
+- **Licensing history:** at publication (2026-11-07), `LICENSE` was
+  byte-for-byte unchanged from MIT License, Copyright (c) 2026 brxtrac. SHA-256
   `458be8733c589d10fec02112413bf16076fdfeae7832b39f22889d1b6ed13710`;
-  git blob `a41c85445cf78336b5f583e20f343185be3badfc`.
-- **Repository-specific exception:** MIT is retained as a written exception to
-  the OpenDKG Apache-2.0 default under OpenDKG Governance v1.0 section 3 at
-  revision `859140d285c04f4babb9c526d9e9e37e5a60fe4c`. This record does not change
-  the OpenDKG default license, does not relicense existing contributions, and
-  does not claim that the two-of-three rule for changing accepted license
-  defaults was applied. Section 3 explicitly permits a repository-specific
-  written exception and requires disclosure before accepting contributions plus
-  contributor approval for that repository's license; this record and
-  `CONTRIBUTING.md` provide that disclosure, and incoming contributions are
-  accepted under MIT.
-- **Contributions:** see [`CONTRIBUTING.md`](./CONTRIBUTING.md). OpenDKG's
+  git blob `a41c85445cf78336b5f583e20f343185be3badfc`. The owner has since
+  approved GPL-3.0-or-later for the current source. `LICENSE` now carries the
+  unmodified GNU GPL v3 text, and [`NOTICE`](../NOTICE) records the copyright,
+  the GPL grant, the MIT permission notice for prior releases and contributions,
+  and the treatment of third-party material.
+- **Repository-specific exception:** GPL-3.0-or-later is retained as a written
+  exception to the OpenDKG Apache-2.0 default under OpenDKG Governance v1.0
+  section 3 at revision `859140d285c04f4babb9c526d9e9e37e5a60fe4c`. This record
+  does not change the OpenDKG default license, does not relicense third-party
+  material, and does not claim that the two-of-three rule for changing accepted
+  license defaults was applied. Section 3 explicitly permits a
+  repository-specific written exception and requires disclosure before accepting
+  contributions plus contributor approval for that repository's license; this
+  record and `CONTRIBUTING.md` provide that disclosure, and incoming
+  contributions are accepted under GPL-3.0-or-later.
+- **Contributions:** see [`CONTRIBUTING.md`](../CONTRIBUTING.md). OpenDKG's
   existing Contributor Agreement and DCO requirements still apply where the
-  organization requires them; this repository's MIT terms do not replace them.
+  organization requires them; this repository's GPL-3.0-or-later terms do not
+  replace them.
 
 No private contacts, funding addresses, or claims of founder unanimity are
 recorded here.
@@ -139,9 +150,14 @@ Creating one requires a separate human decision and a security/privacy review.
 
 Repository baseline:
 
-- [x] MIT `LICENSE` retained; no license change proposed.
-- [x] Repository-specific MIT exception recorded publicly with source basis and
-  license digest (2026-11-07); OpenDKG default remains Apache-2.0.
+- [x] GPL-3.0-or-later `LICENSE` and `NOTICE` present; MIT permission notice for
+  prior releases and contributions preserved in `NOTICE`; the change is not
+  retroactive and does not relicense third-party material.
+- [x] Repository-specific GPL-3.0-or-later exception recorded publicly with
+  source basis and prior MIT license digest (2026-11-07); OpenDKG default
+  remains Apache-2.0.
+- [x] Repository remains private; the license change does not itself authorize
+  public source release or package publication.
 - [x] `README.md` states the current independent-project status and links here.
 - [x] `SECURITY.md` documents private reporting and data boundaries.
 - [x] `CONTRIBUTING.md` documents review, testing, and privacy expectations.

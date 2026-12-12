@@ -23,7 +23,7 @@ Expected result:
 
 - All tests pass, including join-protection decisions (allow/flag/remove, graph outage, stale/retracted, admin/bot protection, missing rights, duplicate replay), per-group admin/observer mode isolation and refresh, observer quiet/advisory behavior, optional LLM-free operation, creator submission opt-in/retry/dedupe, public API privacy, and exact-identity DKG lookup.
 - Production audit reports `0` vulnerabilities.
-- Package preview includes `bin`, `src`, `skills`, `docs`, `README.md`, `SECURITY.md`, and `LICENSE`.
+- Package preview includes `bin`, `src`, `skills`, `docs`, `README.md`, `SECURITY.md`, `LICENSE`, and `NOTICE`.
 - No live public graph write, deployment, or real user removal is performed by the suite.
 
 ## Demo Mode
@@ -36,6 +36,54 @@ npm run demo
 ```
 
 Set `TRACABOT_TEST_MODE=true` in `.env` if you want to prevent accidental production writes while exploring configuration.
+
+## Forwarded DM Reports
+
+`node --test test/forwarded-report.test.js` covers private forwarded-DM
+intake, current and legacy Telegram origin parsing, unattributable origins,
+embedded-command safety, duplicate/quota/queue bounds, storage failure,
+deterministic assessment, concise receipts, trading-solicitation and
+investor-password offer/request cases, Help privacy/retention, bounded human
+reporter reliability, optional operator review and reversal, retention, and
+fail-closed public/promotion/DKG behavior.
+
+`node --test test/forwarded-collection.test.js` covers group reply-and-mention
+intake, caption-only reports, the bare-mention prompt, spoof/substring/command/
+bot-loop rejection, cross-reporter dedupe, anonymous and channel no-target
+handling, owner-free automated curation, impersonation specificity, batch
+bounds, error backoff, attempt caps, reversal/expiry invalidation, and the
+absence of human-verification or global writes from automation. It also covers
+a non-allowlisted group report flowing through curation to a mocked
+report-scoped projection without source-wide sharing.
+
+`node --test test/report-publication-policy.test.js` covers report-scoped
+eligibility, source opt-out veto, legacy no-retroactivity, opaque report scope,
+hidden content-only projection, forged-record rejection, delivery recheck, and
+revisioned withdrawal after a sent record.
+
+Fixtures are synthetic; no real victim, scammer, ban, live message, or graph
+write is used. The feature is deployed on `main`; these tests do not exercise a
+real Telegram forward, group mention, or live reviewer decision.
+
+## Community Evidence and Consent
+
+```bash
+node --test test/community-evidence.test.js test/community-commands.test.js test/setup-check.test.js
+```
+
+Covers the versioned local record, final serializer rejection of private fields and
+forged authority, explicit per-chat consent and revocation, report-scoped
+publication without source-wide activation, opt-out precedence, disabled-by-default
+outbox, idempotent claim/revision, outage retry, withdrawal revisions,
+reconciliation tiers, unauthenticated graph context, exact-subject `/check`,
+reporter/owner `/supplement`, live-admin `/setup`, native-ban consent, and
+setup-check token/permission parsing. All graph transport is mocked; no live graph
+write or report is submitted.
+
+The graph projection is gated off because the installed daemon reported `accessPolicy:
+public` and the adapter exposes no authenticated publisher approval. These tests prove
+the local/contract behavior, not a live shared-write capability.
+
 
 ## Command Loop Smoke Test
 
@@ -162,7 +210,7 @@ Use a private sandbox group, never a production group first.
 
 1. Create bot with BotFather.
 2. Add token to `.env` as `TELEGRAM_BOT_TOKEN`.
-3. Add your Telegram ID or username to `TRACABOT_ADMINS`.
+3. Add your numeric Telegram ID to `TRACABOT_ADMINS` (usernames grant no rights).
 4. Add bot to sandbox group.
 5. Grant delete/restrict/ban permissions only if testing enforcement.
 6. Start bot:
@@ -205,6 +253,7 @@ git diff --check
 
 Coverage expectations:
 
+- community evidence: explicit public SWM target accepted, private/renamed/mismatched graph and writer identity rejected, node-operator token refused, curator authority/issuer and exact-vs-content certainty emitted, unknown/raw/forged fields rejected, consent/revoke/outage/retry/dedup/replay/correction/expiry, degraded WM fallback never reported as synced, legacy and test-scoped records excluded from production trust, and MCP `dkg_query` scoped to the explicit graph and `shared-working-memory` view;
 - creator attestation: valid signature, tampered payload, wrong key, wrong subject/platform, expired, too old, revoked, unsigned, stale status read, status outage, insufficient independent roots, Ed448/other key types rejected, and successful approve → signed lookup → opted-in join removal;
 - creator API: independent read/write rate limits, authentication before rate/signing/store access, read token cannot write;
 - appeals: private `/start` and `/appeal` identity, own-case-only discovery, no cross-user/chat enumeration, bounded reason, dedup, hourly rate limit, local-only storage, configured bot owner without current group admin rejected for view/resolve/unban, live admin lookup failure fails closed, no appeal reason sent to unrelated owners, final upheld resubmission rejected with no dead pending case, scoped group-admin resolution, uphold, overturn, timeout/5xx unban retry with new attempt keys or member-state reconciliation, native admin unban overrides an active creator attestation on a genuine rejoin, and local override through same-lineage review wrappers while active creator evidence stays revoked; only active fresh unretracted independent approval clears an override;

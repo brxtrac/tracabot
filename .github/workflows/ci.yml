@@ -18,6 +18,7 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      - run: npm run check:syntax
       - run: npm test
       - run: npm run test:commands
       - run: npm audit --omit=dev

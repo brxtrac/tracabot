@@ -14,6 +14,8 @@ export function learningDrafts(store, { limit = 25 } = {}) {
     .filter((event) => event.local_only || event.payload?.publication_status === 'working_memory')
     .filter((event) => event.payload?.lifecycle_stage === 'working_memory_draft')
     .filter((event) => event.payload?.conversation_role !== 'openclaw_autonomous_curator')
+    .filter((event) => event.payload?.conversation_role !== 'questioner')
+    .filter((event) => event.payload?.consent_to_share !== false && event.payload?.privacy_opt_out !== true)
     .filter((event) => !processed.has(event.id))
     .slice(-Math.max(1, limit));
 }
@@ -63,6 +65,25 @@ export async function processLearningDrafts({ service = TracabotSkillService.fro
       } catch (e) {}
 
       const result = await service.sortConversationArtifact(input);
+      if (result?.writeBlocked === true) {
+        service.store.append({
+          id: `learning-skipped:${draft.id}`,
+          event_type: 'learning_draft_skipped',
+          timestamp: new Date().toISOString(),
+          agentDid: service.config.agentDid,
+          chat: draft.chat,
+          user: draft.user,
+          local_only: true,
+          payload: {
+            target_event_id: draft.id,
+            reason: 'write_blocked',
+            evidence: [`autonomous OpenClaw learning skipped WM draft ${draft.id} (write_blocked)`]
+          }
+        });
+        service.store.failEffect?.(effectKey, 'write_blocked');
+        results.push({ draftId: draft.id, ok: false, skipped: true, reason: 'write_blocked', result, curatorRec });
+        continue;
+      }
 
       service.store.append({
         id: `learning-processed:${draft.id}`,

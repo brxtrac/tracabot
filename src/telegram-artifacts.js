@@ -56,6 +56,24 @@ export async function enforceHighConfidenceAutoBan(message, { config, store, dkg
   return false;
 }
 
+function redactBotToken(message = '') {
+  return String(message || '').replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<redacted>');
+}
+
+function abortableSleep(ms, signal) {
+  if (!ms || ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
 function isTransientPollError(error) {
   if (error?.name === 'AbortError') return false;
   const message = `${error instanceof Error ? error.message : String(error || '')} ${error?.cause?.code || ''}`;
@@ -67,7 +85,7 @@ function pollBackoffMs(failures) {
   return Math.round(exponential * (0.75 + Math.random() * 0.5));
 }
 
-export async function pollArtifacts({ config, store, dkg, fetcher = fetch, signal, once = false, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+export async function pollArtifacts({ config, store, dkg, fetcher = fetch, signal, once = false, sleep = (ms) => abortableSleep(ms, signal) }) {
   if (!config.telegramToken) throw new Error('TELEGRAM_BOT_TOKEN missing');
   if (!config.dkgWrites) throw new Error('DKG writes disabled');
   if (Buffer.byteLength(config.dkgPseudonymKey || '') < 32) throw new Error('TRACABOT_DKG_PSEUDONYM_KEY must be at least 32 bytes');
@@ -75,30 +93,30 @@ export async function pollArtifacts({ config, store, dkg, fetcher = fetch, signa
   let offset = store.pollingOffset(botKey) ?? 0;
   let pollFailures = 0;
   do {
-    let response;
+    let data;
     try {
-      response = await fetcher(`https://api.telegram.org/bot${config.telegramToken}/getUpdates`, {
+      const response = await fetcher(`https://api.telegram.org/bot${config.telegramToken}/getUpdates`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ offset, timeout: once ? 0 : 20, limit: 50, allowed_updates: ['message', 'channel_post'] }),
         signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(35000)])
       });
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => null);
+        throw new Error(`Telegram HTTP ${response.status}`);
+      }
+      data = await response.json();
     } catch (error) {
-      if (signal?.aborted || once || !isTransientPollError(error)) throw error;
+      const safeError = error instanceof Error
+        ? new Error(redactBotToken(error.message), { cause: error.cause })
+        : new Error(redactBotToken(String(error || 'Telegram polling failed')));
+      if (error?.name) safeError.name = error.name;
+      if (signal?.aborted || once || !isTransientPollError(safeError)) throw safeError;
       pollFailures += 1;
-      console.error(`Telegram getUpdates failed (consecutive=${pollFailures}): ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`Telegram getUpdates failed (consecutive=${pollFailures}): ${redactBotToken(safeError.message)}`);
       await sleep(pollBackoffMs(pollFailures));
       continue;
     }
-    if (!response.ok) {
-      const error = new Error(`Telegram HTTP ${response.status}`);
-      if (once || ![429, 502, 503, 504].includes(response.status)) throw error;
-      pollFailures += 1;
-      console.error(`Telegram getUpdates failed (consecutive=${pollFailures}): ${error.message}`);
-      await sleep(pollBackoffMs(pollFailures));
-      continue;
-    }
-    const data = await response.json();
-    if (!data.ok || !Array.isArray(data.result)) throw new Error('Telegram getUpdates failed');
+    if (!data?.ok || !Array.isArray(data.result)) throw new Error('Telegram getUpdates failed');
     if (pollFailures) {
       console.error(`Telegram getUpdates recovered after ${pollFailures} consecutive failure(s)`);
       pollFailures = 0;

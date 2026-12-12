@@ -524,6 +524,10 @@ test('public admin-enforcement record exposes reason status, not identities or p
         behavior_flags: ['harassment'],
         observed_message_count: 2,
         text_message_count: 2,
+        chats_observed: 2,
+        messages_by_chat: [{ chat_id: '-1009876543210', count: 2 }],
+        source_chat_ids: ['-1009876543210', '-1001111111111'],
+        history: { prior_bans: 3, chats: 2 },
         media_only: false,
         partial: false,
         indicators: { domains: ['https://api_token:secret@evil.example/claim?token=abc123'], wallets: [], patterns: ['wallet-drain'] },
@@ -547,6 +551,8 @@ test('public admin-enforcement record exposes reason status, not identities or p
   assert.equal(record.banContext.confirmedScam, false);
   assert.equal(record.banContext.causalLink, 'unverified');
   assert.equal(record.banContext.messageCount, 2);
+  assert.equal(record.banContext.chatsObserved, 2);
+  assert.equal(record.banContext.priorBans, 3);
   assert.deepEqual(record.banContext.behaviorFlags, ['harassment']);
   assert.deepEqual(record.banContext.indicators.domains, ['evil.example']);
   assert.equal('messages' in record.banContext, false);
@@ -555,7 +561,7 @@ test('public admin-enforcement record exposes reason status, not identities or p
   assert.equal(record.targetRef, record.actorRef);
   assert.match(record.summary, /no reason was provided/i);
   const serialized = JSON.stringify(record);
-  assert.doesNotMatch(serialized, /8388593201|moderator|telegram-user|evidenceText|raw private message|api_token|secret|abc123|token=/);
+  assert.doesNotMatch(serialized, /8388593201|moderator|telegram-user|evidenceText|raw private message|api_token|secret|abc123|token=|-1009876543210|-1001111111111|messages_by_chat|source_chat_ids/);
 });
 
 test('local-only or failed evidence never appears in the public reader', () => {

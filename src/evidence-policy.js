@@ -21,6 +21,9 @@ export const PUBLIC_SCAM_TYPES = Object.freeze([
   'giveaway',
   'investment_scam',
   'gambling_promotion',
+  'crypto_recovery',
+  'trading_solicitation',
+  'coordinated_campaign',
   'dm_impersonation',
   'known_campaign',
   'admin_enforcement',
@@ -36,10 +39,14 @@ export const PUBLIC_SCAM_TYPES = Object.freeze([
 export const PUBLIC_EVIDENCE_PATTERNS = Object.freeze([
   'fake-airdrop',
   'wallet-drain',
+  'seed-phrase-theft',
   'impersonation',
   'investment-partnership-lure',
   'urgency-pressure',
   'gambling-promotion',
+  'crypto-recovery-scam',
+  'trading-bot-solicitation',
+  'coordinated-scam-campaign',
   'dm-impersonation',
   'role-impersonation',
   'solicitation-lure',
@@ -80,6 +87,7 @@ export const PUBLIC_ENFORCEMENT_ACTIONS = Object.freeze([
 export const PUBLIC_ENFORCEMENT_SOURCES = Object.freeze([
   'telegram_chat_member',
   'tracabot_join_protection',
+  'tracabot_campaign_protection',
   'telegram_bot_command',
   'automated_enforcement'
 ]);
@@ -92,6 +100,9 @@ export const PUBLIC_PROVENANCE_SOURCES = Object.freeze([
   'telegram_admin_review',
   'known_campaign_auto_ban',
   'confirmed_campaign_auto_ban',
+  'autonomous_campaign_auto_ban',
+  'corroborated_scam_auto_ban',
+  'campaign_detector',
   'manual /ban command',
   'prior-community warning ban button',
   'local_admin_review',
@@ -182,7 +193,7 @@ const PROMOTABLE_EVENT_TYPES = new Set([
   'evidence_submission'
 ]);
 
-const PUBLIC_EVENT_TYPES = new Set([
+export const PUBLIC_EVENT_TYPES = new Set([
   'fraud_finding',
   'fraud_campaign',
   'ban_executed',
@@ -194,6 +205,18 @@ const PUBLIC_EVENT_TYPES = new Set([
 
 const ADMIN_ENFORCEMENT_TYPES = new Set(['ban_executed', 'restrict_executed']);
 const ALLEGATION_TYPES = new Set(['report_submitted', 'dm_scam_report', 'report_review_needed', 'risk_review_needed']);
+
+// Private intake and its review state never leave local storage. This is a
+// defensive gate in addition to the promotable/public allowlists.
+export const LOCAL_ONLY_EVENT_TYPES = new Set([
+  'forwarded_report_submitted',
+  'forwarded_report_reviewed',
+  'forwarded_report_review_reversed'
+]);
+
+export function isLocalOnlyEventType(eventType = '') {
+  return LOCAL_ONLY_EVENT_TYPES.has(String(eventType)) || String(eventType).startsWith('forwarded_report_');
+}
 
 const DEFAULTS = Object.freeze({
   highConfidenceThreshold: 85,
@@ -239,6 +262,9 @@ function normalizedWallet(value = '') {
   const wallet = text(value);
   if (/^0x[a-f0-9]{40}$/i.test(wallet)) return wallet.toLowerCase();
   if (/^(?:bc1|[13])[a-hj-np-z0-9]{25,62}$/i.test(wallet)) return wallet;
+  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(wallet) && /[0-9]/.test(wallet) && /[a-z]/.test(wallet) && /[A-Z]/.test(wallet)) {
+    return wallet;
+  }
   return '';
 }
 
@@ -344,11 +370,11 @@ function lineageRefIds(event = {}, limit = 40) {
  * Upward citations are intentionally excluded so a private appeal that cites a
  * finding does not taint that finding globally.
  */
-export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8, maxNodes = 64 } = {}) {
+export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8, maxNodes = 64, byId = null } = {}) {
   const list = Array.isArray(events) ? events : [];
-  const byId = new Map(list.map((event) => [String(event?.id || ''), event]));
+  const index = byId instanceof Map ? byId : new Map(list.map((event) => [String(event?.id || ''), event]));
   let start = typeof eventOrId === 'string' || typeof eventOrId === 'number'
-    ? byId.get(String(eventOrId))
+    ? index.get(String(eventOrId))
     : eventOrId;
   const startId = String(typeof eventOrId === 'string' || typeof eventOrId === 'number' ? eventOrId : start?.id || '');
   if (!start && startId) {
@@ -373,7 +399,7 @@ export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8,
   const seen = new Set([String(start.id || '')].filter(Boolean));
   const startRefs = lineageRefIds(start);
   if (startRefs.overflow) audit.ok = false;
-  if (startRefs.refs.some((ref) => ref.structural && !byId.has(ref.id))) audit.ok = false;
+  if (startRefs.refs.some((ref) => ref.structural && !index.has(ref.id))) audit.ok = false;
   const queue = startRefs.refs.map((ref) => ({ ...ref, depth: 1 }));
   while (queue.length) {
     const { id, depth } = queue.shift();
@@ -383,7 +409,7 @@ export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8,
       break;
     }
     seen.add(id);
-    const current = byId.get(id);
+    const current = index.get(id);
     if (!current) continue;
     addChat(current);
     if (sharingDenied(current)) audit.denied = true;
@@ -391,7 +417,7 @@ export function lineagePrivacyAudit(events = [], eventOrId = '', { maxDepth = 8,
     if (refs.overflow) audit.ok = false;
     // Validate structural existence independently of the visited set: the same
     // ID may already have been traversed as a corroborating root.
-    if (refs.refs.some((ref) => ref.structural && !byId.has(ref.id))) audit.ok = false;
+    if (refs.refs.some((ref) => ref.structural && !index.has(ref.id))) audit.ok = false;
     if (depth >= depthLimit) {
       if (refs.refs.length) audit.ok = false;
       continue;
@@ -418,11 +444,12 @@ function modelOnly(event = {}) {
   const p = payload(event);
   const indicators = indicatorSets(event);
   const concrete = indicators.domains.length + indicators.wallets.length + indicators.patterns.length
-    + (p.evidence?.length || 0) + evidenceRootIds(event).length;
+    + evidenceRootIds(event).length;
   const modelMarked = p.ai_generated === true
     || p.llm_only === true
     || p.claim_source === 'model'
-    || /^llm/i.test(text(p.detection_method));
+    || /^llm/i.test(text(p.detection_method))
+    || (p.llm_fallback_used === true && p.llm_corroborated !== true);
   return modelMarked && concrete === 0 && p.admin_verified !== true;
 }
 
@@ -442,8 +469,14 @@ function retracted(event = {}, history = []) {
   if (event.event_type === 'review_overturned' || payload(event).retracted === true) return true;
   const p = payload(event);
   const targetIds = new Set([event.id, p.target_event_id, p.source_event_id, ...evidenceRootIds(event)].filter(Boolean));
-  return history.some((item) => item?.event_type === 'review_overturned'
-    && targetIds.has(text(item.payload?.target_event_id)));
+  return history.some((item) => {
+    if (!item) return false;
+    const isOverturn = item.event_type === 'review_overturned'
+      || (item.event_type === 'appeal_resolved' && item.payload?.decision === 'overturn');
+    if (!isOverturn) return false;
+    return targetIds.has(text(item.payload?.target_event_id))
+      || targetIds.has(text(item.payload?.ban_event_id));
+  });
 }
 
 function claimLevelFor({ event, highConfidence, corroborated, isRetracted, onlyModel }) {
@@ -480,7 +513,7 @@ export function evidenceFingerprint(event = {}) {
   return `sha256:${createHash('sha256').update(JSON.stringify(basis)).digest('hex')}`;
 }
 
-export function evaluateEvidence(event = {}, { history = [], policy = {} } = {}) {
+export function evaluateEvidence(event = {}, { history = [], policy = {}, byId = null } = {}) {
   const settings = { ...DEFAULTS };
   for (const [key, value] of Object.entries(policy)) {
     if (Number.isFinite(Number(value))) settings[key] = Number(value);
@@ -516,11 +549,14 @@ export function evaluateEvidence(event = {}, { history = [], policy = {} } = {})
   const shareableEnforcement = shareableAdminEnforcement(event);
   const enforcementEvent = ADMIN_ENFORCEMENT_TYPES.has(event.event_type);
   const reasons = [];
+  if (isLocalOnlyEventType(event.event_type)) reasons.push('local_only_provisional_report');
+  // A safety question is about someone else; it is never a finding about anyone.
+  if (event.event_type === 'conversation_artifact' && p.conversation_role === 'questioner') reasons.push('questioner_artifact_not_promotable');
   if (!PROMOTABLE_EVENT_TYPES.has(event.event_type)) reasons.push('event_type_not_promotable');
   if (p.test_mode === true || p.source === 'test-command-loop') reasons.push('test_event');
   if (isRetracted) reasons.push('retracted');
   if (onlyModel) reasons.push('model_only_suspicion');
-  if (sharingDenied(event) || sharingDeniedInLineage(history, event)) reasons.push('sharing_consent_denied');
+  if (sharingDenied(event) || sharingDeniedInLineage(history, event, { byId })) reasons.push('sharing_consent_denied');
   if (['review_upheld', 'review_overturned'].includes(event.event_type) && !eventTargetKey(event)) reasons.push('missing_reviewed_target');
   if (!shareableEnforcement) {
     if (enforcementEvent) {
@@ -596,6 +632,8 @@ export function isPublicEvidence(event = {}) {
     const dkg = event.dkg;
     if (dkg.mode === 'dkg-disabled' || dkg.swmDegraded === true) return false;
     if (/^(?:failed|error|rejected)$/i.test(String(dkg.status || ''))) return false;
+    // A record is shared only with a node receipt (graph or share/workspace operation).
+    if (dkg.share_status === 'unconfirmed') return false;
     const graph = String(dkg.graph || dkg.ual || '').toLowerCase();
     if (!graph || graph.includes('_working_memory')) return false;
     return graph.includes('_shared_memory') || graph.includes('_verifiable_memory');
@@ -617,13 +655,17 @@ function publicBanContext(p = {}) {
     label: 'recent pre-ban context; causal link unverified',
     messageCount: Math.max(0, Number(context.observed_message_count || 0)),
     textMessageCount: Math.max(0, Number(context.text_message_count || 0)),
+    chatsObserved: Math.max(0, Math.min(50, Number(context.chats_observed || 0))),
+    priorBans: Math.max(0, Math.min(1000, Number(context.history?.prior_bans || 0))),
     mediaOnly: context.media_only === true,
     partial: context.partial === true,
     behaviorFlags: publicBehaviorFlags(context.behavior_flags || [], 5),
     indicators: {
       domains: boundedUnique(indicators.domains || [], 10).map(normalizedDomain).filter(Boolean),
       wallets: boundedUnique(indicators.wallets || [], 10).map(normalizedWallet).filter(Boolean),
-      patterns: boundedUnique(indicators.patterns || [], 10).map(publicEvidencePattern).filter(Boolean)
+      patterns: boundedUnique(indicators.patterns || [], 10).map(publicEvidencePattern).filter(Boolean),
+      templates: boundedUnique(indicators.templates || [], 10).filter((v) => /^tpl_sha256:[a-f0-9]{12,64}$/.test(v)),
+      telegramTargets: boundedUnique(indicators.telegram_targets || indicators.telegramTargets || [], 10).filter((v) => /^tg_target_sha256:[a-f0-9]{12,64}$/.test(v))
     }
   };
 }
@@ -654,10 +696,10 @@ function publicSummary(evaluation, p = {}) {
   return `Shared ${evaluation.claimLevel} evidence for ${type}.`;
 }
 
-export function sanitizePublicEvidence(event = {}, { history = [], policy = {}, pseudonymKey = '' } = {}) {
+export function sanitizePublicEvidence(event = {}, { history = [], policy = {}, pseudonymKey = '', byId = null } = {}) {
   if (!isPublicEvidence(event)) return null;
-  if (sharingDeniedInLineage(history, event)) return null;
-  const evaluation = evaluateEvidence(event, { history, policy });
+  if (sharingDeniedInLineage(history, event, { byId })) return null;
+  const evaluation = evaluateEvidence(event, { history, policy, byId });
   const p = payload(event);
   const actorRef = pseudonymKey && eventTargetKey(event)
     ? `hmac:v1:${createHmac('sha256', pseudonymKey).update(`public-actor:${eventTargetKey(event)}`).digest('hex')}`
@@ -708,11 +750,12 @@ export function sanitizePublicEvidence(event = {}, { history = [], policy = {}, 
 }
 
 export function sanitizePublicEvidenceList(events = [], { limit = 20, policy = {}, pseudonymKey = '' } = {}) {
-  const history = events;
+  const history = Array.isArray(events) ? events : [];
+  const byId = new Map(history.map((event) => [String(event?.id || ''), event]));
   const seen = new Set();
   const records = [];
-  for (const event of [...events].reverse()) {
-    const record = sanitizePublicEvidence(event, { history, policy, pseudonymKey });
+  for (const event of [...history].reverse()) {
+    const record = sanitizePublicEvidence(event, { history, policy, pseudonymKey, byId });
     if (!record || seen.has(record.evidenceFingerprint)) continue;
     seen.add(record.evidenceFingerprint);
     records.push(record);

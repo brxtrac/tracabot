@@ -26,9 +26,11 @@ If any of these are missing, stop and have the human fix them.
 
 ---
 
-## Phase 1: Install the DKG v10 + OpenClaw Stack (Most Complex Step)
+## Phase 1: Install the DKG v10 + OpenClaw Stack (Required Only for Shared Memory)
 
-TRACaBot depends on a local DKG v10 daemon + the OpenClaw DKG adapter. This is the official recommended path.
+TRACaBot can use a local DKG v10 daemon + the OpenClaw DKG adapter for shared-memory reads/writes and Verified Memory publishing. This is the official recommended path for those features.
+
+Local Telegram protection, review, appeals, and corrections work without DKG: set `TRACABOT_DKG_READS=false` and `TRACABOT_DKG_WRITES=false` and skip this phase. Do not expect shared lookups or graph publication in that mode.
 
 ### 1.1 Install the DKG CLI globally
 
@@ -86,13 +88,16 @@ ban - Admin: optional ban command; normal admin bans are logged automatically
 mute - Admin: mute a replied or mentioned user for a duration
 appeal - Private: appeal your own ban and review your local cases
 appeals - Admin: review pending ban appeals for chats you moderate
+forwarded - Private optional: review or correct provisional reports
 controls - Private: current-admin protection controls and auto-ban overrides
 status - Private: capability, coverage, and mode summary for groups you administer
 ```
 
-8. Invite the bot to the target Telegram group and grant it **admin rights** (at minimum: Delete Messages, Restrict Users, Ban Users). This admin setup is also what enables automatic native ban logging; no per-ban command is required.
+8. Report intake is enabled with no new environment variable and no operator or owner ID. Users can forward a suspicious DM to the bot in private chat, or reply to a suspicious message in a group and mention the bot; neither needs a command and neither requires the source group to be enabled for automatic sharing. The bot saves a short grateful receipt with a private reference, stores a provisional report, and runs a bounded local automated assessment. It is not a confirmed scammer or global blacklist. Hidden users, channels, anonymous admins, chat origins, and media-only reports cannot become user-ID claims or be downloaded. Raw content is local for up to 30 days; minimal assessment metadata and curation summaries for up to 180 days. Automated categories are suspected local data, never human verification. `/forwarded` is an optional owner-only review/correction override and is not required for intake or curation. New reports may be promoted by the curator as sanitized derived findings under the report-scoped publication policy; reports admitted before that policy revision remain local-only. Do not advertise a human review SLA; report intake does not promise one.
 
-9. Choose the message-visibility setting. In BotFather, `/setprivacy` → select the bot → **Disable** to request broader ordinary-message delivery. Existing observer memberships may require removing and re-adding the bot before that setting takes effect, so do not treat it as proof of effective coverage. If privacy stays enabled, the bot still receives commands, mentions, replies, and service messages such as joins, but not every ordinary message. Adding the bot as an administrator also gives it ordinary-message visibility under Telegram's admin semantics. Delete actions require Telegram's explicit `can_delete_messages=true`; an absent or false value is denied (creator is the exception).
+9. Invite the bot to the target Telegram group and grant it **admin rights** (at minimum: Delete Messages, Restrict Users, Ban Users). This admin setup is also what enables automatic native ban logging; no per-ban command is required.
+
+10. Choose the message-visibility setting. In BotFather, `/setprivacy` → select the bot → **Disable** to request broader ordinary-message delivery. Existing observer memberships may require removing and re-adding the bot before that setting takes effect, so do not treat it as proof of effective coverage. If privacy stays enabled, the bot still receives commands, mentions, replies, and service messages such as joins, but not every ordinary message. Adding the bot as an administrator also gives it ordinary-message visibility under Telegram's admin semantics. Delete actions require Telegram's explicit `can_delete_messages=true`; an absent or false value is denied (creator is the exception).
 
 Effective mode is detected per group from live `getChatMember`, never from `.env` or a desired policy. Tell the operator plainly:
 
@@ -111,21 +116,48 @@ Store the token securely. It will go into `TELEGRAM_BOT_TOKEN`. Record the BotFa
 
 ## Phase 3: Clone and Install TRACaBot
 
+The canonical repository is private. Authenticate `gh` (or git) with access to
+`OpenDKG/tracabot`; an unrelated user cannot clone it anonymously. Do not replace this
+with a public unauthenticated tarball or `curl | bash` installer.
+
 ```bash
-git clone https://github.com/brxtrac/tracabot.git
-cd tracabot
-npm install
+gh auth login
+gh repo clone OpenDKG/tracabot tracabot && cd tracabot && bash scripts/self-host.sh
 ```
 
-Alternative after npm publication: `npm install -g tracabot`, copy `$(npm root -g)/tracabot/.env.example` into a runtime directory, and run `tracabot` from that directory. The git clone path remains easiest when the agent must edit or inspect source files.
+The script installs production dependencies, creates `.env` from `.env.example` only
+when it is absent, sets `.env` to 0600, and runs an offline check. It never uses sudo,
+starts the bot, contacts Telegram, or writes the graph. Review `scripts/self-host.sh`
+and the pinned checkout before running it. For a fully manual path:
+
+```bash
+git clone https://github.com/OpenDKG/tracabot.git
+cd tracabot
+npm install
+[ -e .env ] || (cp .env.example .env && chmod 600 .env)
+chmod 600 .env
+node ./bin/tracabot-setup.js --check .env
+```
+
+The guarded copy creates `.env` only when it is absent, so re-running these steps on an
+existing installation preserves `.env` byte-for-byte, including `TELEGRAM_BOT_TOKEN`,
+`TRACABOT_ADMINS` and `TRACABOT_DKG_PSEUDONYM_KEY`.
+
+Alternative after npm publication: `npm install -g tracabot`, copy `$(npm root -g)/tracabot/.env.example` into a runtime directory, and run `tracabot`. This repository is still private and has no published package release.
 
 ---
 
 ## Phase 4: Configure the Environment (.env)
 
 ```bash
-cp .env.example .env
+[ -e .env ] || (cp .env.example .env && chmod 600 .env)
+chmod 600 .env
 ```
+
+Never overwrite an existing `.env`: it holds the bot token, the admin IDs and
+`TRACABOT_DKG_PSEUDONYM_KEY`, and replacing it destroys the pseudonym correlation of
+already published records. Edit the existing file in place instead; `chmod 600` keeps
+it readable only by the account that runs the bot.
 
 Now edit `.env`. The following are the **minimum required + strongly recommended** settings for a first working install.
 
@@ -145,10 +177,13 @@ Keep `.env` out of Git. Never paste the complete file, bot token, API keys, DKG 
 DKG_NODE_URL=http://127.0.0.1:9200
 TRACABOT_DKG_MODE=openclaw-adapter
 TRACABOT_DKG_READS=true
-TRACABOT_DKG_WRITES=true
+TRACABOT_DKG_WRITES=false
 ```
 
-When `TRACABOT_DKG_WRITES=true`, `TRACABOT_DKG_PSEUDONYM_KEY` is required and must contain at least 32 random bytes. Generate a 32-byte random value as 64 hexadecimal characters, then place only the generated value in `.env`:
+`TRACABOT_DKG_WRITES=false` is the safe first run. Opt in to graph writes only after
+verifying your node, graph identity, source consent and write authorization. When you
+set it to `true`, `TRACABOT_DKG_PSEUDONYM_KEY` is required and must contain at least 32
+random bytes. Generate a 32-byte random value as 64 hexadecimal characters, then place only the generated value in `.env`:
 
 ```bash
 openssl rand -hex 32
@@ -349,14 +384,36 @@ Be exact about platform limits when explaining this to an operator:
 - TRACaBot can attach up to 8 messages it already observed from the same user ID in the same chat during the 60 minutes before the ban. The block is labeled `recent pre-ban context; causal link unverified`; it is not the ban reason and does not prove guilt. Missing messages, media-only messages, and unrecognized text stay `unknown` or partial.
 - Context classification is deterministic (`unknown`, `behavior`, `spam`, `suspected_scam`, `suspected_campaign`) and never upgrades an admin enforcement record to `confirmed_scam`. Raw text stays local and is removed from older ban events on store startup and on later store activity (at most hourly) after the 7-day observed-message retention window; public records carry only bounded categories, counts, and indicators.
 - `/ban <reason>` remains available for a bot-performed ban with an explicit reason, but it is optional.
-- A live admin ban is `admin_enforcement`, not `confirmed_scam`. With DKG writes and `TRACABOT_AUTO_PROMOTE_EVIDENCE=true`, eligible provenance-backed bans are shared automatically as enforcement-only claims. They do not by themselves authorize a cross-community ban.
+- A live admin ban is `admin_enforcement`, not `confirmed_scam`. With DKG writes, `TRACABOT_AUTO_PROMOTE_EVIDENCE=true`, and explicit source consent in `TRACABOT_SHARE_CONSENT_CHATS`, eligible provenance-backed bans are shared as enforcement-only claims. Absence from the old opt-out list is not consent. They do not by themselves authorize a cross-community ban.
 - An observed unban records a correction; the original enforcement history remains.
 
 ```env
 TRACABOT_AUTO_PROMOTE_EVIDENCE=true
+TRACABOT_SHARE_CONSENT_CHATS=
+TRACABOT_GRAPH_PROJECTION=false
 ```
 
-Set `TRACABOT_AUTO_PROMOTE_EVIDENCE=false` for local-only enforcement records. `TRACABOT_DKG_WRITES=false` stops graph writes entirely.
+Set `TRACABOT_AUTO_PROMOTE_EVIDENCE=false` for local-only enforcement records. `TRACABOT_DKG_WRITES=false` stops graph writes entirely. `TRACABOT_GRAPH_PROJECTION` is a separate, disabled-by-default curator-promotion outbox; enabling it does not backfill history. Automatic native-ban/moderation projection still requires explicit per-source consent. Explicit reports use a versioned report-scoped path: they can be curated and projected as sanitized derived findings without source-wide activation, unless the source chat is explicitly opted out, and old reports without the marker remain local-only. It writes only to the public Context Graph/Shared Working Memory target named by `TRACABOT_GRAPH_PROJECTION_GRAPH`; it never falls back to another graph and never publishes to Verifiable Memory.
+
+Use an existing public Context Graph subscribed on your own node, normally `<curatorAddress>/tracabot`:
+
+```bash
+dkg context-graph list
+dkg context-graph agents <curatorAddress>/tracabot
+```
+
+Then provision an agent-scoped bearer token for the curator agent that should promote records and place it only in the runtime `.env`:
+
+```env
+TRACABOT_GRAPH_PROJECTION=true
+TRACABOT_GRAPH_PROJECTION_GRAPH=<curatorAddress>/tracabot
+TRACABOT_GRAPH_PROJECTION_ISSUER=did:dkg:agent:<curatorAddress>
+TRACABOT_GRAPH_PROJECTION_AUTH_TOKEN=<agent-scoped token, never the node-operator token>
+TRACABOT_SHARE_CONSENT_CHATS=
+TRACABOT_HOSTED_GROUP_ALLOWLIST=
+```
+
+The bot verifies the exact graph id exists, is subscribed, reports `accessPolicy: public`, names the configured curator when metadata is present, and that the write token resolves to that curator before every outbox drain. A missing or renamed graph, a non-public graph, a curator mismatch, a missing token, a node-operator token, or an unexpected write author stops projection and leaves the local record intact. Public SWM is not curator-only: promotion is an application policy and consumers must filter by curator author plus promoted record shape. Creating a graph is free and local; on-chain registration, gas, TRAC, and Verifiable Memory are not required for this path. Do not register or publish the graph on-chain without separate authorization.
 
 ---
 
@@ -365,11 +422,16 @@ Set `TRACABOT_AUTO_PROMOTE_EVIDENCE=false` for local-only enforcement records. `
 Run the offline checks first. They do not contact Telegram or write to DKG:
 
 ```bash
+node ./bin/tracabot-setup.js --check .env
 npm test
 npm run test:commands
 npm run check:release   # optional: test + command loop + production audit + pack preview
 git diff --check
 ```
+
+`tracabot-setup` validates the token shape (rejecting a numeric bot ID), admin ID
+presence, DKG write/key consistency, projection consent warnings, Node version, and
+`.env` permission. It prints only booleans/status, never the token or key values.
 
 Then start the bot:
 
@@ -380,7 +442,7 @@ npm start
 Watch the logs. You should see:
 
 - Successful connection to Telegram
-- Connection to the DKG node
+- Connection to the DKG node, only when DKG reads or writes are enabled
 - Long polling continuing without a `getUpdates` conflict
 
 Test with a simple command in the group (as an admin):
@@ -400,7 +462,7 @@ curl -fsS "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/deleteWebhook?drop_
 
 Do not put the expanded command, token, or response into logs or shell history on a shared host. Prefer running it from a protected interactive session.
 
-Run the non-Telegram demo to verify DKG writes work:
+If DKG writes are enabled, run the non-Telegram demo to verify them. Skip it in local-only mode:
 
 ```bash
 npm run demo
@@ -490,9 +552,11 @@ Automatic evidence promotion is controlled by:
 TRACABOT_AUTO_PROMOTE_EVIDENCE=true
 TRACABOT_EVIDENCE_HIGH_CONFIDENCE_THRESHOLD=85
 TRACABOT_EVIDENCE_PROMOTION_THRESHOLD=85
+TRACABOT_SHARE_CONSENT_CHATS=
+TRACABOT_GRAPH_PROJECTION=false
 ```
 
-Admin bans are evidence signals, not proof. Live native admin bans with provenance can be auto-promoted as `admin_enforcement` only; model-only suspicion cannot become a confirmed-scam record or cause a ban. Missing reasons stay `reason not provided`, and missing provenance is never promoted. Retracted reviews and observed unbans suppress promotion and remain visible as corrections. See `docs/PUBLIC_GRAPH.md` for the full boundary and API examples.
+Admin bans are evidence signals, not proof. Live native admin bans with provenance and explicit source consent can be promoted as `admin_enforcement` only; model-only suspicion cannot become a confirmed-scam record or cause a ban. Missing reasons stay `reason not provided`, and missing provenance or consent is never promoted. Retracted reviews and observed unbans suppress promotion and remain visible as corrections. See `docs/PUBLIC_GRAPH.md` for the full boundary and API examples.
 
 The exact DKG/OpenClaw setup supported by this repository remains:
 
@@ -534,7 +598,7 @@ Start diagnostics with `sudo systemctl status tracabot.service` and `sudo journa
 
 ## Final Checklist for the Agent
 
-- [ ] DKG + OpenClaw daemon running and reachable
+- [ ] DKG + OpenClaw daemon running and reachable, or deliberately skipped with DKG reads/writes disabled
 - [ ] Telegram bot created with correct commands set
 - [ ] Bot invited to group with proper admin rights; native admin bans are auto-logged from `chat_member` updates
 - [ ] Operator understands admin versus observer mode, `/status` capability/coverage reporting, and that observer groups are quiet and cannot enforce
@@ -554,7 +618,7 @@ Start diagnostics with `sudo systemctl status tracabot.service` and `sudo journa
 - [ ] (Optional) Membership requests reviewed manually; no automatic write access
 - [ ] (Production) `docs/tracabot.service.example` installed with correct paths/user and service is active
 
-Once these are green, the installation is complete and the bot is contributing to (or benefiting from) shared DKG intelligence.
+Once these are green, the installation is complete. With DKG enabled the bot contributes to and benefits from shared DKG intelligence; in local-only mode it provides local Telegram protection with explicitly reduced shared coverage.
 
 ---
 

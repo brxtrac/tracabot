@@ -27,9 +27,9 @@ function hasDkgEvidence(dkgIntel = {}) {
 
 function hasStrongLocalPattern(analysis = {}) {
   const evidence = (analysis.evidence || []).join('\n');
-  if (/changed identity after joining|resembles configured admin|Investment-profit testimonial lure|High-confidence gambling bonus promotion/i.test(evidence)) return true;
+  if (/changed identity after joining|resembles configured admin|Investment-profit testimonial lure|High-confidence gambling bonus promotion|Crypto funds-recovery scam lure|Trading-bot\/forex solicitation lure|Explicit seed-phrase or private-key solicitation|Explicit multilingual seed-phrase\/private-key solicitation|Multilingual scam offer with concrete delivery vector/i.test(evidence)) return true;
   if (/Active watchlist entry/i.test(evidence)) return true;
-  if (/Suspicious link or claim-link pattern/i.test(evidence) && /Crypto lure terms|Impersonation indicators|Suspicious request to move help\/support into DMs/i.test(evidence)) return true;
+  if (Number(analysis.confidence || 0) >= 60 && /Suspicious link or claim-link pattern/i.test(evidence) && /Crypto lure terms|Identity impersonation indicators/i.test(evidence)) return true;
   return false;
 }
 
@@ -59,18 +59,20 @@ export function combineRisk({ analysis, dkgIntel, threshold = 85 }) {
     evidence.push(`DKG working-memory artifact:${event}`);
   }
 
-  const dkgBacked = hasDkgEvidence(dkgIntel);
-  const strongLocalPattern = hasStrongLocalPattern(analysis);
+  const isWarning = analysis.warning_context === true;
+  const dkgBacked = !isWarning && hasDkgEvidence(dkgIntel);
+  const strongLocalPattern = !isWarning && hasStrongLocalPattern(analysis);
   const localConfidence = analysis.confidence || 0;
   const cappedLocalConfidence = !dkgBacked && !strongLocalPattern && localConfidence >= 60 ? Math.min(localConfidence, 59) : localConfidence;
-  const confidence = Math.max(cappedLocalConfidence, dkgScore);
-  const highConfidence = confidence >= threshold;
+  const effectiveDkgScore = isWarning ? 0 : dkgScore;
+  const confidence = Math.max(cappedLocalConfidence, effectiveDkgScore);
+  const highConfidence = !isWarning && confidence >= threshold;
   return {
-    is_scam: highConfidence || Boolean((dkgBacked || strongLocalPattern) && analysis.is_scam),
+    is_scam: !isWarning && (highConfidence || Boolean((dkgBacked || strongLocalPattern) && analysis.is_scam)),
     confidence,
     local_confidence: cappedLocalConfidence,
     raw_local_confidence: localConfidence,
-    dkg_confidence: dkgScore,
+    dkg_confidence: effectiveDkgScore,
     scam_type: analysis.scam_type || 'unknown',
     evidence,
     recommended_action: highConfidence ? 'admin_review' : analysis.recommended_action,
@@ -81,6 +83,10 @@ export function combineRisk({ analysis, dkgIntel, threshold = 85 }) {
     patterns: dkgIntel?.patterns || [],
     dkg_backed: dkgBacked,
     strong_local_pattern: strongLocalPattern,
+    has_hard_scam_signal: !isWarning && Boolean(analysis.has_hard_scam_signal ?? strongLocalPattern),
+    concrete_signal_count: Number(analysis.concrete_signal_count || 0),
+    warning_context: Boolean(analysis.warning_context),
+    template_fingerprint: analysis.template_fingerprint || '',
     community_verified_flag: highConfidence ? 'auto-publish-high-confidence' : ''
   };
 }
@@ -98,7 +104,7 @@ export function isObviousLocalScam(risk = {}) {
   );
 }
 
-/** Normalize campaign / display labels for fingerprint matching (e.g. "BC GAME" → "bcgame"). */
+/** Normalize campaign / display labels for fingerprint matching across obfuscated variants. */
 export function normalizeCampaignLabel(value = '') {
   return String(value || '')
     .normalize('NFKC')
@@ -107,13 +113,8 @@ export function normalizeCampaignLabel(value = '') {
     .replace(/[^a-z0-9]/g, '');
 }
 
-/** Built-in high-evidence campaign name fingerprints (extend via TRACABOT_KNOWN_CAMPAIGN_PATTERNS). */
-export const DEFAULT_KNOWN_CAMPAIGN_PATTERNS = [
-  'bcgame',
-  'bc.game',
-  'bc games',
-  'bcgaming'
-].map(normalizeCampaignLabel).filter(Boolean);
+/** Built-in name patterns are empty; campaigns are learned dynamically from admin ban history & SWM (optionally extend via TRACABOT_KNOWN_CAMPAIGN_PATTERNS). */
+export const DEFAULT_KNOWN_CAMPAIGN_PATTERNS = Object.freeze([]);
 
 export function campaignLabelsFromTarget(target = {}) {
   return [
@@ -132,7 +133,7 @@ export function matchKnownCampaignFingerprint(target = {}, patterns = DEFAULT_KN
     normalized: normalizeCampaignLabel(value),
     tokens: String(value || '').normalize('NFKC').toLowerCase().match(/[a-z0-9]+/g) || []
   })).filter((label) => label.normalized);
-  const needles = (patterns?.length ? patterns : DEFAULT_KNOWN_CAMPAIGN_PATTERNS)
+  const needles = (Array.isArray(patterns) ? patterns : [])
     .map(normalizeCampaignLabel)
     .filter(Boolean);
   if (!labels.length || !needles.length) return null;

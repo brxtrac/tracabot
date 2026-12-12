@@ -65,7 +65,8 @@ async function curatorCommand() {
     confidence: Number(flag('confidence', '95')),
     roots,
     ttlDays: Number(flag('ttl-days', '180')),
-    minConfidence: config.creatorCuratorMinConfidence || 90
+    minConfidence: config.creatorCuratorMinConfidence || 90,
+    supersedeRevocation: args.includes('--supersede-revocation')
   });
   return { status: 'active', attestation };
 }

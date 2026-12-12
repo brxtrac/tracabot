@@ -235,6 +235,10 @@ test('provenance-backed native admin ban promotes once as enforcement only', asy
         media_only: false,
         partial: false,
         indicators: { domains: ['evil.example'], wallets: [], patterns: ['wallet-drain'] },
+        chats_observed: 2,
+        messages_by_chat: [{ chat_id: '-100777999', count: 2 }],
+        source_chat_ids: ['-100777', '-100777999'],
+        history: { prior_bans: 1, chats: 1, prior_findings: 0 },
         messages: [{ message_id: 44, text: 'private raw message text', caption: '' }]
       },
       evidence: ['Telegram chat_member update observed a live ban transition'],
@@ -266,11 +270,63 @@ test('provenance-backed native admin ban promotes once as enforcement only', asy
   assert.equal(writes[0].payload.ban_context.observed_message_count, 2);
   assert.deepEqual(writes[0].payload.ban_context.indicators.domains, ['evil.example']);
   assert.equal('messages' in writes[0].payload.ban_context, false);
+  assert.equal(writes[0].payload.ban_context.chats_observed, 2);
+  assert.equal(writes[0].payload.ban_context.history.prior_bans, 1);
+  assert.equal('messages_by_chat' in writes[0].payload.ban_context, false);
+  assert.equal('source_chat_ids' in writes[0].payload.ban_context, false);
+  assert.doesNotMatch(JSON.stringify(writes[0]), /-100777999|source_chat_ids/);
   assert.doesNotMatch(JSON.stringify(writes[0]), /private raw message text|moderator/);
   assert.match(writes[0].payload.evidence.join(' '), /Claim level admin_enforcement/);
   const second = await promoteEligibleEvidence({ store: eventStore, dkg, config: CONFIG });
   assert.equal(second.promoted.length, 0);
   assert.equal(writes.length, 1);
+  eventStore.db.close();
+});
+
+test('promotion re-checks source chat opt-out before sharing ban context', async () => {
+  const eventStore = store();
+  eventStore.append({
+    id: 'ban-opted-source',
+    event_type: 'ban_executed',
+    timestamp: '2026-11-01T10:00:00.000Z',
+    agentDid: 'did:dkg:agent:test',
+    chat: { id: -100, title: 'Community' },
+    user: { id: '8388593201', username: 'banned_user' },
+    payload: {
+      target: { id: '8388593201', username: 'banned_user' },
+      target_key: 'id:8388593201',
+      admin_verified: true,
+      enforcement_verified: true,
+      consent_to_share: true,
+      enforcement_action: 'ban',
+      enforcement_observed_from: 'telegram_chat_member',
+      source: 'native_chat_member_admin_ban',
+      reason_provided: false,
+      ban_context: {
+        provenance: 'recent_pre_ban_context',
+        causal_link: 'unverified',
+        category: 'spam',
+        severity: 'medium',
+        confidence: 60,
+        observed_message_count: 1,
+        text_message_count: 1,
+        chats_observed: 2,
+        source_chat_ids: ['-100', '-200'],
+        indicators: { domains: ['evil.example'], wallets: [], patterns: [] }
+      },
+      evidence: ['Telegram chat_member update observed a live ban transition'],
+      publication_status: 'working_memory'
+    }
+  });
+  const writes = [];
+  const dkg = { async writeEvent(event) { writes.push(event); return { ual: 'did:dkg:.../_shared_memory' }; } };
+  const result = await promoteEligibleEvidence({
+    store: eventStore,
+    dkg,
+    config: { ...CONFIG, artifactOptOutChats: ['-200'] }
+  });
+  assert.equal(result.promoted.length, 0);
+  assert.equal(writes.length, 0);
   eventStore.db.close();
 });
 

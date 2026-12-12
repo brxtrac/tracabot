@@ -7,7 +7,8 @@
 - Repository: `https://github.com/brxtrac/tracabot`
 - Commit: pinned to the final submission commit in the `dkg-integrations` registry PR
 - npm registry install version: `https://www.npmjs.com/package/tracabot/v/1.0.0` (published with provenance; final source commit is pinned separately in the registry PR)
-- License: MIT
+- License: MIT (historical published `v1.0.0` package)
+- Current source license: GPL-3.0-or-later (`OpenDKG/tracabot`; not retroactive; see `NOTICE`)
 - Category: OpenClaw priority integration, Telegram safety, DKG v10 Shared Memory
 - Tags: `openclaw`, `dkg-v10`, `shared-memory`, `telegram`, `anti-scam`, `context-graph`, `llm-wiki`, `autoresearch`
 

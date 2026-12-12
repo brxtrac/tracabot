@@ -2,13 +2,13 @@
   "name": "tracabot",
   "version": "1.0.0",
   "description": "Telegram anti-scam agent that uses OriginTrail DKG v10 Working Memory, Shared Working Memory, and optional Verified Memory.",
-  "homepage": "https://github.com/brxtrac/tracabot#readme",
+  "homepage": "https://github.com/OpenDKG/tracabot#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/brxtrac/tracabot.git"
+    "url": "git+https://github.com/OpenDKG/tracabot.git"
   },
   "bugs": {
-    "url": "https://github.com/brxtrac/tracabot/issues"
+    "url": "https://github.com/OpenDKG/tracabot/issues"
   },
   "type": "module",
   "bin": {
@@ -19,19 +19,24 @@
     "tracabot-telegram-artifacts": "bin/telegram-artifacts.js",
     "tracabot-web": "bin/tracabot-web.js",
     "tracabot-promote": "bin/tracabot-promote.js",
-    "tracabot-membership": "bin/tracabot-membership.js"
+    "tracabot-membership": "bin/tracabot-membership.js",
+    "tracabot-setup": "bin/tracabot-setup.js",
+    "tracabot-intel-mcp": "bin/tracabot-intel-mcp.js"
   },
   "scripts": {
     "start": "node ./bin/tracabot.js",
     "demo": "node ./scripts/demo-roundtrip.js",
     "skill": "node ./bin/tracabot-skill.js",
     "test:commands": "node ./scripts/test-command-loop.js",
+    "check:syntax": "node ./scripts/check-syntax.js",
     "test": "node --test test/*.test.js",
     "check:release": "npm test && npm run test:commands && npm run audit:production && npm pack --dry-run",
     "audit:production": "npm audit --omit=dev",
     "web": "node ./bin/tracabot-web.js",
     "promote": "node ./bin/tracabot-promote.js --once",
-    "membership": "node ./bin/tracabot-membership.js"
+    "membership": "node ./bin/tracabot-membership.js",
+    "mcp:intel": "node ./bin/tracabot-intel-mcp.js",
+    "catalog:seed": "node ./scripts/seed-query-catalog.js"
   },
   "keywords": [
     "origintrail",
@@ -44,7 +49,7 @@
     "context-graph"
   ],
   "author": "brxtrac",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "engines": {
     "node": ">=22.20.0"
   },
@@ -54,7 +59,9 @@
     "docs/TRACABOT_CHALLENGE_ASSET.md",
     "docs/TRACABOT_CHALLENGE_ASSET.ttl",
     "docs/DEMO.md",
+    "docs/DEVELOPMENT_PLAN.md",
     "docs/DESIGN_BRIEF.md",
+    "docs/FORWARDED_REPORTS.md",
     "docs/PR_BODY.md",
     "docs/REGISTRY_ENTRY.md",
     "docs/TESTING.md",
@@ -65,10 +72,13 @@
     "src",
     "skills",
     "LICENSE",
+    "NOTICE",
     "README.md",
     "SECURITY.md",
     "AGENT_INSTALL.md",
     "site",
-    "docs/PUBLIC_GRAPH.md"
+    "docs/PUBLIC_GRAPH.md",
+    "docs/CONNECTING_AGENTS.md",
+    "docs/OPENDKG_ALIGNMENT.md"
   ]
 }

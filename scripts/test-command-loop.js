@@ -14,6 +14,7 @@ const config = {
   ...loadConfig(),
   telegramToken: 'stub-token',
   adminIds: new Set(),
+  botOwnerIds: new Set(['1']),
   autoBan: true,
   testMode: true,
   actionThreshold: 80,
@@ -74,6 +75,20 @@ await bot.handleCommand({
 await bot.handleCommand({ chat, from: admin, message_id: 5, text: '/stats' });
 await bot.handleCommand({ chat, from: admin, message_id: 6, text: `/scan @${suspect.username}` });
 
+const privateChat = { id: 1, type: 'private' };
+await bot.handleMessage({
+  chat: privateChat,
+  from: admin,
+  message_id: 7,
+  text: scamText,
+  forward_origin: { type: 'user', date: Math.floor(Date.now() / 1000), sender_user: suspect }
+});
+const forwardedReport = store.listForwardedReports({ status: 'pending', limit: 1 })[0];
+await bot.handleCommand({ chat: privateChat, from: admin, message_id: 8, text: '/forwarded' });
+if (forwardedReport) {
+  await bot.handleCommand({ chat: privateChat, from: admin, message_id: 9, text: `/forwarded ${forwardedReport.report_id} substantiated test command loop` });
+}
+
 const messages = calls.filter((call) => call.method === 'sendMessage').map((call) => call.payload.text);
 const bans = calls.filter((call) => call.method === 'banChatMember');
 const events = store.all().map((event) => ({
@@ -89,6 +104,13 @@ console.log(JSON.stringify({
   messages,
   bans,
   events,
+  forwardedReport: forwardedReport ? {
+    reportId: forwardedReport.report_id,
+    targetUserId: forwardedReport.target_user_id,
+    submitterId: forwardedReport.submitter_id,
+    assessment: forwardedReport.assessment.label,
+    status: store.getForwardedReport(forwardedReport.report_id).report.status
+  } : null,
   dkgStats: stats,
   retrievedIntel: {
     riskScore: intel.riskScore,

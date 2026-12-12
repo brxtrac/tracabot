@@ -12,9 +12,12 @@ const { server, url } = await startPublicServer({ config, store, dkg });
 process.stdout.write(`TRACaBot public reader: ${url}\n`);
 process.stdout.write('Reader access is free; writes require an operator-issued community token.\n');
 
-const stop = () => server.close(() => {
-  store.db?.close?.();
-  process.exit(0);
-});
+const stop = () => {
+  server.closeIdleConnections?.();
+  server.close(() => {
+    store.close?.();
+    process.exit(0);
+  });
+};
 process.once('SIGINT', stop);
 process.once('SIGTERM', stop);
