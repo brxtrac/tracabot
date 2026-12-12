@@ -31,25 +31,27 @@ test('remote DKG campaign API hashes legacy text keys and sanitizes untrusted gr
   const { store, config } = makeServer({ publicReadDkg: true });
   const dkg = new DkgClient({ contextGraph: 'tracabot' });
   const key = 'text:synthetic_reporter_contact private_evidence_secret';
-  const secret = 'sk-live-SYNTHETIC-REMOTE-SECRET';
-  dkg.queryBindings = async () => [{
-    g: 'did:dkg:context-graph:tracabot/_shared_memory',
-    s: 'https://tracabot.org/ontology#event/legacy-campaign',
-    confidence: '91', campaignKey: key, campaignEventCount: '2', campaignCommunityCount: '2',
-    scamType: `${secret} raw seed phrase`,
-    claimLevel: 'not-a-real-level',
-    created: 'not-a-date',
-    actorIdentity: '8388593201',
-    communityToken: 'private-chat-id',
-    evidenceFingerprint: 'private fingerprint',
-    domain: 'https://user:pass@evil.example/private/path?token=secret',
-    wallet: 'private wallet value',
-    pattern: 'wallet-drain'
-  }, {
-    g: 'did:dkg:context-graph:tracabot/_shared_memory',
-    s: 'https://tracabot.org/ontology#event/legacy-campaign',
-    pattern: secret
-  }];
+  const secret = 'sk-live-SECRETVALUE123';
+  dkg.queryBindings = async () => ([
+    {
+      g: 'did:dkg:context-graph:tracabot/_shared_memory',
+      s: 'https://tracabot.org/ontology#event/legacy-campaign',
+      confidence: '91', campaignKey: key, campaignEventCount: '2', campaignCommunityCount: '2',
+      scamType: `${secret} raw seed phrase`,
+      claimLevel: 'not-a-real-level',
+      created: 'not-a-date',
+      actorIdentity: '8388593201',
+      communityToken: 'private-chat-id',
+      evidenceFingerprint: 'private fingerprint',
+      domain: 'https://user:pass@evil.example/private/path?token=secret',
+      wallet: 'private wallet value',
+      pattern: 'wallet-drain'
+    }, {
+      g: 'did:dkg:context-graph:tracabot/_shared_memory',
+      s: 'https://tracabot.org/ontology#event/legacy-campaign',
+      pattern: secret
+    }
+  ]);
   const server = createPublicServer({ store, config, dkg, autoPromote: false });
   const base = await listen(server);
   try {
@@ -208,7 +210,7 @@ test('public reader exposes sanitized corrections and hides disabled DKG writes'
       enforcement_action: 'ban',
       enforcement_observed_from: 'password=HUSH',
       source: 'token=SECRET',
-      occurred_at: 'api_key=SUPERSECRET',
+      occurred_at: 'api_key=SECRETVALUE',
       reason_provided: false,
       reason: 'reason not provided',
       consent_to_share: true,
@@ -579,6 +581,130 @@ test('public policy, onboarding, and campaigns expose Suite 1 exact-host advisor
     assert.equal(cg.mcpEntrypoint, 'tracabot-intel-mcp');
     assert.equal(cg.publicHashSpec.user.prefix, 'tg_uid_sha256:v1:');
   } finally {
+    await close(server);
+  }
+});
+
+test('evidence detail lookup reaches records older than the default listing window', async () => {
+  const { server, store } = makeServer();
+  const oldest = {
+    id: 'pagination-fixture-000',
+    event_type: 'fraud_finding',
+    timestamp: '2026-11-02T00:00:00.000Z',
+    chat: { id: -100, title: 'Private Community' },
+    user: { id: '8388593201' },
+    dkg: { ual: 'did:dkg:context-graph:tracabot/_shared_memory' },
+    payload: {
+      confidence: 94,
+      local_confidence: 88,
+      scam_type: 'impersonation',
+      domains: ['pagination-example.example'],
+      patterns: ['impersonation'],
+      evidence: ['Synthetic pagination fixture evidence.'],
+      publication_status: 'shared_memory'
+    }
+  };
+  store.append(oldest);
+  for (let index = 1; index < 110; index += 1) {
+    store.append({
+      id: `pagination-fixture-${String(index).padStart(3, '0')}`,
+      event_type: 'fraud_finding',
+      timestamp: new Date(Date.parse('2026-11-02T00:00:00.000Z') + index * 1000).toISOString(),
+      chat: { id: -100, title: 'Private Community' },
+      user: { id: '8388593201' },
+      dkg: { ual: 'did:dkg:context-graph:tracabot/_shared_memory' },
+      payload: {
+        confidence: 94,
+        local_confidence: 88,
+        scam_type: 'impersonation',
+        domains: [`pagination-${index}.example`],
+        patterns: ['impersonation'],
+        evidence: [`Synthetic pagination fixture evidence ${index}.`],
+        publication_status: 'shared_memory'
+      }
+    });
+  }
+  const oldestPublicId = publicIdFor(oldest);
+  const base = await listen(server);
+  try {
+    const response = await fetch(`${base}/api/public/evidence/${oldestPublicId}`);
+    assert.notEqual(response.status, 404, 'oldest evidence must not fall outside a default 100-record window');
+    assert.equal(response.status, 200);
+    const detail = await response.json();
+    assert.equal(detail.publicId, oldestPublicId);
+  } finally {
+    await close(server);
+  }
+});
+
+test('public server configures positive and ordered request timeouts', async () => {
+  const { server } = makeServer();
+  try {
+    assert.ok(server.keepAliveTimeout > 0);
+    assert.ok(server.headersTimeout > 0);
+    assert.ok(server.requestTimeout > server.headersTimeout);
+  } finally {
+    await close(server);
+  }
+});
+
+test('dedupe paths use findById/byTypes point lookups instead of scanning every stored event', async () => {
+  const { server, store } = makeServer({ autoPromoteEvidence: false });
+  const base = await listen(server);
+  const originalAll = store.all;
+  const originalFindById = store.findById;
+  const originalByTypes = store.byTypes;
+  let allCalls = 0;
+  let findByIdCalls = 0;
+  let byTypesCalls = 0;
+  store.all = (...args) => {
+    allCalls += 1;
+    return originalAll.apply(store, args);
+  };
+  store.findById = (...args) => {
+    findByIdCalls += 1;
+    return originalFindById.apply(store, args);
+  };
+  store.byTypes = (...args) => {
+    byTypesCalls += 1;
+    return originalByTypes.apply(store, args);
+  };
+  const baselineAllCalls = allCalls;
+  try {
+    const evidenceHeaders = {
+      'content-type': 'application/json',
+      authorization: 'Bearer token-community-one-123456',
+      'idempotency-key': 'dedupe-spy-0001'
+    };
+    const first = await fetch(`${base}/api/public/evidence`, {
+      method: 'POST',
+      headers: evidenceHeaders,
+      body: JSON.stringify(submission())
+    });
+    assert.equal(first.status, 202);
+    const duplicate = await fetch(`${base}/api/public/evidence`, {
+      method: 'POST',
+      headers: evidenceHeaders,
+      body: JSON.stringify(submission())
+    });
+    assert.equal(duplicate.status, 200);
+    assert.equal((await duplicate.json()).duplicate, true);
+
+    const join = () => fetch(`${base}/api/public/join-requests`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ communityName: 'Spy Watchers', contact: '@spy_admin', graph: 'tracabot', consent: true })
+    });
+    assert.equal((await join()).status, 202);
+    assert.equal((await join()).status, 409);
+
+    assert.ok(findByIdCalls >= 2, 'evidence idempotency must use store.findById point lookups');
+    assert.ok(byTypesCalls >= 2, 'join-request dedupe must use store.byTypes point lookups');
+    assert.equal(allCalls, baselineAllCalls, 'dedupe must not scan store.all()');
+  } finally {
+    store.all = originalAll;
+    store.findById = originalFindById;
+    store.byTypes = originalByTypes;
     await close(server);
   }
 });

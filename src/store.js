@@ -1441,7 +1441,7 @@ export class EventStore {
   }
 
   byTypes(eventTypes = [], { since = '', limit = 0, order = 'asc' } = {}) {
-    const types = (Array.isArray(eventTypes) ? eventTypes : [eventTypes]).map((value) => String(value || '')).filter(Boolean);
+    const types = [...new Set((Array.isArray(eventTypes) ? eventTypes : [eventTypes]).map((value) => String(value || '').trim()).filter(Boolean))];
     if (!types.length) return [];
     const placeholders = types.map(() => '?').join(', ');
     const params = [...types];
@@ -1459,15 +1459,7 @@ export class EventStore {
   }
 
   eventsByTypes(types = [], { since = '', limit = 0 } = {}) {
-    const list = [...new Set((Array.isArray(types) ? types : []).map((t) => String(t || '').trim()).filter(Boolean))];
-    if (!list.length) return [];
-    const placeholders = list.map(() => '?').join(', ');
-    let sql = `SELECT body FROM events WHERE event_type IN (${placeholders})`;
-    if (since) sql += ' AND timestamp >= ?';
-    sql += ' ORDER BY sequence';
-    if (Number(limit) > 0) sql += ' LIMIT ?';
-    const params = [...list, ...(since ? [since] : []), ...(Number(limit) > 0 ? [Number(limit)] : [])];
-    return this.db.prepare(sql).all(...params).map((row) => JSON.parse(row.body));
+    return this.byTypes(types, { since, limit, order: 'asc' });
   }
 
   countByType() {
@@ -1541,17 +1533,29 @@ export class EventStore {
   }
 
   stats(days = 7) {
-    const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
-    const events = this.all().filter((event) => new Date(event.timestamp).getTime() >= cutoff);
+    const cutoffIso = new Date(Date.now() - Number(days) * 24 * 60 * 60 * 1000).toISOString();
+    const rows = this.db.prepare(
+      `SELECT COALESCE(NULLIF(CAST(json_extract(body, '$.payload.scam_type') AS TEXT), ''), NULLIF(event_type, ''), 'unknown') AS scam_key,
+              COALESCE(NULLIF(event_type, ''), 'unknown') AS evt_key,
+              SUM(CASE WHEN CAST(COALESCE(json_extract(body, '$.payload.confidence'), 0) AS REAL) >= 85 THEN 1 ELSE 0 END) AS high_conf,
+              COUNT(*) AS cnt
+       FROM events
+       WHERE timestamp >= ?
+       GROUP BY scam_key, evt_key`
+    ).all(cutoffIso);
+    let total = 0;
+    let highConfidence = 0;
     const byType = {};
     const byEventType = {};
-    let highConfidence = 0;
-    for (const event of events) {
-      const key = event.payload?.scam_type || event.event_type || 'unknown';
-      byType[key] = (byType[key] || 0) + 1;
-      byEventType[event.event_type || 'unknown'] = (byEventType[event.event_type || 'unknown'] || 0) + 1;
-      if (Number(event.payload?.confidence || 0) >= 85) highConfidence += 1;
+    for (const row of rows) {
+      const count = Number(row.cnt || 0);
+      total += count;
+      highConfidence += Number(row.high_conf || 0);
+      const scamKey = String(row.scam_key || 'unknown');
+      const evtKey = String(row.evt_key || 'unknown');
+      byType[scamKey] = (byType[scamKey] || 0) + count;
+      byEventType[evtKey] = (byEventType[evtKey] || 0) + count;
     }
-    return { total: events.length, byType, byEventType, highConfidence };
+    return { total, byType, byEventType, highConfidence };
   }
 }

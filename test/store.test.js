@@ -280,3 +280,103 @@ test('deadLetterUpdate marks poison-pill update dead_letter, advances offset, an
     store.close();
   }
 });
+
+test('stats(days) excludes events older than the cutoff from every count', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-stats-cutoff-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const days = 7;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const inside = (offsetDays) => new Date(now - offsetDays * dayMs).toISOString();
+    const outside = (offsetDays) => new Date(now - offsetDays * dayMs).toISOString();
+
+    const seeded = [
+      // In-window: giveaway x2 (one high confidence), impersonation x1 (high confidence),
+      // ban_executed/impersonation (high confidence), and a high-confidence risk_check with no scam_type.
+      { id: 'in-1', event_type: 'scam_detection', timestamp: inside(1), payload: { scam_type: 'giveaway', confidence: 95 } },
+      { id: 'in-2', event_type: 'scam_detection', timestamp: inside(2), payload: { scam_type: 'giveaway', confidence: 84 } },
+      { id: 'in-3', event_type: 'scam_detection', timestamp: inside(3), payload: { scam_type: 'impersonation', confidence: 90 } },
+      { id: 'in-4', event_type: 'ban_executed', timestamp: inside(4), payload: { scam_type: 'impersonation', confidence: 99 } },
+      { id: 'in-5', event_type: 'risk_check', timestamp: inside(5), payload: { confidence: 100 } },
+      // Older than the cutoff: must not contribute to any count.
+      { id: 'out-1', event_type: 'scam_detection', timestamp: outside(days + 2), payload: { scam_type: 'giveaway', confidence: 100 } },
+      { id: 'out-2', event_type: 'ban_executed', timestamp: outside(days + 3), payload: { scam_type: 'impersonation', confidence: 100 } },
+      { id: 'out-3', event_type: 'risk_check', timestamp: outside(days + 5), payload: { confidence: 100 } }
+    ];
+    for (const event of seeded) store.append(event);
+
+    const stats = store.stats(days);
+    assert.equal(stats.total, 5);
+    // byType falls back to event_type when payload.scam_type is absent, so the
+    // in-window risk_check event counts as risk_check, not unknown.
+    assert.deepEqual(stats.byType, { giveaway: 2, impersonation: 2, risk_check: 1 });
+    assert.deepEqual(stats.byEventType, { scam_detection: 3, ban_executed: 1, risk_check: 1 });
+    // High confidence requires payload.confidence >= 85 (store.stats predicate).
+    assert.equal(stats.highConfidence, 4);
+
+    // A wider window admits the older events, proving the exclusions above are cutoff-bounded.
+    const wider = store.stats(days + 7);
+    assert.equal(wider.total, 8);
+    assert.deepEqual(wider.byType, { giveaway: 3, impersonation: 3, risk_check: 2 });
+    assert.deepEqual(wider.byEventType, { scam_detection: 4, ban_executed: 2, risk_check: 2 });
+    assert.equal(wider.highConfidence, 7);
+  } finally {
+    store.close();
+  }
+});
+
+test('eventsByTypes matches byTypes with order asc, filters since/limit, and dedupes repeated type names', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-events-by-types-'));
+  const store = new EventStore(join(dir, 'events.sqlite'));
+  try {
+    const seeded = [
+      { id: 'a-1', event_type: 'a', timestamp: '2026-02-01T00:00:00.000Z', payload: {} },
+      { id: 'b-1', event_type: 'b', timestamp: '2026-02-02T00:00:00.000Z', payload: {} },
+      { id: 'c-1', event_type: 'c', timestamp: '2026-02-03T00:00:00.000Z', payload: {} },
+      { id: 'a-2', event_type: 'a', timestamp: '2026-02-04T00:00:00.000Z', payload: {} },
+      { id: 'b-2', event_type: 'b', timestamp: '2026-02-05T00:00:00.000Z', payload: {} }
+    ];
+    for (const event of seeded) store.append(event);
+
+    const expectAsc = (...ids) => ids.map((id) => seeded.find((event) => event.id === id));
+
+    // Parity with byTypes without options.
+    assert.deepEqual(store.eventsByTypes(['a', 'b']), store.byTypes(['a', 'b'], { order: 'asc' }));
+    assert.deepEqual(store.eventsByTypes(['a', 'b']).map((event) => event.id), ['a-1', 'b-1', 'a-2', 'b-2']);
+    assert.deepEqual(store.eventsByTypes(['a', 'b']), expectAsc('a-1', 'b-1', 'a-2', 'b-2'));
+
+    // Parity with options: since filter.
+    const since = '2026-02-02T00:00:00.000Z';
+    assert.deepEqual(
+      store.eventsByTypes(['a', 'b', 'c'], { since }),
+      store.byTypes(['a', 'b', 'c'], { since, order: 'asc' })
+    );
+    assert.deepEqual(store.eventsByTypes(['a', 'b', 'c'], { since }).map((event) => event.id), ['b-1', 'c-1', 'a-2', 'b-2']);
+
+    // Parity with options: limit.
+    assert.deepEqual(
+      store.eventsByTypes(['a', 'b'], { limit: 2 }),
+      store.byTypes(['a', 'b'], { limit: 2, order: 'asc' })
+    );
+    assert.deepEqual(store.eventsByTypes(['a', 'b'], { limit: 2 }).map((event) => event.id), ['a-1', 'b-1']);
+
+    // Repeated type names dedupe to a single IN-clause entry; identical to the deduped call
+    // and free of duplicated events.
+    const repeated = store.eventsByTypes(['a', 'a', 'b']);
+    const deduped = store.eventsByTypes(['a', 'b']);
+    assert.deepEqual(repeated, deduped);
+    assert.deepEqual(repeated.map((event) => event.id), ['a-1', 'b-1', 'a-2', 'b-2']);
+    assert.equal(new Set(repeated.map((event) => event.id)).size, repeated.length);
+    assert.deepEqual(
+      store.eventsByTypes(['a', 'a', 'b'], { since, limit: 3 }),
+      store.eventsByTypes(['a', 'b'], { since, limit: 3 })
+    );
+    assert.deepEqual(
+      store.eventsByTypes(['a', 'a', 'b'], { since, limit: 3 }),
+      store.byTypes(['a', 'b'], { since, limit: 3, order: 'asc' })
+    );
+  } finally {
+    store.close();
+  }
+});

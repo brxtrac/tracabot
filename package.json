@@ -28,6 +28,7 @@
     "demo": "node ./scripts/demo-roundtrip.js",
     "skill": "node ./bin/tracabot-skill.js",
     "test:commands": "node ./scripts/test-command-loop.js",
+    "check:syntax": "node ./scripts/check-syntax.js",
     "test": "node --test test/*.test.js",
     "check:release": "npm test && npm run test:commands && npm run audit:production && npm pack --dry-run",
     "audit:production": "npm audit --omit=dev",
@@ -77,6 +78,7 @@
     "AGENT_INSTALL.md",
     "site",
     "docs/PUBLIC_GRAPH.md",
-    "docs/CONNECTING_AGENTS.md"
+    "docs/CONNECTING_AGENTS.md",
+    "docs/OPENDKG_ALIGNMENT.md"
   ]
 }

@@ -193,7 +193,7 @@ const PROMOTABLE_EVENT_TYPES = new Set([
   'evidence_submission'
 ]);
 
-const PUBLIC_EVENT_TYPES = new Set([
+export const PUBLIC_EVENT_TYPES = new Set([
   'fraud_finding',
   'fraud_campaign',
   'ban_executed',

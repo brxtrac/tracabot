@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CLAIM_LEVELS,
   EVIDENCE_POLICY_VERSION,
+  PUBLIC_EVENT_TYPES,
   isPublicEvidence,
   publicCampaignKey,
   publicIdFor,
@@ -270,18 +271,38 @@ function validateJoinRequest(body = {}) {
   };
 }
 
+function evidencePolicyOptions(config = {}) {
+  return {
+    highConfidenceThreshold: config.evidenceHighConfidenceThreshold,
+    localConfidenceThreshold: config.evidenceLocalConfidenceThreshold,
+    minIndependentSignals: config.evidenceMinIndependentSignals,
+    minIndependentCommunities: config.evidenceMinIndependentCommunities,
+    promotionThreshold: config.evidencePromotionThreshold
+  };
+}
+
 function localPublicRecords(store, config, limit) {
   const events = store?.all?.() || [];
   return sanitizePublicEvidenceList(events, {
     limit,
     pseudonymKey: config.dkgPseudonymKey,
-    policy: {
-      highConfidenceThreshold: config.evidenceHighConfidenceThreshold,
-      localConfidenceThreshold: config.evidenceLocalConfidenceThreshold,
-      minIndependentSignals: config.evidenceMinIndependentSignals,
-      minIndependentCommunities: config.evidenceMinIndependentCommunities,
-      promotionThreshold: config.evidencePromotionThreshold
-    }
+    policy: evidencePolicyOptions(config)
+  });
+}
+
+function findLocalPublicRecordById(store, config, targetPublicId) {
+  const candidates = typeof store?.byTypes === 'function'
+    ? store.byTypes([...PUBLIC_EVENT_TYPES], { order: 'desc' })
+    : [...(store?.all?.() || [])].reverse().filter((event) => PUBLIC_EVENT_TYPES.has(event?.event_type));
+  const match = candidates.find((event) => publicIdFor(event) === targetPublicId && isPublicEvidence(event));
+  if (!match) return null;
+  const history = typeof store?.all === 'function' ? store.all() : candidates;
+  const byId = new Map(history.map((item) => [String(item?.id || ''), item]));
+  return sanitizePublicEvidence(match, {
+    history,
+    policy: evidencePolicyOptions(config),
+    pseudonymKey: config.dkgPseudonymKey,
+    byId
   });
 }
 
@@ -728,8 +749,7 @@ export function createPublicServer({
             if (!publicReadLimiter.allow(`read:${clientAddress(req, config)}`, now())) {
               return json(res, 429, { error: 'public read rate limit reached; try later' });
             }
-            const records = localPublicRecords(store, config, 100);
-            const record = records.find((item) => item.publicId === evidenceMatch[1]);
+            const record = findLocalPublicRecordById(store, config, evidenceMatch[1]);
             if (!record) return json(res, 404, { error: 'public evidence not found' });
             return json(res, 200, record);
           }
@@ -825,8 +845,11 @@ export function createPublicServer({
           return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
         }
         const fingerprint = createHash('sha256').update(`${body.communityName.toLowerCase()}:${body.contact.toLowerCase()}`).digest('hex');
-        const duplicate = store.all().some((event) => event.event_type === 'community_join_requested'
-          && event.payload?.request_fingerprint === fingerprint
+        const cutoffMs = now() - 24 * 60 * 60 * 1000;
+        const recentJoins = typeof store?.byTypes === 'function'
+          ? store.byTypes(['community_join_requested'], { since: new Date(cutoffMs).toISOString() })
+          : (store?.all?.() || []).filter((event) => event.event_type === 'community_join_requested');
+        const duplicate = recentJoins.some((event) => event.payload?.request_fingerprint === fingerprint
           && now() - Date.parse(event.timestamp || '') < 24 * 60 * 60 * 1000);
         if (duplicate) return json(res, 409, { error: 'a matching request was already submitted in the last 24 hours' });
         // Time-qualified so a repeat request after the 24-hour window is stored,
@@ -877,7 +900,9 @@ export function createPublicServer({
           return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
         }
         const event = submissionEvent({ tenant, submission, idempotencyKey });
-        const existing = store.all().find((item) => item.id === event.id);
+        const existing = typeof store?.findById === 'function'
+          ? store.findById(event.id)
+          : (store?.all?.() || []).find((item) => item.id === event.id);
         if (existing) return json(res, 200, { ok: true, duplicate: true, eventId: existing.id, publicationStatus: existing.payload?.publication_status || 'working_memory' });
         store.append(event);
         if (config.autoPromoteEvidence !== false) {
@@ -913,6 +938,9 @@ export function createPublicServer({
     timer.unref?.();
     server.on('close', () => clearInterval(timer));
   }
+  server.keepAliveTimeout = Number(config.publicKeepAliveTimeoutMs) || 5000;
+  server.headersTimeout = Number(config.publicHeadersTimeoutMs) || 10000;
+  server.requestTimeout = Number(config.publicRequestTimeoutMs) || 15000;
   return server;
 }
 
