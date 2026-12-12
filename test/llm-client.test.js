@@ -10,13 +10,13 @@ test('9router provider uses OpenAI-compatible chat endpoint and default model', 
     return { ok: true, async json() { return { choices: [{ message: { content: 'ok' } }] }; } };
   };
   try {
-    const llm = new LlmClient({ llmProvider: '9router', llmApiKey: 'test-key', telegramTimeoutMs: 5000 });
+    const llm = new LlmClient({ llmProvider: '9router', llmApiKey: 'test-9router-key', telegramTimeoutMs: 5000 });
     const result = await llm.complete({ system: 'sys', user: 'user' });
     assert.equal(result.ok, true);
     assert.equal(result.provider, '9router');
     assert.equal(calls[0].url, 'https://api.9router.com/v1/chat/completions');
     assert.equal(calls[0].body.model, 'openai/gpt-4o-mini');
-    assert.equal(calls[0].headers.authorization, 'Bearer test-key');
+    assert.equal(calls[0].headers.authorization, 'Bearer test-9router-key');
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -119,7 +119,7 @@ test('opencode-go honors explicit model, reasoning effort, and max token overrid
       llmProvider: 'opencode-go',
       llmModel: 'custom-zen-model',
       llmReasoningEffort: 'medium',
-      llmApiKey: 'zen-key',
+      llmApiKey: 'test-zen-key',
       llmSessionId: 'ses_custom'
     });
     const result = await llm.complete({
@@ -161,7 +161,7 @@ test('completeHttp sends stream:false and parses trailing SSE data:[DONE] sentin
       llmBaseUrl: 'http://127.0.0.1:20128',
       llmModel: 'ocg/deepseek-v4.1-flash',
       llmReasoningEffort: 'low',
-      llmApiKey: 'test-key'
+      llmApiKey: 'test-openclaw-key'
     });
     const result = await llm.complete({ system: 'sys', user: 'user', maxTokens: 500 });
     assert.equal(calls[0].body.stream, false);
@@ -170,4 +170,70 @@ test('completeHttp sends stream:false and parses trailing SSE data:[DONE] sentin
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('public http base URL is rejected without calling fetch', async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return { ok: true, async json() { return { choices: [{ message: { content: 'unexpected' } }] }; } };
+  };
+  try {
+    const llm = new LlmClient({
+      llmProvider: 'openai',
+      llmBaseUrl: 'http://api.example.com',
+      llmApiKey: 'test-openai-key'
+    });
+    const result = await llm.complete({ system: 'sys', user: 'user' });
+    assert.equal(result.ok, false);
+    assert.equal(calls.length, 0);
+    assert.ok(result.error);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('LLM endpoint redirect responses are rejected', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: false, status: 302, statusText: 'Found', body: null });
+  try {
+    const result = await new LlmClient({
+      llmProvider: 'opencode-go',
+      llmApiKey: 'test-zen-key'
+    }).complete({ system: 'sys', user: 'user' });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /redirects are not allowed/i);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('RFC1918 private LAN http endpoint is accepted', async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url: String(url), body: JSON.parse(options.body), redirect: options.redirect });
+    return { ok: true, async json() { return { choices: [{ message: { content: 'lan ok' } }] }; } };
+  };
+  try {
+    const llm = new LlmClient({
+      llmProvider: 'local',
+      llmBaseUrl: 'http://192.168.1.50:18789',
+      llmModel: 'llama3.1',
+      llmApiKey: 'test-local-key'
+    });
+    const result = await llm.complete({ system: 'sys', user: 'user' });
+    assert.equal(result.ok, true);
+    assert.equal(result.text, 'lan ok');
+    assert.equal(calls[0].url, 'http://192.168.1.50:18789/v1/chat/completions');
+    assert.equal(calls[0].redirect, 'manual');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('llm status authority is co-admin-planner-gated-no-direct-ban', () => {
+  const llm = new LlmClient({ llmProvider: 'opencode-go' });
+  assert.equal(llm.status().authority, 'co-admin-planner-gated-no-direct-ban');
 });

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { extractDomains, extractPatterns, extractWallets } from './dkg-client.js';
+import { fetchService, validateServiceUrl } from './secure-transport.js';
 import {
   DEFAULT_CURATOR_ISSUER,
   DEFAULT_PUBLIC_CONTEXT_GRAPH,
@@ -31,6 +32,7 @@ function readLocalDkgToken() {
 
 export function resolveDkgConnection(options = {}, env = process.env) {
   const nodeUrl = String(options.nodeUrl || env.DKG_NODE_URL || 'http://127.0.0.1:9200').trim().replace(/\/+$/, '');
+  validateServiceUrl(nodeUrl, 'DKG_NODE_URL', { allowPrivateHttp: true });
   const contextGraphId = String(
     options.contextGraphId
     || options.contextGraph
@@ -470,7 +472,7 @@ export class ScammerIntelClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.connection.timeoutMs);
     try {
-      const response = await fetch(`${this.connection.nodeUrl}/api/query`, {
+      const response = await fetchService(`${this.connection.nodeUrl}/api/query`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -480,7 +482,7 @@ export class ScammerIntelClient {
           ...(view ? { view } : {})
         }),
         signal: controller.signal
-      });
+      }, { label: 'DKG query endpoint', allowPrivateHttp: true });
       if (!response.ok) {
         const text = await response.text().catch(() => '');
         throw new Error(`DKG query HTTP ${response.status}: ${text.slice(0, 200)}`);

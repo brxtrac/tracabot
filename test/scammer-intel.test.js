@@ -203,3 +203,49 @@ test('checkIndicators extracts domains/wallets from text and queries bans, campa
   assert.equal(stats.campaigns, 2);
   assert.equal(stats.verifiableMemoryEnabled, false);
 });
+
+test('resolveDkgConnection rejects public http:// DKG_NODE_URL', () => {
+  assert.throws(
+    () => new ScammerIntelClient({ nodeUrl: 'http://dkg.example.com:9200' }),
+    /DKG_NODE_URL/
+  );
+});
+
+test('sparqlQuery rejects 3xx redirects from the DKG query endpoint', async () => {
+  const client = new ScammerIntelClient({ nodeUrl: 'http://127.0.0.1:9200' });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(null, {
+    status: 302,
+    headers: { location: 'https://evil.example/steal' }
+  });
+  try {
+    await assert.rejects(
+      client.sparqlQuery('SELECT * WHERE { ?s ?p ?o }'),
+      /redirects are not allowed/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('sparqlQuery allows loopback and private http:// DKG endpoints', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const nodeUrl of ['http://127.0.0.1:9200', 'http://10.0.0.5:9200']) {
+      const client = new ScammerIntelClient({ nodeUrl });
+      let seenUrl = '';
+      globalThis.fetch = async (url) => {
+        seenUrl = String(url);
+        return new Response(JSON.stringify({ result: { bindings: [{ s: 'urn:event/1' }] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      };
+      const rows = await client.sparqlQuery('SELECT * WHERE { ?s ?p ?o }');
+      assert.deepEqual(rows, [{ s: 'urn:event/1' }]);
+      assert.equal(seenUrl, `${nodeUrl}/api/query`);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

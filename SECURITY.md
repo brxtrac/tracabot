@@ -44,7 +44,7 @@ Local JSONL files are operational working memory for weak reports, watchlist sta
 - Bounded raw public `message_text` is written to Shared Memory only for high-confidence channel abuse, such as scam channel promos, outside token/coin promos, fake airdrops, wallet/domain lures, investment-profit spam, or admin/support DM impersonation. Ordinary discussion about scam coins or scam prevention stays local.
 - Duplicate reports and reporter bursts are rate-limited to reduce abuse.
 - Telegram message and evidence fields are bounded before analysis, local logging, and DKG writes.
-- Conversational LLM replies are bounded, topic-gated to scam/fraud/wallet safety, and cannot execute Telegram moderation actions or DKG writes.
+- Conversational replies for ordinary users are bounded and topic-gated to scam/fraud/wallet safety. For verified group admins and configured bot owners, the AI co-admin planner may propose role-gated actions (runtime settings, safe-domain/campaign/banned-word lists, unmute/unban/delete/review/maintenance, or owner-only restarts), while direct `ban` directives are hard-blocked and destructive list clears or bot restarts strictly require a server-side two-turn confirmation. Autonomous enforcement remains deterministic.
 - Skill-origin DKG writes require `TRACABOT_SKILL_WRITE_TOKEN` unless the operator explicitly sets `TRACABOT_SKILL_ALLOW_UNAUTHENTICATED_WRITES=true` for an already-isolated local tool boundary.
 
 ## Data Handling

@@ -699,7 +699,7 @@ export async function runCoAdminTurn({
           nextPending: { kind: 'clarify_banned_words', operation, scope },
         };
       }
-      if (operation === 'clear' && p.confirmed !== true && isAdmin) {
+      if (operation === 'clear' && isAdmin) {
         return {
           handled: true,
           action: 'ask_clarification',
@@ -709,7 +709,7 @@ export async function runCoAdminTurn({
         };
       }
       const bannedWordsResult = typeof safeHandlers.manageBannedWords === 'function'
-        ? await safeHandlers.manageBannedWords({ operation, phrases, scope, confirmed: p.confirmed === true })
+        ? await safeHandlers.manageBannedWords({ operation, phrases, scope, confirmed: false })
         : { ok: false, summaryText: 'Ban-on-sight word list management is not configured.' };
       return {
         handled: true,
@@ -735,7 +735,7 @@ export async function runCoAdminTurn({
           nextPending: { kind: 'clarify_safe_domains', operation, scope },
         };
       }
-      if (operation === 'clear' && p.confirmed !== true && isAdmin) {
+      if (operation === 'clear' && isAdmin) {
         return {
           handled: true,
           action: 'ask_clarification',
@@ -745,7 +745,7 @@ export async function runCoAdminTurn({
         };
       }
       const safeDomainsResult = typeof safeHandlers.manageSafeDomains === 'function'
-        ? await safeHandlers.manageSafeDomains({ operation, domains, scope, confirmed: p.confirmed === true })
+        ? await safeHandlers.manageSafeDomains({ operation, domains, scope, confirmed: false })
         : { ok: false, summaryText: 'Safe domains management is not configured.' };
       return {
         handled: true,
@@ -771,7 +771,7 @@ export async function runCoAdminTurn({
           nextPending: { kind: 'clarify_campaign_patterns', operation, scope },
         };
       }
-      if (operation === 'clear' && p.confirmed !== true && isAdmin) {
+      if (operation === 'clear' && isAdmin) {
         return {
           handled: true,
           action: 'ask_clarification',
@@ -781,7 +781,7 @@ export async function runCoAdminTurn({
         };
       }
       const patternsResult = typeof safeHandlers.manageCampaignPatterns === 'function'
-        ? await safeHandlers.manageCampaignPatterns({ operation, patterns, scope, confirmed: p.confirmed === true })
+        ? await safeHandlers.manageCampaignPatterns({ operation, patterns, scope, confirmed: false })
         : { ok: false, summaryText: 'Campaign patterns management is not configured.' };
       return {
         handled: true,
@@ -803,27 +803,13 @@ export async function runCoAdminTurn({
           nextPending: null,
         };
       }
-      if (p.confirmed !== true) {
-        return {
-          handled: true,
-          action: 'ask_clarification',
-          reply: 'Confirm graceful restart of TRACaBot? Active updates will be committed to SQLite before exiting so the service restarts cleanly. Reply yes to confirm or cancel.',
-          clearPending: false,
-          nextPending: { kind: 'confirm_restart', reason: String(p.reason || '').slice(0, 200) },
-        };
-      }
-      if (typeof safeHandlers.restartBot === 'function') {
-        const restartResult = await safeHandlers.restartBot({ reason: p.reason || '', confirmed: true });
-        return {
-          handled: true,
-          action: 'restart_bot',
-          reply: restartResult?.summaryText || 'Restarting TRACaBot cleanly now.',
-          restartResult,
-          clearPending: true,
-          nextPending: null,
-        };
-      }
-      return { handled: false, delegateAction: act, parameters: p, clearPending: Boolean(activePending) };
+      return {
+        handled: true,
+        action: 'ask_clarification',
+        reply: 'Confirm graceful restart of TRACaBot? Active updates will be committed to SQLite before exiting so the service restarts cleanly. Reply yes to confirm or cancel.',
+        clearPending: false,
+        nextPending: { kind: 'confirm_restart', reason: String(p.reason || '').slice(0, 200) },
+      };
     }
 
     if (act === 'check_health') {

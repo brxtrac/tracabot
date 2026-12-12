@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { discoverOpenClawLlm } from './openclaw-config.js';
+import { validateServiceUrl } from './secure-transport.js';
 
 const OPENCLAW_CHAT_PATHS = [
   '/api/chat/completions',
@@ -60,10 +61,7 @@ function parseChatJsonResponse(raw = '') {
 }
 
 async function postJson(url, body, token, timeoutMs, extraHeaders = {}) {
-  const parsed = new URL(url);
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported LLM endpoint protocol: ${parsed.protocol}`);
-  }
+  const parsed = validateServiceUrl(url, 'TRACABOT_LLM_BASE_URL', { allowPrivateHttp: true });
   const { controller, done } = withTimeout(timeoutMs);
   try {
     const response = await fetch(parsed.href, {
@@ -77,6 +75,11 @@ async function postJson(url, body, token, timeoutMs, extraHeaders = {}) {
       redirect: 'manual',
       signal: controller.signal
     });
+    const status = Number(response?.status || 0);
+    if (status >= 300 && status < 400) {
+      await response.body?.cancel?.().catch(() => null);
+      throw new Error('LLM endpoint redirects are not allowed');
+    }
     if (!response.ok) {
       await response.body?.cancel?.().catch(() => null);
       throw new Error(`${response.status} ${response.statusText}`);
@@ -174,7 +177,7 @@ export class LlmClient {
       apiKeyConfigured: Boolean(this.config.llmApiKey || discovered?.token),
       timeoutMs: Number(this.config.llmTimeoutMs) || 30000,
       maxTokens: Number(this.config.llmMaxTokens) || 220,
-      authority: 'explanations-and-classification-only'
+      authority: 'co-admin-planner-gated-no-direct-ban'
     };
   }
 

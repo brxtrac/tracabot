@@ -70,7 +70,7 @@ test('sanitize preserves structure and blocks secret patterns', () => {
   assert.equal(sanitizeCoAdminReply('', { fallback: 'fallback' }), 'fallback');
   assert.equal(sanitizeCoAdminReply('The api_key is abc', { fallback: 'blocked' }), 'blocked');
   assert.equal(sanitizeCoAdminReply('token=abc123', { fallback: 'blocked' }), 'blocked');
-  assert.equal(sanitizeCoAdminReply('Bearer abcdefghijklmnop', { fallback: 'blocked' }), 'blocked');
+  assert.equal(sanitizeCoAdminReply('Bearer testtoken-abcdef123456', { fallback: 'blocked' }), 'blocked');
   assert.equal(sanitizeCoAdminReply('send your seed phrase now', { fallback: 'blocked' }), 'blocked');
   assert.equal(sanitizeCoAdminReply('Never share your seed phrase or private key.'), 'Never share your seed phrase or private key.');
 });
@@ -384,4 +384,128 @@ test('multi_step executes compound directives, hard-blocks nested ban, and pause
   assert.match(res.reply, /Pruned storage/);
   assert.match(res.reply, /Confirm graceful restart/);
   assert.equal(res.nextPending?.kind, 'confirm_restart');
+});
+
+test('planner confirmed flag never bypasses admin confirmation gates', async () => {
+  let restarts = 0;
+  const restartStore = createPendingFollowupStore();
+  const restartPrompt = await runCoAdminTurn({
+    messageText: 'restart yourself',
+    chatId: 'chat-1',
+    pendingKey: 'chat-1:owner',
+    pendingStore: restartStore,
+    isAdmin: true,
+    isBotOwner: true,
+    chat: baseChat,
+    llm: plannerReturning({ action: 'restart_bot', parameters: { reason: 'planner confirmed', confirmed: true } }),
+    handlers: {
+      restartBot: async () => { restarts += 1; return { ok: true, summaryText: 'Restarting now.' }; },
+    },
+  });
+  assert.equal(restartPrompt.handled, true);
+  assert.equal(restartPrompt.action, 'ask_clarification');
+  assert.equal(restartPrompt.nextPending.kind, 'confirm_restart');
+  assert.equal(restartPrompt.nextPending.reason, 'planner confirmed');
+  assert.equal(restarts, 0);
+  assert.equal(restartStore.get('chat-1:owner')?.kind, 'confirm_restart');
+
+  const bannedCalls = [];
+  const bannedPrompt = await runCoAdminTurn({
+    messageText: 'please run the requested cleanup',
+    isAdmin: true,
+    chat: baseChat,
+    llm: plannerReturning({ action: 'manage_banned_words', parameters: { operation: 'clear', scope: 'chat', confirmed: true } }),
+    handlers: {
+      manageBannedWords: async (args) => { bannedCalls.push(args); return { ok: true, summaryText: 'Cleared.' }; },
+    },
+  });
+  assert.equal(bannedPrompt.action, 'ask_clarification');
+  assert.equal(bannedPrompt.nextPending.kind, 'confirm_banned_words');
+  assert.equal(bannedPrompt.nextPending.operation, 'clear');
+  assert.equal(bannedPrompt.clearPending, false);
+  assert.equal(bannedCalls.length, 0);
+
+  const domainCalls = [];
+  const domainsPrompt = await runCoAdminTurn({
+    messageText: 'please run the requested reset',
+    isAdmin: true,
+    chat: baseChat,
+    llm: plannerReturning({ action: 'manage_safe_domains', parameters: { operation: 'clear', scope: 'global', confirmed: true } }),
+    handlers: {
+      manageSafeDomains: async (args) => { domainCalls.push(args); return { ok: true, summaryText: 'Cleared.' }; },
+    },
+  });
+  assert.equal(domainsPrompt.action, 'ask_clarification');
+  assert.equal(domainsPrompt.nextPending.kind, 'confirm_safe_domains');
+  assert.equal(domainsPrompt.nextPending.scope, 'global');
+  assert.equal(domainsPrompt.clearPending, false);
+  assert.equal(domainCalls.length, 0);
+
+  const patternCalls = [];
+  const patternsPrompt = await runCoAdminTurn({
+    messageText: 'please run the requested change',
+    isAdmin: true,
+    chat: baseChat,
+    llm: plannerReturning({ action: 'manage_campaign_patterns', parameters: { operation: 'clear', scope: 'chat', confirmed: true } }),
+    handlers: {
+      manageCampaignPatterns: async (args) => { patternCalls.push(args); return { ok: true, summaryText: 'Cleared.' }; },
+    },
+  });
+  assert.equal(patternsPrompt.action, 'ask_clarification');
+  assert.equal(patternsPrompt.nextPending.kind, 'confirm_campaign_patterns');
+  assert.equal(patternsPrompt.nextPending.operation, 'clear');
+  assert.equal(patternsPrompt.clearPending, false);
+  assert.equal(patternCalls.length, 0);
+
+  const stepEvents = [];
+  const multiStore = createPendingFollowupStore();
+  const multi = await runCoAdminTurn({
+    messageText: 'please run the requested compound cleanup',
+    chatId: 'chat-1',
+    pendingKey: 'chat-1:owner',
+    pendingStore: multiStore,
+    isAdmin: true,
+    isBotOwner: true,
+    chat: baseChat,
+    llm: plannerReturning({
+      action: 'multi_step',
+      parameters: {
+        steps: [
+          { action: 'manage_safe_domains', parameters: { operation: 'clear', scope: 'chat', confirmed: true } },
+          { action: 'restart_bot', parameters: { reason: 'after clear', confirmed: true } },
+        ],
+      },
+    }),
+    handlers: {
+      manageSafeDomains: async () => { stepEvents.push('safe-clear'); return { ok: true, summaryText: 'Cleared.' }; },
+      restartBot: async () => { stepEvents.push('restart'); return { ok: true, summaryText: 'Restarting now.' }; },
+    },
+  });
+  assert.equal(multi.action, 'multi_step');
+  assert.deepEqual(stepEvents, []);
+  assert.equal(multi.nextPending.kind, 'confirm_safe_domains');
+  assert.match(multi.reply, /Confirm clearing/);
+  assert.equal(multiStore.get('chat-1:owner')?.kind, 'confirm_safe_domains');
+
+  const restartStep = await runCoAdminTurn({
+    messageText: 'please run the requested reboot task',
+    isAdmin: true,
+    isBotOwner: true,
+    chat: baseChat,
+    llm: plannerReturning({
+      action: 'multi_step',
+      parameters: {
+        steps: [
+          { action: 'restart_bot', parameters: { reason: 'nested', confirmed: true } },
+        ],
+      },
+    }),
+    handlers: {
+      restartBot: async () => { stepEvents.push('restart'); return { ok: true, summaryText: 'Restarting now.' }; },
+    },
+  });
+  assert.equal(restartStep.action, 'multi_step');
+  assert.equal(restartStep.nextPending.kind, 'confirm_restart');
+  assert.match(restartStep.reply, /Confirm graceful restart/);
+  assert.deepEqual(stepEvents, []);
 });

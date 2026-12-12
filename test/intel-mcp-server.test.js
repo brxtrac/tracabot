@@ -131,3 +131,42 @@ test('startIntelMcpServer processes stdio JSON-RPC stream in memory', async () =
   assert.equal(lines[0].result.serverInfo.name, 'tracabot-intel-mcp');
   assert.equal(lines[1].result.structuredContent.banRecords, 2);
 });
+
+test('startIntelMcpServer rejects oversized frames with JSON-RPC -32600 and keeps serving later frames', async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  let output = '';
+  stdout.on('data', (chunk) => { output += chunk.toString('utf8'); });
+
+  const server = startIntelMcpServer({
+    stdin,
+    stdout,
+    intelClient: makeMockIntelClient(),
+    maxMessageBytes: 1024
+  });
+
+  const closed = new Promise((resolve) => stdin.once('close', resolve));
+
+  const oversized = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'ping',
+    params: { padding: 'x'.repeat(4096) }
+  });
+  assert.ok(Buffer.byteLength(oversized, 'utf8') > 1024);
+
+  stdin.write(`${oversized}\n`);
+  stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize' })}\n`);
+  stdin.end();
+  await closed;
+  await server.done();
+
+  const lines = output.trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].jsonrpc, '2.0');
+  assert.equal(lines[0].id, null);
+  assert.equal(lines[0].error.code, -32600);
+  assert.match(lines[0].error.message, /maximum frame size \(1024 bytes\)/);
+  assert.equal(lines[1].id, 2);
+  assert.equal(lines[1].result.serverInfo.name, 'tracabot-intel-mcp');
+});

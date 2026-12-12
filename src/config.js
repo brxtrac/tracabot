@@ -374,6 +374,8 @@ export function loadConfig(env = process.env) {
   const joinChallengeMode = /^(memory-card|qa|ual)$/i.test(env.TRACABOT_JOIN_CHALLENGE_MODE || '') ? env.TRACABOT_JOIN_CHALLENGE_MODE.toLowerCase() : 'memory-card';
   const joinChallengeQaBank = parseChallengeBank(env.TRACABOT_JOIN_CHALLENGE_QA_BANK || '');
   const dkgMode = env.TRACABOT_DKG_MODE || 'openclaw-adapter';
+  const dkgNodeUrl = env.DKG_NODE_URL || 'http://127.0.0.1:9200';
+  validateServiceUrl(dkgNodeUrl, 'DKG_NODE_URL', { allowPrivateHttp: true });
   const legacyStorePath = env.TRACABOT_LEGACY_STORE_PATH || env.TRACABOT_STORE_PATH || './data/tracabot-events.jsonl';
   const databasePath = env.TRACABOT_DB_PATH || legacyStorePath.replace(/\.jsonl$/i, '.sqlite');
   const dkgWrites = parseBoolean(env.TRACABOT_DKG_WRITES, true);
@@ -515,6 +517,10 @@ export function loadConfig(env = process.env) {
   if (!Number.isFinite(pendingReviewNotificationIntervalHours) || pendingReviewNotificationIntervalHours < 1 || pendingReviewNotificationIntervalHours > 168) {
     throw new Error('TRACABOT_PENDING_REVIEW_NOTIFICATION_INTERVAL_HOURS must be a number from 1 to 168');
   }
+  const llmBaseUrl = String(env.TRACABOT_LLM_BASE_URL || '').trim();
+  if (llmBaseUrl) validateServiceUrl(llmBaseUrl, 'TRACABOT_LLM_BASE_URL', { allowPrivateHttp: true });
+  const curatorModel = String(env.TRACABOT_CURATOR_MODEL || '9router/cx/gpt-6-sol').trim() || '9router/cx/gpt-6-sol';
+  const curatorModelVariant = String(env.TRACABOT_CURATOR_MODEL_VARIANT || 'medium').trim() || 'medium';
   return {
     telegramToken: env.TELEGRAM_BOT_TOKEN || '',
     botUsername: env.TRACABOT_BOT_USERNAME || '',
@@ -553,7 +559,7 @@ export function loadConfig(env = process.env) {
     instanceId,
     policyId: env.TRACABOT_POLICY_ID || 'default',
     dkgMode,
-    dkgNodeUrl: env.DKG_NODE_URL || 'http://127.0.0.1:9200',
+    dkgNodeUrl,
     dkgAuthToken: env.DKG_AUTH_TOKEN || readLocalDkgToken(),
     dkgReads: parseBoolean(env.TRACABOT_DKG_READS, true),
     dkgWrites,
@@ -568,9 +574,11 @@ export function loadConfig(env = process.env) {
     openClawWorkspace: env.OPENCLAW_WORKSPACE || resolve(homedir(), '.openclaw', 'workspace'),
     conversational: parseBoolean(env.TRACABOT_CONVERSATIONAL, true),
     llmProvider: env.TRACABOT_LLM_PROVIDER || 'auto',
-    llmBaseUrl: env.TRACABOT_LLM_BASE_URL || '',
-    llmApiKey: env.TRACABOT_LLM_API_KEY || (['opencode-go', 'opencode'].includes(String(env.TRACABOT_LLM_PROVIDER || '').trim().toLowerCase()) ? (env.OPENCODE_GO_API_KEY || '') : ''),
+    llmBaseUrl,
+    llmApiKey: String(env.TRACABOT_LLM_API_KEY || '').trim() || (['opencode-go', 'opencode'].includes(String(env.TRACABOT_LLM_PROVIDER || '').trim().toLowerCase()) ? (env.OPENCODE_GO_API_KEY || '') : ''),
     llmModel: env.TRACABOT_LLM_MODEL || '',
+    curatorModel,
+    curatorModelVariant,
     llmTimeoutMs,
     llmMaxTokens,
     llmReasoningEffort,

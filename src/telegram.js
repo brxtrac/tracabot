@@ -2130,7 +2130,7 @@ export class TelegramShieldBot {
       '',
       'Agent',
       `• LLM: ${llm.enabled ? `✅ ${llm.transport}` : '⚪ disabled/not configured'} (${llm.provider || 'auto'}${llm.model ? ` / ${llm.model}` : ''})`,
-      `• LLM authority: explanations/classification only; enforcement is deterministic`,
+      `• LLM authority: gated co-admin planning & explanations (no direct ban; autonomous enforcement is deterministic)`,
       `• Learning drafts: ${this.config.wmArtifacts === false ? '⚪ off' : '✅ on'}`,
       `• Cross-group alerts: ${this.chatProactiveAlertCrossGroupEnabled(chatId) ? '✅ on' : '⚪ off'}`
     ].join('\n');

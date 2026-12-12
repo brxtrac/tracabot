@@ -1,4 +1,3 @@
-import { createInterface } from 'node:readline';
 import {
   DEFAULT_CURATOR_ISSUER,
   DEFAULT_PUBLIC_CONTEXT_GRAPH,
@@ -9,6 +8,7 @@ import { TRACABOT_QUERY_CATALOG_SLUG } from './query-catalog-definitions.js';
 
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 export const ONTOLOGY_RESOURCE_URI = 'tracabot://ontology/scam-intel';
+export const MAX_MCP_MESSAGE_BYTES = 1024 * 1024;
 
 export const TOOL_DEFINITIONS = Object.freeze([
   Object.freeze({
@@ -295,15 +295,21 @@ export async function handleMcpMessage(message, { intelClient } = {}) {
 export function startIntelMcpServer({
   stdin = process.stdin,
   stdout = process.stdout,
-  intelClient = new ScammerIntelClient()
+  intelClient = new ScammerIntelClient(),
+  maxMessageBytes = MAX_MCP_MESSAGE_BYTES
 } = {}) {
-  const rl = createInterface({ input: stdin, crlfDelay: Infinity });
+  const maxBytes = Math.max(1024, Math.floor(Number(maxMessageBytes) || MAX_MCP_MESSAGE_BYTES));
   const writeMessage = (payload) => {
     if (!payload) return;
     stdout.write(`${JSON.stringify(payload)}\n`);
   };
   let chain = Promise.resolve();
-  rl.on('line', (line) => {
+  let lineChunks = [];
+  let lineBytes = 0;
+  let discarding = false;
+  let finalized = false;
+
+  const processLine = (line) => {
     const trimmed = String(line || '').trim();
     if (!trimmed) return;
     chain = chain.then(async () => {
@@ -319,9 +325,79 @@ export function startIntelMcpServer({
     }).catch((error) => {
       writeMessage(jsonRpcError(null, -32603, error instanceof Error ? error.message : String(error)));
     });
-  });
+  };
+
+  const rejectOversizedFrame = () => {
+    chain = chain.then(() => {
+      writeMessage(jsonRpcError(null, -32600, `Request exceeds maximum frame size (${maxBytes} bytes)`));
+    }).catch((error) => {
+      writeMessage(jsonRpcError(null, -32603, error instanceof Error ? error.message : String(error)));
+    });
+  };
+
+  const resetLine = () => {
+    lineChunks = [];
+    lineBytes = 0;
+  };
+
+  const finishLine = () => {
+    if (discarding) {
+      discarding = false;
+      resetLine();
+      rejectOversizedFrame();
+      return;
+    }
+    if (lineBytes === 0) {
+      resetLine();
+      return;
+    }
+    const line = Buffer.concat(lineChunks).toString('utf8');
+    resetLine();
+    processLine(line);
+  };
+
+  const onData = (chunk) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk ?? ''), 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      const newlineIndex = buf.indexOf(0x0a, offset);
+      const segmentEnd = newlineIndex === -1 ? buf.length : newlineIndex;
+      const segment = buf.subarray(offset, segmentEnd);
+      if (!discarding) {
+        if (lineBytes + segment.length > maxBytes) {
+          resetLine();
+          discarding = true;
+        } else {
+          lineChunks.push(segment);
+          lineBytes += segment.length;
+        }
+      }
+      if (newlineIndex === -1) {
+        return;
+      }
+      finishLine();
+      offset = newlineIndex + 1;
+    }
+  };
+
+  const finalize = () => {
+    if (finalized) return;
+    finalized = true;
+    finishLine();
+  };
+
+  stdin.on('data', onData);
+  stdin.on('end', finalize);
+  stdin.on('close', finalize);
+
   return {
-    close: () => rl.close(),
+    close: () => {
+      stdin.off('data', onData);
+      stdin.off('end', finalize);
+      stdin.off('close', finalize);
+      resetLine();
+      finalized = true;
+    },
     done: () => chain
   };
 }
