@@ -9,6 +9,7 @@ import {
   parseWriteOutput,
   buildDkgHealthSnapshot
 } from '../src/dkg-adapter.js';
+import { DkgClient } from '../src/dkg-client.js';
 
 const TELEGRAM_TOKEN = '123456:test';
 
@@ -192,4 +193,74 @@ test('buildDkgHealthSnapshot opens the query circuit only for a future cooldown'
   assert.equal(snapshot.contextGraph, 'tracabot');
   assert.equal(snapshot.readsEnabled, true);
   assert.equal(snapshot.writesEnabled, true);
+});
+
+test('queryBindings opens the query circuit after a retryable adapter failure', async () => {
+  const adapterClient = {
+    async query() {
+      throw new Error('503 Service Unavailable');
+    }
+  };
+  const dkg = new DkgClient(
+    { ...makeConfig(), dkgReads: true, dkgQueryTimeoutMs: 500 },
+    { adapterClient }
+  );
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    assert.deepEqual(await dkg.queryBindings('SELECT * WHERE { ?s ?p ?o }'), []);
+    const snapshot = await dkg.healthSnapshot();
+    assert.equal(snapshot.queryCircuitOpen, true);
+    assert.equal(typeof snapshot.queryCooldownUntil, 'number');
+    assert.ok(snapshot.queryCooldownUntil > Date.now());
+
+    let queried = false;
+    adapterClient.query = async () => {
+      queried = true;
+      return { result: { bindings: [] } };
+    };
+    assert.deepEqual(await dkg.queryBindings('SELECT * WHERE { ?s ?p ?o }'), []);
+    assert.equal(queried, false);
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test('adapterCandidatePaths places the DKG_HOME adapter after the package and before static fallbacks', () => {
+  const configured = '/custom/dkg/index.js';
+  const homeName = 'tracabot-dkg-home-fixture';
+  const dkgHome = resolvePath(homeName);
+  const env = { DKG_HOME: dkgHome, TRACABOT_DKG_ADAPTER_PATH: configured };
+  const config = makeConfig({ TRACABOT_DKG_ADAPTER_PATH: configured });
+  const paths = withTemporaryEnv(env, () => {
+    const attempts = [
+      () => adapterCandidatePaths(config, env),
+      () => adapterCandidatePaths({ ...config, env }),
+      () => adapterCandidatePaths(env),
+      () => adapterCandidatePaths(config)
+    ];
+    for (const attempt of attempts) {
+      try {
+        const candidates = attempt();
+        if (!Array.isArray(candidates) || !candidates.includes(ADAPTER_PACKAGE)) continue;
+        if (!candidates.some((candidate) => resolvePath(String(candidate)).includes(homeName))) continue;
+        return candidates;
+      } catch {
+        // Try the next supported adapterCandidatePaths signature.
+      }
+    }
+    return null;
+  });
+  assert.ok(paths, 'adapterCandidatePaths should include the DKG_HOME adapter path');
+  const packageIndex = paths.indexOf(ADAPTER_PACKAGE);
+  const homeIndex = paths.findIndex((candidate) => resolvePath(String(candidate)).includes(homeName));
+  assert.ok(packageIndex >= 0);
+  assert.ok(homeIndex >= 0);
+  assert.ok(homeIndex > packageIndex, 'DKG_HOME adapter path should follow ADAPTER_PACKAGE');
+  for (const fallback of ADAPTER_PATHS) {
+    if (typeof fallback !== 'string') continue;
+    const fallbackIndex = indexOfPath(paths, fallback);
+    if (fallbackIndex < 0) continue;
+    assert.ok(homeIndex < fallbackIndex, 'DKG_HOME adapter path should precede static ADAPTER_PATHS entries');
+  }
 });

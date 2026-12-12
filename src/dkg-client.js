@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
+import { homedir } from 'node:os';
+import { resolve as resolvePath } from 'node:path';
 import { canonicalizeMessageText, extractScamPatterns } from './message-patterns.js';
 import { normalizeExactHostname, publicTelegramTargetRef } from './campaign-detector.js';
 import {
@@ -840,7 +842,12 @@ export class DkgClient {
       adapterPackage: ADAPTER_PACKAGE,
       adapterVersion: '',
       adapterPath: '',
-      dkgReleaseVersion: readPackageVersion('/usr/lib/node_modules/@origintrail-official/dkg/package.json') || readPackageVersion('/root/.dkg/releases/current/node_modules/@origintrail-official/dkg/package.json'),
+      dkgReleaseVersion: [
+        process.env.DKG_HOME ? resolvePath(String(process.env.DKG_HOME).trim(), 'releases/current/node_modules/@origintrail-official/dkg/package.json') : '',
+        resolvePath(homedir(), '.dkg/releases/current/node_modules/@origintrail-official/dkg/package.json'),
+        '/usr/lib/node_modules/@origintrail-official/dkg/package.json',
+        '/root/.dkg/releases/current/node_modules/@origintrail-official/dkg/package.json'
+      ].map((candidate) => (candidate ? readPackageVersion(candidate) : '')).find(Boolean) || '',
       capabilities: {
         workingMemoryAssertions: false,
         sharedWorkingMemory: false,
@@ -1100,8 +1107,9 @@ export class DkgClient {
     const client = await this.client();
     if (typeof client.knowledgeAssetWrite !== 'function') throw new Error('DKG adapter cannot annotate WM draft');
     const subject = `${NS}event/${id}`;
+    const curatorModel = String(review?.model || `${this.config?.curatorModel || '9router/cx/gpt-6-sol'}:${this.config?.curatorModelVariant || 'medium'}`);
     return client.knowledgeAssetWrite(this.config.contextGraph, `tracabot-draft-${id}`, [
-      { subject, predicate: `${NS}curatorModel`, object: literal('9router/cx/gpt-6-sol:medium') },
+      { subject, predicate: `${NS}curatorModel`, object: literal(curatorModel) },
       { subject, predicate: `${NS}curatorDecision`, object: literal(review.action) },
       { subject, predicate: `${NS}curatorCategory`, object: literal(review.category) },
       { subject, predicate: `${NS}curatorReason`, object: literal(review.reason) },
@@ -2106,7 +2114,7 @@ export class DkgClient {
   healthSnapshot(now = Date.now()) {
     return buildDkgHealthSnapshot({
       config: this.config,
-      queryCooldownUntil: this.queryCooldownUntil,
+      queryCooldownUntil: this.queryDisabledUntil,
       now
     });
   }

@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { curateWorkingMemory, parseReview, reviewDraft, screenDraft } from '../src/curator.js';
+import { DatabaseSync } from 'node:sqlite';
+import { curateWorkingMemory, parseReview, reviewDraft, screenDraft, DEFAULT_CURATOR_MODEL, DEFAULT_CURATOR_MODEL_VARIANT } from '../src/curator.js';
 import { DkgClient } from '../src/dkg-client.js';
 import { artifactFromUpdate } from '../src/telegram-artifacts.js';
 import { loadConfig } from '../src/config.js';
@@ -555,4 +557,110 @@ test('confirmed ban requires exact actor confirmed evidence and rejects campaign
   assert.equal(evaluateConfirmedCampaignBan({ exactActorRoots: [{ eventId: 'old', eventType: 'ban_executed', adminVerified: true }] }).eligible, false);
   assert.equal(evaluateConfirmedCampaignBan({ campaignRoots: [root('a', 'one', ['bc.game']), root('b', 'one', ['bc.game'])], currentIndicators: ['bc.game'] }).eligible, false);
   assert.equal(evaluateConfirmedCampaignBan({ campaignRoots: [root('a', 'one', ['bc.game']), root('b', 'two')], currentIndicators: ['bc.game'] }).eligible, false);
+});
+
+test('custom curator model and variant propagate to reviews and annotations', async () => {
+  const previousModel = process.env.TRACABOT_CURATOR_MODEL;
+  const previousVariant = process.env.TRACABOT_CURATOR_MODEL_VARIANT;
+  const dir = mkdtempSync(join(tmpdir(), 'tracabot-curator-model-'));
+  process.env.TRACABOT_CURATOR_MODEL = 'custom-model';
+  process.env.TRACABOT_CURATOR_MODEL_VARIANT = 'custom-variant';
+  try {
+    let invocation;
+    const answer = await reviewDraft(base, {
+      model: process.env.TRACABOT_CURATOR_MODEL,
+      modelVariant: process.env.TRACABOT_CURATOR_MODEL_VARIANT,
+      cwd: '/synthetic/tracabot', createSession: () => 'ses_custom', finishSession: () => {},
+      runner: (command, args, options) => {
+        invocation = { command, args, options };
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+        process.nextTick(() => {
+          child.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'text', part: { text: JSON.stringify(approval) } }) + '\n'));
+          child.emit('close', 0);
+        });
+        return child;
+      }
+    });
+    assert.equal(answer.action, 'promote');
+    assert.equal(invocation.command, 'opencode');
+    assert.equal(invocation.options.cwd, '/synthetic/tracabot');
+    assert.deepEqual(invocation.args.slice(0, 9), ['run', '--session', 'ses_custom', '--agent', 'tracabot-curator', '--model', 'custom-model#custom-variant', '--format', 'json']);
+
+    const annotations = [];
+    const dkg = {
+      async pendingConversationArtifacts() { return [{ id: 'custom', ...base }]; },
+      async annotateConversationArtifact(id, review) { annotations.push([id, review.model]); },
+      async resolveConversationArtifact() {}
+    };
+    const results = await curateWorkingMemory({ dkg, ledgerPath: join(dir, 'reviews.sqlite'), policyPath: join(dir, 'missing-policy.md'),
+      reviewer: async () => approval });
+    assert.deepEqual(results.map((item) => item.action), ['promote']);
+    assert.deepEqual(annotations, [['custom', 'custom-model:custom-variant']]);
+  } finally {
+    if (previousModel === undefined) delete process.env.TRACABOT_CURATOR_MODEL;
+    else process.env.TRACABOT_CURATOR_MODEL = previousModel;
+    if (previousVariant === undefined) delete process.env.TRACABOT_CURATOR_MODEL_VARIANT;
+    else process.env.TRACABOT_CURATOR_MODEL_VARIANT = previousVariant;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stale running locks are quarantined until staleLockMs then recovered', async () => {
+  const draft = { id: 'stale', ...base };
+  const fingerprint = createHash('sha256').update(JSON.stringify([draft.text, draft.quality, draft.confidence])).digest('hex');
+  const policy = createHash('sha256').update('unconfigured-curator-policy')
+    .update(`${DEFAULT_CURATOR_MODEL}:${DEFAULT_CURATOR_MODEL_VARIANT}:scheduled-v1`).digest('hex');
+  const seedAttempt = (ledgerPath, startedAt) => {
+    const db = new DatabaseSync(ledgerPath);
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS curator_attempts (id TEXT PRIMARY KEY, fingerprint TEXT, policy TEXT, failures INTEGER, next_at INTEGER, status TEXT, started_at INTEGER NOT NULL DEFAULT 0)');
+      db.prepare('INSERT OR REPLACE INTO curator_attempts (id, fingerprint, policy, failures, next_at, status, started_at) VALUES (?,?,?,?,?,?,?)')
+        .run(draft.id, fingerprint, policy, 0, 0, 'running', startedAt);
+    } finally { db.close(); }
+  };
+  const run = async ({ startedAt, staleLockMs }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'tracabot-stale-lock-'));
+    const ledgerPath = join(dir, 'reviews.sqlite');
+    seedAttempt(ledgerPath, startedAt);
+    let reviews = 0;
+    const dkg = {
+      async pendingConversationArtifacts() { return [draft]; },
+      async annotateConversationArtifact() {},
+      async resolveConversationArtifact() {}
+    };
+    try {
+      const now = Date.parse('2026-01-01T00:00:00Z');
+      const results = await curateWorkingMemory({
+        dkg, ledgerPath, policyPath: join(dir, 'missing-policy.md'), now, staleLockMs,
+        model: DEFAULT_CURATOR_MODEL, modelVariant: DEFAULT_CURATOR_MODEL_VARIANT,
+        reviewer: async () => { reviews++; return approval; }
+      });
+      const db = new DatabaseSync(ledgerPath);
+      try {
+        const attempt = db.prepare('SELECT status FROM curator_attempts WHERE id=?').get(draft.id);
+        const review = db.prepare('SELECT status, action FROM curator_reviews WHERE id=?').get(draft.id);
+        return { actions: results.map((item) => item.action), reviews, attemptStatus: attempt?.status, reviewStatus: review?.status, reviewAction: review?.action };
+      } finally { db.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  };
+
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  const fresh = await run({ startedAt: now - 1000, staleLockMs: 60000 });
+  assert.deepEqual(fresh.actions, ['quarantined']);
+  assert.equal(fresh.reviews, 0);
+  assert.equal(fresh.attemptStatus, 'running');
+  assert.equal(fresh.reviewStatus, undefined);
+
+  const stale = await run({ startedAt: now - 5000, staleLockMs: 1000 });
+  assert.deepEqual(stale.actions, ['promote']);
+  assert.equal(stale.reviews, 1);
+  assert.equal(stale.attemptStatus, 'complete');
+  assert.equal(stale.reviewStatus, 'done');
+  assert.equal(stale.reviewAction, 'promote');
+
+  const legacy = await run({ startedAt: 0, staleLockMs: 600000 });
+  assert.deepEqual(legacy.actions, ['promote']);
+  assert.equal(legacy.reviews, 1);
+  assert.equal(legacy.reviewStatus, 'done');
 });

@@ -1,21 +1,31 @@
 import { existsSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { homedir } from 'node:os';
+import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const ADAPTER_PACKAGE = '@origintrail-official/dkg-adapter-openclaw';
 
-export const ADAPTER_PATHS = Object.freeze([
+export const ADAPTER_PATHS = Object.freeze([...new Set([
+  resolve(homedir(), '.dkg', 'releases', 'current', 'node_modules', '@origintrail-official', 'dkg-adapter-openclaw', 'dist', 'index.js'),
   '/root/.dkg/releases/current/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js',
   '/usr/lib/node_modules/@origintrail-official/dkg/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js',
   '/usr/lib/node_modules/@origintrail-official/dkg-adapter-openclaw/dist/index.js'
-]);
+])]);
 
 export function adapterCandidatePaths(config = {}, env = process.env) {
+  const envDkgHome = env?.DKG_HOME ? String(env.DKG_HOME).trim() : '';
+  const configDkgHome = config?.dkgHome ? String(config.dkgHome).trim() : '';
   const candidates = [
     config.openClawDkgAdapterPath,
     env?.TRACABOT_DKG_ADAPTER_PATH,
     env?.OPENCLAW_DKG_ADAPTER_PATH,
     ADAPTER_PACKAGE,
+    ...(envDkgHome
+      ? [resolve(envDkgHome, 'releases', 'current', 'node_modules', '@origintrail-official', 'dkg-adapter-openclaw', 'dist', 'index.js')]
+      : []),
+    ...(configDkgHome
+      ? [resolve(configDkgHome, 'releases', 'current', 'node_modules', '@origintrail-official', 'dkg-adapter-openclaw', 'dist', 'index.js')]
+      : []),
     ...ADAPTER_PATHS
   ];
   const seen = new Set();
